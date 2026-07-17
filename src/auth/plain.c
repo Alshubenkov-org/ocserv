@@ -289,6 +289,24 @@ static int plain_auth_group(void *ctx, const char *suggested, char *groupname,
 	return 0;
 }
 
+static int plain_user_group_list(void *ctx, void *pool, char **groups,
+				 unsigned int *groups_size)
+{
+	struct plain_ctx_st *pctx = ctx;
+	unsigned int i;
+
+	*groups_size = 0;
+	for (i = 0; i < pctx->groupnames_size && *groups_size < MAX_GROUPS;
+	     i++) {
+		groups[*groups_size] = talloc_strdup(pool, pctx->groupnames[i]);
+		if (groups[*groups_size] == NULL)
+			break;
+		(*groups_size)++;
+	}
+
+	return 0;
+}
+
 static int plain_auth_user(void *ctx, char *username, int username_size)
 {
 	/* do not update username */
@@ -487,14 +505,16 @@ exit:
 	fclose(fp);
 }
 
-const struct auth_mod_st plain_auth_funcs = { .type = AUTH_TYPE_PLAIN |
-						      AUTH_TYPE_USERNAME_PASS,
-					      .allows_retries = 1,
-					      .vhost_init = plain_vhost_init,
-					      .auth_init = plain_auth_init,
-					      .auth_deinit = plain_auth_deinit,
-					      .auth_msg = plain_auth_msg,
-					      .auth_pass = plain_auth_pass,
-					      .auth_user = plain_auth_user,
-					      .auth_group = plain_auth_group,
-					      .group_list = plain_group_list };
+const struct auth_mod_st plain_auth_funcs = {
+	.type = AUTH_TYPE_PLAIN | AUTH_TYPE_USERNAME_PASS,
+	.allows_retries = 1,
+	.vhost_init = plain_vhost_init,
+	.auth_init = plain_auth_init,
+	.auth_deinit = plain_auth_deinit,
+	.auth_msg = plain_auth_msg,
+	.auth_pass = plain_auth_pass,
+	.auth_user = plain_auth_user,
+	.auth_group = plain_auth_group,
+	.auth_group_list = plain_user_group_list,
+	.group_list = plain_group_list
+};

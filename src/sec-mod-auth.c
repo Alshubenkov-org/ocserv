@@ -323,6 +323,17 @@ static int check_group(sec_mod_st *sec, client_entry_st *e)
 		e->acct_info.groupname[sizeof(e->acct_info.groupname) - 1] = 0;
 	}
 
+	/* Save the full list of the user's groups while the authentication
+	 * context is still available; config-per-group uses it later (at
+	 * session open) to select a group that has a configuration file. */
+	e->groups_size = 0;
+	if (e->module && e->module->auth_group_list) {
+		ret = e->module->auth_group_list(e->auth_ctx, e, e->groups,
+						 &e->groups_size);
+		if (ret != 0)
+			e->groups_size = 0;
+	}
+
 	/* set group name using the certificate info */
 	if (e->auth_type & AUTH_TYPE_CERTIFICATE) {
 		if (e->acct_info.groupname[0] == 0 && req_group != NULL &&

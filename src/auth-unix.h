@@ -10,6 +10,8 @@
 #ifdef HAVE_GET_USER_AUTH_GROUP
 int get_user_auth_group(const char *username, const char *suggested,
 			char *groupname, int groupname_size);
+int get_user_auth_groups(void *pool, const char *username, char **groups,
+			 unsigned int *groups_size);
 void unix_group_list(void *pool, unsigned int gid_min, char ***groupname,
 		     unsigned int *groupname_size);
 #endif

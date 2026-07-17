@@ -649,11 +649,14 @@ database). Negative — supply mismatched new passwords; confirm authentication
 does not complete.
 **Links:** REQ-AUTH-AUTH-018
 
-### REQ-AUTH-AUTH-021 — `pam_auth_group`/`pam_group_list` use the OS group database, filtered by `gid-min`
+### REQ-AUTH-AUTH-021 — PAM group selection and enumeration use the OS group database, filtered by `gid-min`
 
 **Requirement:** `pam_auth_group()` MUST delegate to `get_user_auth_group()`
 (`src/auth/auth-unix.h`), which validates/selects the group the same way for
-all OS-account-backed methods. `pam_group_list()` MUST call
+all OS-account-backed methods. `pam_user_group_list()` MUST delegate to
+`get_user_auth_groups()` and return the authenticated user's primary and
+supplementary groups for per-group supplemental configuration lookup.
+`pam_group_list()` MUST call
 `unix_group_list(pool, gid_min, ...)`, excluding groups with GID below
 `config->gid_min` (default `0`, i.e. no exclusion) from
 `select-group`/`auto-select-group` enumeration. `pam_auth_user()` MUST read
@@ -661,12 +664,20 @@ all OS-account-backed methods. `pam_group_list()` MUST call
 itself performed, e.g. via `pam_unix`'s NSS lookup).
 **Strength:** MUST
 **Status:** DERIVED
-**Source:** src/auth/pam.c:354-385 (`pam_auth_group`, `pam_auth_user`), 405-416
-(`pam_group_list`)
-**Acceptance:** unit, local — set `gid-min = 1000`; confirm a system group
-with GID `999` does not appear in `occtl show ... groups` / is rejected as a
-`select-group` value, while a GID `1001` group is accepted.
-**Links:** REQ-AUTH-AUTH-004, REQ-AUTH-AUTH-006, REQ-AUTH-AUTH-017
+**Source:** src/auth/pam.c (`pam_auth_group`, `pam_user_group_list`,
+`pam_auth_user`, `pam_group_list`); src/auth-unix.c
+(`get_user_auth_group`, `get_user_auth_groups`)
+**Acceptance:** positive, local — `tests/test-config-per-group-secondary-pam`
+uses `pam_wrapper` and `nss_wrapper` to authenticate a user whose primary
+group has no configuration file and whose supplementary group does; confirm
+the supplementary group's DNS and route are applied. Negative, local — in
+the same test, authenticate a user for whom no group has a configuration
+file; confirm that user does not receive the supplementary group's settings.
+Separately, set `gid-min = 1000`; confirm a system group with GID `999` does
+not appear in `occtl show ... groups` / is rejected as a `select-group`
+value, while a GID `1001` group is accepted.
+**Links:** REQ-AUTH-AUTH-004, REQ-AUTH-AUTH-006, REQ-AUTH-AUTH-017,
+REQ-CONFIG-CFG-008
 
 ## AUTH — RADIUS (`auth = radius[config=...,groupconfig=...,nas-identifier=...,group-separator=...]`)
 

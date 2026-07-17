@@ -120,10 +120,14 @@ directories are set with `config-per-user` and `config-per-group` in the main
 configuration file.
 
 When a user connects, ocserv looks for a file named after their username in
-the per-user directory and a file named after their group in the per-group
-directory. Values found there override the corresponding values from the
-active virtual host configuration for that session only; they do not affect
-other connected users.
+the per-user directory. For the per-group directory, an explicitly selected
+group takes precedence. If the user did not select a group, ocserv considers
+all groups reported by the authentication backend, including supplementary
+groups, and uses the first one that has a per-group configuration file. If
+none has such a file, it falls back to the backend's default group. Values
+found in these files override the corresponding values from the active
+virtual host configuration for that session only; they do not affect other
+connected users.
 
 Ocserv rereads these files when the user is connected, so there is no need
 to reload ocserv after you modify per-user or per-group configuration.

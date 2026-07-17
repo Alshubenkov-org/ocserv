@@ -302,9 +302,14 @@ if get_option('root-tests')
     'ipv6-small-net', 'test-camouflage', 'test-camouflage-norealm',
     'vhost-traffic', 'defvhost-traffic',
     'test-occtl', 'test-occtl-commands', 'no-ipv6-ocv3',
-    'test-config-per-group', 'test-config-per-group-url-pass',
+    'test-config-per-group', 'test-config-per-group-secondary',
+    'test-config-per-group-url-pass',
     'test-config-per-group-url-cert', 'test-multiple-client-ip',
   ]
+
+  if have_cwrap_all
+    root_scripts += ['test-config-per-group-secondary-pam']
+  endif
 
   foreach s : root_scripts
     test(s, find_program(s),

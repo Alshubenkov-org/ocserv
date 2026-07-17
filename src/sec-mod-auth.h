@@ -43,6 +43,13 @@ typedef struct auth_mod_st {
 	int (*auth_pass)(void *ctx, const char *pass, unsigned int pass_len);
 	int (*auth_group)(void *ctx, const char *suggested, char *groupname,
 			  int groupname_size);
+	/* Optional: fills 'groups' (up to MAX_GROUPS entries, allocated from
+	 * 'pool') with the names of all groups the user belongs to, and sets
+	 * '*groups_size'. Used by config-per-group to consider a user's
+	 * supplementary groups. May be NULL if the module cannot enumerate
+	 * groups. */
+	int (*auth_group_list)(void *ctx, void *pool, char **groups,
+			       unsigned int *groups_size);
 	int (*auth_user)(void *ctx, char *groupname, int groupname_size);
 
 	void (*auth_deinit)(void *ctx);

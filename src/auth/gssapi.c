@@ -307,6 +307,14 @@ static int gssapi_auth_group(void *ctx, const char *suggested, char *groupname,
 				   groupname_size);
 }
 
+static int gssapi_user_group_list(void *ctx, void *pool, char **groups,
+				  unsigned int *groups_size)
+{
+	struct gssapi_ctx_st *pctx = ctx;
+
+	return get_user_auth_groups(pool, pctx->username, groups, groups_size);
+}
+
 static int gssapi_auth_user(void *ctx, char *username, int username_size)
 {
 	struct gssapi_ctx_st *pctx = ctx;
@@ -413,6 +421,7 @@ const struct auth_mod_st gssapi_auth_funcs = {
 	.auth_pass = gssapi_auth_pass,
 	.auth_user = gssapi_auth_user,
 	.auth_group = gssapi_auth_group,
+	.auth_group_list = gssapi_user_group_list,
 	.vhost_init = gssapi_vhost_init,
 	.vhost_deinit = gssapi_vhost_deinit,
 	.group_list = gssapi_group_list

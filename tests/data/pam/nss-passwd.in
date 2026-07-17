@@ -1,1 +1,3 @@
 root:x:@ROOTUID@:@ROOTGID@:root gecos:/home/test/root:/bin/false
+testsec:x:10001:5100:test user:/home/test/testsec:/bin/false
+testnoc:x:10002:5102:test user:/home/test/testnoc:/bin/false
