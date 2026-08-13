@@ -393,8 +393,18 @@ int get_auth_handler2(worker_st *ws, unsigned int http_ver, const char *pmsg,
 
 	} else {
 		/* Username / Groups Form */
+
+		/* The Clavister OneConnect client cannot handle a form carrying
+		 * both the username and the password: it answers with the
+		 * password alone and then loops. Serve it the pre-1.4.0
+		 * two-step form (username first, password afterwards). */
+		unsigned int split_user_pass = (ws->req.user_agent_type ==
+						AGENT_OPENCONNECT_CLAVISTER);
+
 		if (pmsg == NULL)
-			pmsg = "Please enter your username and password.";
+			pmsg = split_user_pass ?
+				       "Please enter your username." :
+				       "Please enter your username and password.";
 
 		ret = str_append_str(&str, login_start);
 		if (ret < 0) {
@@ -425,11 +435,13 @@ int get_auth_handler2(worker_st *ws, unsigned int http_ver, const char *pmsg,
 				goto cleanup;
 			}
 
-			ret = str_append_str(&str,
-					     OC_LOGIN_FORM_INPUT_PASSWORD);
-			if (ret < 0) {
-				ret = -1;
-				goto cleanup;
+			if (split_user_pass == 0) {
+				ret = str_append_str(
+					&str, OC_LOGIN_FORM_INPUT_PASSWORD);
+				if (ret < 0) {
+					ret = -1;
+					goto cleanup;
+				}
 			}
 		}
 
@@ -1303,6 +1315,22 @@ fail:
 	return -1;
 }
 
+/* Non-destructive check for the presence of a password field in the reply.
+ * Used to tell a combined username+password reply apart from a reply to the
+ * two-step form, which carries the username only. */
+static unsigned int reply_has_password(struct http_req_st *req)
+{
+	if (req->body == NULL || req->body_length == 0)
+		return 0;
+
+	if (memmem(req->body, req->body_length, "<password", 9) != NULL ||
+	    memmem(req->body, req->body_length, "_password>", 10) != NULL ||
+	    memmem(req->body, req->body_length, "password=", 9) != NULL)
+		return 1;
+
+	return 0;
+}
+
 /* Returns the contents of the password field in a newly allocated
  * string, or a negative value on error.
  *
@@ -1919,7 +1947,7 @@ int post_auth_handler(worker_st *ws, unsigned int http_ver)
 		if (ws->selected_auth->type & AUTH_TYPE_GSSAPI) {
 			ret = basic_auth_handler(ws, http_ver, msg);
 		} else {
-			if (username != NULL) {
+			if (username != NULL && reply_has_password(req)) {
 				/* Process the same request a second time to get the password
 				   and do the necessary secmod requests */
 				ret = post_auth_handler(ws, http_ver);
