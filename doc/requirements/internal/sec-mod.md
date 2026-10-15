@@ -440,13 +440,33 @@ mock module with a counting `auth_deinit`; call
 entry, including entries that never reached `PS_AUTH_COMPLETED`.
 **Links:** —
 
+### REQ-SECMOD-TEARDOWN-002 — Shutdown releases per-vhost module resources after sessions
+
+**Requirement:** On normal shutdown, sec-mod MUST invoke each initialized
+auth/accounting context's `vhost_deinit` callback, when provided, after
+`sec_mod_client_db_deinit()` has finished all per-session cleanup and final
+accounting, and before freeing the enclosing pools. It MUST skip NULL
+contexts and missing callbacks, and clear each released context pointer so
+repeated module teardown does not release it twice.
+**Strength:** MUST
+**Status:** DERIVED
+**Source:** src/sec-mod-auth.c (`sec_auth_deinit`);
+src/sec-mod.c (`check_other_work`)
+**Acceptance:** manual, local — start an ASan/LeakSanitizer build with RADIUS
+auth and accounting, wait for sec-mod initialization, then terminate main
+with SIGTERM; confirm sec-mod reports no leaked RADIUS handles. Repeat with
+multiple vhosts and after reload. Check sec-mod's sanitizer output, not only
+main's exit status. Existing RADIUS shutdown checks MUST still observe the
+final Accounting-Stop for open sessions.
+**Links:** REQ-SECMOD-INIT-001, REQ-SECMOD-TEARDOWN-001,
+REQ-AUTH-ACCT-009, REQ-CONFIG-CFG-003
+
 ## Completeness notes
 
-- **Vtable gap**: `auth_mod_st` fields `vhost_deinit` and `group_list` have
-  no requirement above — `[UNDOCUMENTED: vhost_deinit's call site was not
-  located in this pass; group_list appears used only by occtl-facing group
-  enumeration, not the auth state machine. Add requirements once call sites
-  are confirmed.]`
+- **Vtable gap**: `auth_mod_st.group_list` has no requirement above —
+  `[UNDOCUMENTED: group_list appears used only by occtl-facing group
+  enumeration, not the auth state machine. Add requirements once call
+  sites are confirmed.]`
 - **PAM/RADIUS/GSSAPI/OIDC module-specific behaviors** (e.g. PAM
   conversation function quirks, RADIUS Access-Challenge mapping to
   `ERR_AUTH_CONTINUE`) are intentionally out of scope here — they implement

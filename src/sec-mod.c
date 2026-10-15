@@ -736,6 +736,13 @@ static void check_other_work(sec_mod_st *sec)
 
 		sec_mod_client_db_deinit(sec);
 		tls_cache_deinit(&sec->tls_db);
+
+		/* Final accounting needs the vhost contexts until all client
+		 * entries have been removed. Release them before their pools. */
+		list_for_each(sec->vconfig, vhost, list)
+		{
+			sec_auth_deinit(vhost);
+		}
 		talloc_free(sec->config_pool);
 		talloc_free(sec->sec_mod_pool);
 		exit(EXIT_SUCCESS);

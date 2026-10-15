@@ -150,6 +150,11 @@ static void gssapi_vhost_deinit(void *_vctx)
 
 	if (vctx->creds != NULL)
 		gss_release_cred(&minor, &vctx->creds);
+
+	/* Both acquisition paths return an independently owned mechanism
+	 * set. Only the input set desired_mechs has static storage. */
+	if (vctx->oids != GSS_C_NO_OID_SET)
+		gss_release_oid_set(&minor, &vctx->oids);
 }
 
 static int get_name(struct gssapi_st *pctx, gss_name_t client,

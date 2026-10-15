@@ -942,16 +942,20 @@ unset) results in `no_local_map == 0`.
 `desired_mechs` to the single-element set `{spnego_mech}`
 (`spnego_mech == OID \x2b\x06\x01\x05\x05\x02`, i.e. SPNEGO). Any GSS failure
 during credential acquisition MUST `exit(EXIT_FAILURE)` (logging via
-`print_gss_err`).
+`print_gss_err`). On shutdown, `gssapi_vhost_deinit()` MUST release both
+the acquired credentials and the returned set of mechanism OIDs. The static
+`desired_mechs` input remains owned by ocserv.
 **Strength:** MUST
 **Status:** DERIVED
-**Source:** src/auth/gssapi.c:87-89 (`spnego_mech`, `desired_mechs`), 91-145
-(`gssapi_vhost_init`)
+**Source:** src/auth/gssapi.c:87-89 (`spnego_mech`, `desired_mechs`),
+`gssapi_vhost_init`, `gssapi_vhost_deinit`
 **Acceptance:** negative, local — configure `gssapi[keytab=/nonexistent]`;
 confirm `exit(EXIT_FAILURE)` at startup with a GSS error logged. Positive — a
 valid keytab readable by the worker's effective credentials before privilege
-drop (or accessible after, per deployment) starts successfully.
-**Links:** REQ-AUTH-SEC-003
+drop (or accessible after, per deployment) starts successfully. After a normal
+shutdown, LeakSanitizer MUST report no lost credential handles or returned
+OID sets owned by ocserv, including for a vhost added on reload.
+**Links:** REQ-AUTH-SEC-003, REQ-SECMOD-TEARDOWN-002
 
 ### REQ-AUTH-AUTH-032 — SPNEGO token exchange: base64-decode, `gss_accept_sec_context`, `ERR_AUTH_CONTINUE` while `GSS_S_CONTINUE_NEEDED`
 
