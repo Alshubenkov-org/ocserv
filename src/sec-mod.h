@@ -133,6 +133,14 @@ typedef struct client_entry_st {
 	unsigned int cert_group_names_size;
 	char cert_user_name[MAX_USERNAME_SIZE];
 
+	/* The groups the authenticated user belongs to (primary and
+	 * supplementary), saved during authentication because the auth
+	 * context is not available anymore when the session is opened.
+	 * Used by config-per-group to pick the first group that has a
+	 * configuration file when the user did not select a group. */
+	char *groups[MAX_GROUPS];
+	unsigned int groups_size;
+
 	/* the module this entry is using */
 	const struct auth_mod_st *module;
 	void *vhost_auth_ctx;

@@ -422,6 +422,33 @@ attic entry to be freed by a subsequent `clear_old_configs()`).
 REQ-MAIN-CFG-001 (cross-process ordering: main calls `reload_cfg_file()`
 only after all sec-mod instances have completed their own reload)
 
+### REQ-CONFIG-CFG-008 — Per-group file selection considers all authenticated group memberships when no group is explicitly selected
+
+**Requirement:** When `config-per-group` is configured and the client
+explicitly selected a group, `get_sup_config()` MUST use the group accepted by
+the authentication module. When the client did not select a group,
+`get_sup_config()` MUST consider every group reported by the authentication
+module, including supplementary groups, and use the first group in backend
+order that has a regular, non-symlink configuration file in
+`config-per-group`. If none of those groups has a configuration file, it MUST
+fall back to the authentication module's default group and the existing
+`default-group-config` behavior. A group name considered during this lookup
+MUST satisfy REQ-CONFIG-SEC-002's safe-component and no-symlink constraints.
+**Strength:** MUST
+**Status:** DERIVED
+**Source:** src/sec-mod-auth.c (`check_group`); src/sup-config/file.c
+(`group_has_config`, `select_group`, `get_sup_config`);
+src/sec-mod-auth.h (`auth_mod_st.auth_group_list`)
+**Acceptance:** positive, local —
+`tests/test-config-per-group-secondary` authenticates a plain user whose
+primary group has no configuration file and whose supplementary group does;
+the supplementary group's DNS and route MUST be applied. The equivalent
+`tests/test-config-per-group-secondary-pam` case MUST pass through
+`pam_wrapper` and `nss_wrapper`. Negative, local — each test also
+authenticates a user for whom no group has a configuration file and confirms
+that the supplementary group's settings are not applied.
+**Links:** REQ-CONFIG-CFG-006, REQ-CONFIG-SEC-002, REQ-AUTH-AUTH-021
+
 ---
 
 ## SEC

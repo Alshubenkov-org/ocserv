@@ -1,3 +1,6 @@
 root:x:@ROOTGID@:
 group1:x:5000:
 group2:x:5001:
+primarygrp:x:5100:
+secondary:x:5101:testsec
+justprimary:x:5102:

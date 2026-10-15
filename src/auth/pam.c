@@ -367,6 +367,14 @@ static int pam_auth_group(void *ctx, const char *suggested, char *groupname,
 				   groupname_size);
 }
 
+static int pam_user_group_list(void *ctx, void *pool, char **groups,
+			       unsigned int *groups_size)
+{
+	struct pam_ctx_st *pctx = ctx;
+
+	return get_user_auth_groups(pool, pctx->username, groups, groups_size);
+}
+
 static int pam_auth_user(void *ctx, char *username, int username_size)
 {
 	const char *user = NULL;
@@ -422,15 +430,17 @@ static void pam_group_list(void *pool, void *_additional, char ***groupname,
 	unix_group_list(pool, min, groupname, groupname_size);
 }
 
-const struct auth_mod_st pam_auth_funcs = { .type = AUTH_TYPE_PAM |
-						    AUTH_TYPE_USERNAME_PASS,
-					    .vhost_init = pam_vhost_init,
-					    .auth_init = pam_auth_init,
-					    .auth_deinit = pam_auth_deinit,
-					    .auth_msg = pam_auth_msg,
-					    .auth_pass = pam_auth_pass,
-					    .auth_group = pam_auth_group,
-					    .auth_user = pam_auth_user,
-					    .group_list = pam_group_list };
+const struct auth_mod_st pam_auth_funcs = {
+	.type = AUTH_TYPE_PAM | AUTH_TYPE_USERNAME_PASS,
+	.vhost_init = pam_vhost_init,
+	.auth_init = pam_auth_init,
+	.auth_deinit = pam_auth_deinit,
+	.auth_msg = pam_auth_msg,
+	.auth_pass = pam_auth_pass,
+	.auth_group = pam_auth_group,
+	.auth_group_list = pam_user_group_list,
+	.auth_user = pam_auth_user,
+	.group_list = pam_group_list
+};
 
 #endif

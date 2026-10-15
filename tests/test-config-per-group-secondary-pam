@@ -1,0 +1,6 @@
+#!/bin/sh
+
+CONFIG_PER_GROUP_AUTH=pam
+export CONFIG_PER_GROUP_AUTH
+
+exec "$(dirname "$0")/test-config-per-group-secondary"

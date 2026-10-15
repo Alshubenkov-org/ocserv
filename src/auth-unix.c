@@ -86,6 +86,47 @@ int get_user_auth_group(const char *username, const char *suggested,
 	return 0;
 }
 
+/* Fills 'groups' (up to MAX_GROUPS entries, allocated from 'pool') with the
+ * names of all groups the user belongs to, including the primary and any
+ * supplementary groups, and sets '*groups_size'. Groups whose GID cannot be
+ * resolved to a name are skipped. Returns zero on success (an empty list is
+ * still success, e.g. for an unknown user).
+ */
+int get_user_auth_groups(void *pool, const char *username, char **groups,
+			 unsigned int *groups_size)
+{
+	struct passwd *pwd;
+	struct group *grp;
+	gid_t gids[MAX_GROUPS];
+	int ngroups = ARRAY_SIZE(gids);
+	unsigned int i;
+	int ret;
+
+	*groups_size = 0;
+
+	pwd = getpwnam(username);
+	if (pwd == NULL)
+		return 0;
+
+	ret = getgrouplist(username, pwd->pw_gid, gids, &ngroups);
+	if (ret <= 0)
+		return 0;
+
+	for (i = 0; i < (unsigned int)ngroups && *groups_size < MAX_GROUPS;
+	     i++) {
+		grp = getgrgid(gids[i]);
+		if (grp == NULL)
+			continue;
+
+		groups[*groups_size] = talloc_strdup(pool, grp->gr_name);
+		if (groups[*groups_size] == NULL)
+			break;
+		(*groups_size)++;
+	}
+
+	return 0;
+}
+
 void unix_group_list(void *pool, unsigned int gid_min, char ***groupname,
 		     unsigned int *groupname_size)
 {

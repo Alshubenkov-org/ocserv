@@ -1,4 +1,8 @@
 * Version 1.5.1 (unreleased)
+- config-per-group now considers all of a user's groups (primary and
+  supplementary) when no group is explicitly selected, applying the
+  configuration of the first group that has a file in the config-per-group
+  directory, instead of only the primary group (#753).
 - Send the RADIUS session ID as Acct-Session-Id in the Access-Request (#751)
 - Hardened per-user/group configuration file lookup against path-traversal;
   a malformed per-user/group or default configuration file now causes the

@@ -1,0 +1,186 @@
+#!/bin/bash
+#
+# Copyright (C) 2024 Nikos Mavrogiannopoulos
+#
+# This file is part of ocserv.
+#
+# ocserv is free software; you can redistribute it and/or modify it
+# under the terms of the GNU General Public License as published by the
+# Free Software Foundation; either version 2 of the License, or (at
+# your option) any later version.
+#
+# ocserv is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <http://www.gnu.org/licenses/>.
+#
+
+# Verifies that config-per-group considers a user's supplementary groups when
+# no group is explicitly selected (#753).
+#
+# 'testsec' belongs to groups "primarygrp,secondary" (in that order).
+# There is NO config-per-group file for "primarygrp", but there IS one for
+# "secondary". Since the user does not select a group, the server must skip the
+# first group (no file) and apply the configuration of "secondary" (positive).
+# Before the fix, only the first group was consulted, so no per-group config
+# was applied.
+#
+# 'testnoc' belongs only to "justprimary", which has no config-per-group file;
+# it must NOT receive the "secondary" configuration (negative).
+
+OCCTL="${OCCTL:-../src/occtl/occtl}"
+SERV="${SERV:-../src/ocserv}"
+srcdir=${srcdir:-.}
+PIDFILE=ocserv-pid.$$.tmp
+CLIPID=oc-pid.$$.tmp
+PATH=${PATH}:/usr/sbin
+IP=$(command -v ip)
+OUTFILE=traffic.$$.tmp
+AUTH_BACKEND=${CONFIG_PER_GROUP_AUTH:-plain}
+
+. `dirname $0`/common.sh
+
+eval "${GETPORT}"
+
+if test -z "${IP}";then
+	echo "no IP tool is present"
+	exit 1
+fi
+
+if test "$(id -u)" != "0";then
+	echo "This test must be run as root"
+	exit 77
+fi
+
+echo "Testing config-per-group with supplementary (secondary) groups..."
+
+function finish {
+  set +e
+  echo " * Cleaning up..."
+  test -n "${PIDFILE}" && kill $(cat ${PIDFILE}) >/dev/null 2>&1 && rm -f ${PIDFILE} >/dev/null 2>&1
+  test -n "${CLIPID}" && kill $(cat ${CLIPID}) >/dev/null 2>&1
+  test -n "${CLIPID}" && rm -f ${CLIPID} >/dev/null 2>&1
+  test -n "${CONFIG}" && rm -f ${CONFIG} >/dev/null 2>&1
+  test -n "${PAM_WRAPPER_SERVICE_DIR}" && rm -rf "${PAM_WRAPPER_SERVICE_DIR}" >/dev/null 2>&1
+  rm -f ${OUTFILE} 2>&1
+}
+trap finish EXIT
+
+# server address
+OCCTL_SOCKET=./occtl-cpg-sec-$$.socket
+ROUTE1=192.168.4.0/24
+
+. `dirname $0`/random-net.sh
+. `dirname $0`/ns.sh
+
+# Run servers
+update_config config-per-group.config
+if test "${AUTH_BACKEND}" = "pam";then
+	PAM_WRAPPER_SERVICE_DIR="${builddir}/pam-cpg-$$.tmp"
+	mkdir -p "${PAM_WRAPPER_SERVICE_DIR}"
+	cp "${srcdir}/data/pam/passdb.templ" "${PAM_WRAPPER_SERVICE_DIR}/passdb"
+	cp "${builddir}/data/pam/ocserv" "${PAM_WRAPPER_SERVICE_DIR}/ocserv"
+	sed -i -e 's|%PAM_WRAPPER_SERVICE_DIR%|'${PAM_WRAPPER_SERVICE_DIR}'|g' \
+		"${PAM_WRAPPER_SERVICE_DIR}/ocserv"
+	cp "${builddir}/data/pam/nss-passwd" \
+		"${PAM_WRAPPER_SERVICE_DIR}/nss-passwd"
+	cp "${builddir}/data/pam/nss-group" \
+		"${PAM_WRAPPER_SERVICE_DIR}/nss-group"
+	sed -i -e 's|^auth = "plain.*|auth = "pam"|' "${CONFIG}"
+fi
+if test "$VERBOSE" = 1;then
+	DEBUG="-d 6"
+fi
+
+if test "${AUTH_BACKEND}" = "pam";then
+	${CMDNS2} env \
+		LD_PRELOAD=libnss_wrapper.so:libpam_wrapper.so \
+		PAM_WRAPPER=1 \
+		PAM_WRAPPER_SERVICE_DIR="${PAM_WRAPPER_SERVICE_DIR}" \
+		NSS_WRAPPER_PASSWD="${PAM_WRAPPER_SERVICE_DIR}/nss-passwd" \
+		NSS_WRAPPER_GROUP="${PAM_WRAPPER_SERVICE_DIR}/nss-group" \
+		${SERV} -p ${PIDFILE} -f -c ${CONFIG} ${DEBUG} &
+else
+	${CMDNS2} ${SERV} -p ${PIDFILE} -f -c ${CONFIG} ${DEBUG} &
+fi
+
+sleep 4
+
+#
+# Positive: user whose secondary group (not the first one) has a config file.
+#
+USERNAME=testsec
+PASSWORD=test
+echo " * Connecting '${USERNAME}' (secondary group has the config)..."
+( echo "${PASSWORD}" | ${CMDNS1} ${OPENCONNECT} ${ADDRESS}:${PORT} -u ${USERNAME} --servercert=pin-sha256:xp3scfzy3rOQsv9NcOve/8YVVv+pHr4qNCXEXrNl5s8= -s ${srcdir}/scripts/vpnc-script --pid-file=${CLIPID} --passwd-on-stdin -b )
+if test $? != 0;then
+	echo "Could not connect to server"
+	exit 1
+fi
+
+set -e
+${CMDNS1} ping -c 3 ${VPNADDR} >/dev/null 2>&1
+set +e
+
+${OCCTL} -s ${OCCTL_SOCKET} show user ${USERNAME} >${OUTFILE}
+if test $? != 0;then
+	echo "occtl didn't find connected user!"
+	exit 1
+fi
+cat ${OUTFILE}
+
+grep "DNS: 2\.2\.2\.2" ${OUTFILE} >/dev/null
+if test $? != 0;then
+	${OCCTL} -s ${OCCTL_SOCKET} show user ${USERNAME}
+	echo "FAIL: secondary group config was not applied (DNS 2.2.2.2 missing)"
+	exit 1
+fi
+
+grep "2\.2\.2\.0/255\.255\.255\.0" ${OUTFILE}|grep Routes >/dev/null
+if test $? != 0;then
+	${OCCTL} -s ${OCCTL_SOCKET} show user ${USERNAME}
+	echo "FAIL: secondary group config was not applied (route 2.2.2.0/24 missing)"
+	exit 1
+fi
+
+test -n "${CLIPID}" && kill $(cat ${CLIPID}) >/dev/null 2>&1
+sleep 2
+
+#
+# Negative: user whose only group has no config file; the "secondary"
+# configuration must not be applied to them.
+#
+USERNAME=testnoc
+PASSWORD=test
+echo " * Connecting '${USERNAME}' (no group has a config)..."
+rm -f ${CLIPID}
+( echo "${PASSWORD}" | ${CMDNS1} ${OPENCONNECT} ${ADDRESS}:${PORT} -u ${USERNAME} --servercert=pin-sha256:xp3scfzy3rOQsv9NcOve/8YVVv+pHr4qNCXEXrNl5s8= -s ${srcdir}/scripts/vpnc-script --pid-file=${CLIPID} --passwd-on-stdin -b )
+if test $? != 0;then
+	echo "Could not connect to server"
+	exit 1
+fi
+
+set -e
+${CMDNS1} ping -c 3 ${VPNADDR} >/dev/null 2>&1
+set +e
+
+${OCCTL} -s ${OCCTL_SOCKET} show user ${USERNAME} >${OUTFILE}
+if test $? != 0;then
+	echo "occtl didn't find connected user!"
+	exit 1
+fi
+cat ${OUTFILE}
+
+grep "DNS: 2\.2\.2\.2" ${OUTFILE} >/dev/null
+if test $? = 0;then
+	${OCCTL} -s ${OCCTL_SOCKET} show user ${USERNAME}
+	echo "FAIL: '${USERNAME}' wrongly received the 'secondary' group configuration"
+	exit 1
+fi
+
+test -n "${CLIPID}" && kill $(cat ${CLIPID}) >/dev/null 2>&1
+
+exit 0

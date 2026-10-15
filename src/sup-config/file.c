@@ -368,17 +368,69 @@ static int read_sup_config_file(SecmSessionReplyMsg *msg, void *pool,
 	return 0;
 }
 
+/* Returns non-zero if a per-group configuration file named 'name' exists
+ * (and is a regular file reachable without following symlinks) under 'dir'.
+ * 'name' is untrusted, so it is rejected if it could escape 'dir'. Used to
+ * pick, among a user's groups, the first one that actually has a file.
+ */
+static int group_has_config(const char *dir, const char *name)
+{
+	int dfd, fd;
+
+	if (!is_safe_path_component(name))
+		return 0;
+
+	dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (dfd < 0)
+		return 0;
+
+	fd = openat(dfd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	close(dfd);
+
+	if (fd < 0)
+		return 0;
+
+	close(fd);
+	return 1;
+}
+
+/* Selects which group's configuration to load. If the user explicitly
+ * requested a group, that (already resolved) group is used. Otherwise the
+ * first of the user's groups (primary or supplementary) that actually has a
+ * file in the config-per-group directory is used, falling back to the
+ * primary group.
+ */
+static const char *select_group(ReloadableConfig *cfg, client_entry_st *entry)
+{
+	unsigned int i;
+
+	if (entry->req_group_name[0] != 0)
+		return entry->acct_info.groupname;
+
+	for (i = 0; i < entry->groups_size; i++) {
+		if (group_has_config(cfg->per_group_dir, entry->groups[i]))
+			return entry->groups[i];
+	}
+
+	return entry->acct_info.groupname;
+}
+
 static int get_sup_config(ReloadableConfig *cfg, client_entry_st *entry,
 			  SecmSessionReplyMsg *msg, void *pool)
 {
 	int ret;
 
-	if (cfg->per_group_dir != NULL && entry->acct_info.groupname[0] != 0) {
-		ret = read_sup_config_file(msg, pool, cfg->per_group_dir,
-					   entry->acct_info.groupname,
-					   cfg->default_group_conf, "group");
-		if (ret < 0)
-			return ret;
+	if (cfg->per_group_dir != NULL) {
+		const char *group = select_group(cfg, entry);
+
+		if (group[0] != 0) {
+			ret = read_sup_config_file(msg, pool,
+						   cfg->per_group_dir, group,
+						   cfg->default_group_conf,
+						   "group");
+			if (ret < 0)
+				return ret;
+		}
 	}
 
 	if (cfg->per_user_dir != NULL) {

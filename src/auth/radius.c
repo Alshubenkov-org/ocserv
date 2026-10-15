@@ -193,6 +193,24 @@ static int radius_auth_group(void *ctx, const char *suggested, char *groupname,
 	return 0;
 }
 
+static int radius_user_group_list(void *ctx, void *pool, char **groups,
+				  unsigned int *groups_size)
+{
+	struct radius_ctx_st *pctx = ctx;
+	unsigned int i;
+
+	*groups_size = 0;
+	for (i = 0; i < pctx->groupnames_size && *groups_size < MAX_GROUPS;
+	     i++) {
+		groups[*groups_size] = talloc_strdup(pool, pctx->groupnames[i]);
+		if (groups[*groups_size] == NULL)
+			break;
+		(*groups_size)++;
+	}
+
+	return 0;
+}
+
 static int radius_auth_user(void *ctx, char *username, int username_size)
 {
 	/* do not update username */
@@ -699,6 +717,7 @@ const struct auth_mod_st radius_auth_funcs = {
 	.auth_pass = radius_auth_pass,
 	.auth_user = radius_auth_user,
 	.auth_group = radius_auth_group,
+	.auth_group_list = radius_user_group_list,
 	.group_list = NULL
 };
 
