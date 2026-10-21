@@ -164,6 +164,32 @@ where an 8 KiB signal stack is rejected, with no `sigaltstack: Out of memory`
 in the worker's log.
 **Links:** —
 
+### REQ-WORKER-INIT-008 — seccomp allowlist permits uname() for kernel TLS
+
+**Requirement:** `disable_system_calls()` MUST allow `uname`. When the
+worker lets GnuTLS use kernel TLS (REQ-WORKER-NET-005), GnuTLS attaches the
+`tls` ULP to the socket, and calls `uname()` to check the kernel version
+before it gives the keys to the kernel (`_gnutls_ktls_set_keys()`). If that
+call fails (`ENOSYS`), GnuTLS stays in user space and leaves a `tls` ULP
+without keys on the socket; under `USE_SECCOMP_TRAP` the worker is killed.
+The worker's own check, `ktls_unusable_reason()`, also calls `uname()`,
+after the filter is installed: without `uname`, the worker keeps kTLS off.
+GnuTLS's list of the system calls it needs in a sandbox does not mention
+this one (https://gitlab.com/gnutls/gnutls/-/work_items/1972); the filter
+MUST be checked against that list when GnuTLS updates it.
+**Strength:** MUST
+**Status:** DERIVED
+**Source:** src/worker-privs.c `disable_system_calls()`
+(`ADD_SYSCALL(uname, 0)`); src/tlslib.c `ktls_unusable_reason()`
+**Acceptance:** positive, CI (root) — `tests/test-ktls` runs the server with
+`isolate-workers` on (unless ASAN or coverage turn it off) and a GnuTLS
+configuration that enables kTLS; where kTLS works reliably, it fails unless
+the kernel holds the keys of the server's socket, which without `uname` has
+no `tls` ULP, or a `tls` ULP without keys if only GnuTLS's call failed.
+Under `USE_SECCOMP_TRAP`, a worker without `uname` is killed before its
+handshake, which the test reports as a failure.
+**Links:** REQ-WORKER-INIT-005, REQ-WORKER-NET-005
+
 ---
 
 ## AUTH
@@ -338,7 +364,7 @@ next method (REQ-WORKER-AUTH-007). `LOG_ERR` is reserved for
 `cert_req == GNUTLS_CERT_REQUIRE`, where the missing certificate is fatal.
 **Strength:** MUST
 **Status:** DERIVED
-**Source:** src/tlslib.c:292-385 (`verify_certificate_cb`)
+**Source:** src/tlslib.c `verify_certificate_cb()`
 **Acceptance:** positive, `tests/test-cert-opt-pass` — connecting without a
 client certificate to a vhost with `auth = "plain[...]"`,
 `enable-auth = "certificate"` MUST NOT produce a `LOG_ERR` "no certificate
@@ -545,46 +571,63 @@ the client's records do not wait behind TUN bursts (#762). Each loop MUST
 stop as soon as nothing more is ready, and the TLS and DTLS loops also once
 `tun_enqueue_write()` has paused the input watchers, as a further packet
 would find the TUN write slot busy and be dropped. The DTLS loop MUST also
-stop once its session has ended (REQ-WORKER-NET-007).
+stop once its session has ended (REQ-WORKER-NET-007). With kernel TLS, the
+TLS loop MUST also handle the packets that its reads have already returned,
+which the socket does not signal (REQ-WORKER-NET-009).
 **Strength:** MUST
 **Status:** DERIVED
-**Source:** src/worker-vpn.c:113-116 (`READ_BURST_MAX`), src/worker-vpn.c:1674-1676
-and src/worker-vpn.c:1811-1813 (`dtls_mainloop()` and `tls_mainloop()` report
-whether they read a record), src/worker-vpn.c:3136-3160 (`tls_watcher_cb`),
-src/worker-vpn.c:3162-3181 (`tun_watcher_cb`), src/worker-vpn.c:3183-3214
-(`dtls_watcher_cb`); src/worker-vpn.c:2641, src/tun.c:755 and
-src/worker-misc.c:142 (non-blocking TLS socket, TUN device and UDP socket)
+**Source:** src/worker-vpn.c `READ_BURST_MAX`, `dtls_mainloop()` and
+`tls_mainloop()` (report whether they read a record), `tls_watcher_cb()`,
+`tun_watcher_cb()`, `dtls_watcher_cb()`; the non-blocking TLS socket, TUN
+device and UDP socket: src/worker-vpn.c `connect_handler()`, src/tun.c
+`open_tun()`, src/worker-misc.c `handle_commands_from_main()`
+(`set_non_block()`)
 **Acceptance:** positive, CI (root) — `tests/test-cstp-burst`: CSTP records
 sent back to back are all answered while the client sends nothing more, so
 a loop that waited for one more record would hold back the last reply.
 Negative, CI (root) — the same test: a malformed record within a burst still
 ends the session (REQ-PROTO-DATA-001). The TUN and DTLS loops are exercised
 by every test that sends traffic through the tunnel.
-**Links:** REQ-PROTO-DATA-001, REQ-WORKER-NET-007
+**Links:** REQ-PROTO-DATA-001, REQ-WORKER-NET-007, REQ-WORKER-NET-009
 
-### REQ-WORKER-NET-005 — GnuTLS keeps the worker's TLS session in user space, even when its configuration enables kernel TLS
+### REQ-WORKER-NET-005 — GnuTLS keeps the worker's TLS session in user space unless kernel TLS works reliably
 
-**Requirement:** The worker MUST give the TLS session of the client's
-connection its own pull function, which reads as GnuTLS's default one does
-(`recv()` on the connection), so that GnuTLS never hands the session to the
-kernel (kTLS). The worker does not work on kTLS sessions (#766); among
-other problems, with GnuTLS 3.8.13 `gnutls_record_recv_packet()`, which reads
-the tunnel's packets, has no kTLS path
-(https://gitlab.com/gnutls/gnutls/-/work_items/1968). A GnuTLS built with
-kTLS enables it when its system-wide configuration has `ktls = true`, offers
-applications no documented way to keep it off, and does not enable it on a
-session that has its own pull or push function (lib/handshake.c:2881-2889 in
-GnuTLS 3.8.13). This requirement MUST be re-validated when GnuTLS fixes that
-issue or documents such a way.
+**Requirement:** Unless kernel TLS (kTLS) works reliably, the worker MUST
+give the TLS session of the client's connection its own pull function,
+which reads as GnuTLS's default one does (`recv()` on the connection), so
+that GnuTLS keeps the session in user space. kTLS works reliably with GnuTLS
+3.8.13 or later on Linux 6.14 or later (`ktls_unusable_reason()`): key
+updates on a kTLS session need Linux 6.14 and GnuTLS 3.8.10, and GnuTLS
+before 3.8.13 gives the kernel a wrong IV for ChaCha20-Poly1305 under TLS
+1.2. Then the worker leaves the transport to GnuTLS, which uses kTLS when
+its configuration has `ktls = true`, and works around the limitations of
+GnuTLS's kTLS: REQ-WORKER-NET-009 (the tunnel's packets), REQ-WORKER-NET-010
+(the authentication's requests), REQ-WORKER-INIT-008 (`uname()`) and
+REQ-PROTO-CTRL-001 (TLS 1.2 rekeys). The main process logs which case
+applies when it starts.
+
+GnuTLS has no documented way for an application to keep kTLS off, but it
+does not enable it on a session that has its own pull or push function
+(`gnutls_handshake()`, lib/handshake.c:2881-2889 in GnuTLS 3.8.13), which
+this requirement relies on. It MUST be re-validated when GnuTLS fixes its
+kTLS issues (gnutls#1968, #1972, #1973) or documents such a way: the
+workarounds can then go.
 **Strength:** MUST
 **Status:** DERIVED
-**Source:** src/worker-vpn.c:863-873 (`tls_pull`), src/worker-vpn.c:981
-**Acceptance:** local, manual (root, a GnuTLS built with kTLS, the `tls`
-kernel module) — with `ktls = true` in the `[global]` section of the GnuTLS
-configuration, `gnutls-cli` gets kTLS on its connection to the server
-(`ss -ti` lists `tcp-ulp-tls` on its socket), while the server's end of a
-VPN session's connection has no `tls` ULP and the tunnel carries traffic.
-**Links:** REQ-WORKER-INIT-005
+**Source:** src/tlslib.c `ktls_unusable_reason()`; src/worker-vpn.c
+`tls_pull()`, `vpn_server()` (`gnutls_transport_set_pull_function()`);
+src/main.c `main()` (logs "kernel TLS is ...")
+**Acceptance:** positive and negative, CI (root) — `tests/test-ktls` runs
+the server with a GnuTLS configuration that enables kTLS, and is skipped
+(77) if `gnutls-cli`, with the same configuration, completes a handshake
+with the server without getting kTLS on its own connection; it fails if
+the handshake does not complete. The server's end of the connection MUST
+hold the kTLS keys with GnuTLS 3.8.13 or later on Linux 6.14 or later, and
+have no `tls` ULP otherwise; in both cases traffic through the tunnel over
+TLS 1.3 and TLS 1.2, and a login whose client sends the password 0.5 s
+after the login form, MUST work.
+**Links:** REQ-WORKER-INIT-005, REQ-WORKER-INIT-008, REQ-WORKER-NET-009,
+REQ-WORKER-NET-010, REQ-PROTO-CTRL-001
 
 ### REQ-WORKER-NET-006: The DTLS handshake starts only after setup completes, and processes the buffered ClientHello without a new socket event
 
@@ -640,6 +683,72 @@ default route since the option was added. An explicit
 `tunnel-all-dns = false` has no effect on a full tunnel.
 **Links:** REQ-CONFIG-CFG-013, REQ-PROTO-CONN-007
 
+### REQ-WORKER-NET-009 — With kernel TLS receive, CSTP packets are split from the decrypted stream
+
+**Requirement:** When GnuTLS has handed the receive direction of the CSTP
+session to the kernel (`gnutls_transport_is_ktls_enabled()` reports
+`GNUTLS_KTLS_RECV`, REQ-WORKER-NET-005), `cstp_recv_packet()` MUST read
+with `gnutls_record_recv()` into a per-session buffer of 2^14 bytes and
+return one CSTP packet per call, delimited by the length in its header,
+keeping a partial packet for the next read. As soon as a header is in the
+buffer, the session MUST end if its magic bytes or byte 7 are wrong, or if
+it announces more than a TLS record holds (2^14 bytes, REQ-PROTO-DATA-001).
+The packets left in the buffer MUST be handled without waiting for the
+socket, which does not signal them: `tls_watcher_cb()` handles them in the
+same wakeup, past `READ_BURST_MAX` but without reading again
+(REQ-WORKER-NET-004), and `tun_write_watcher_cb()` once the TUN write slot
+is free. Without kTLS receive, `cstp_recv_packet()` MUST keep returning one
+TLS record per call (`gnutls_record_recv_packet()`).
+
+This works around `gnutls_record_recv_packet()` having no kTLS path
+(https://gitlab.com/gnutls/gnutls/-/work_items/1968); it MUST be
+re-validated when GnuTLS fixes that.
+**Strength:** MUST
+**Status:** DERIVED
+**Source:** src/tlslib.c `CSTP_MAX_PACKET_SIZE`, `cstp_ktls_recv_enabled()`,
+`cstp_rx_packet_size()`, `cstp_recv_pending()`, `cstp_recv_stream_packet()`,
+`cstp_recv_packet()`; src/tlslib.h `cstp_header_valid()`,
+`cstp_packet_size()`; src/worker.h `cstp_rx_st`, `worker_st.cstp_rx`;
+src/worker-vpn.c `tls_watcher_cb()`, `tun_write_watcher_cb()`
+**Acceptance:** unit, local and CI — `tests/cstp-stream.c`: packets of up
+to 2^14 bytes, written in TLS records of random sizes, are returned one by
+one, with `cstp_recv_pending()`; a wrong magic, a non-zero byte 7 and a
+packet of 2^14 + 1 bytes are rejected without waiting for more data.
+Positive and negative, root, where the server uses kTLS — `tests/test-ktls`:
+bursts of echo requests, DPD requests and keepalives, whose records reach
+the server together, are all answered with the payload that was sent
+(`oc-client.py cstp-traffic`); a malformed header, and a header announcing
+2^14 + 1 bytes, close the connection (`cstp-malformed` and
+`cstp-malformed --oversized`).
+**Links:** REQ-PROTO-DATA-001, REQ-WORKER-NET-004, REQ-WORKER-NET-005
+
+### REQ-WORKER-NET-010 — With kernel TLS receive, the worker waits for the client's HTTP requests as a blocking read does
+
+**Requirement:** When GnuTLS has handed the receive direction of the
+session to the kernel and `gnutls_record_recv()` fails with
+`GNUTLS_E_AGAIN`, `cstp_recv()` MUST wait with `poll()` until the socket is
+readable, without a timeout of its own, and read again; an interrupted wait
+MUST count as an interrupted read. Until the CONNECT request the socket
+blocks, and only `auth-timeout` bounds the wait, but GnuTLS reads kTLS
+sockets with `MSG_DONTWAIT`
+(https://gitlab.com/gnutls/gnutls/-/work_items/1973): without this wait,
+the worker closed the connection when the client's next request came more
+than about 100 ms after the previous reply, as when a user types a
+password. It MUST be re-validated when GnuTLS reads kTLS sockets according
+to their mode.
+**Strength:** MUST
+**Status:** DERIVED
+**Source:** src/tlslib.c `cstp_recv()`; src/worker-vpn.c `vpn_server()`
+(the `auth-timeout` alarm, and the HTTP requests it reads with
+`cstp_recv()`)
+**Acceptance:** positive, root, where the server uses kTLS —
+`tests/test-ktls`: a client that sends the password 0.5 s after the login
+form, over the same connection, gets the session cookie (`oc-client.py
+login --pause 0.5`). Negative, the same — a client that sends nothing
+after the login form is disconnected when `auth-timeout` (3 s) expires
+(`oc-client.py idle-login`).
+**Links:** REQ-WORKER-NET-005, REQ-WORKER-NET-009
+
 ## Completeness notes
 
 - **`worker-vpn.c` main loops** (`tls_mainloop`, `dtls_mainloop`,
@@ -652,7 +761,9 @@ default route since the option was added. An explicit
   REQ-WORKER-NET-* if a process-boundary-relevant invariant is found in
   these loops, e.g. bounds-checking of attacker-controlled length fields
   before `tun_enqueue_write`.]` How many packets or records the event loop
-  reads per wakeup is REQ-WORKER-NET-004.
+  reads per wakeup is REQ-WORKER-NET-004. The CSTP length check of the
+  kernel TLS receive path, which buffers data by that length, is
+  REQ-WORKER-NET-009.
 - **`worker-kkdcp.c`** (GSSAPI KKDCP proxying, 334 lines): not examined in
   this pass. `[UNDOCUMENTED: candidate REQ-WORKER-AUTH-* / REQ-WORKER-NET-*
   covering how KKDCP requests are validated/forwarded — this is a

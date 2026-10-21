@@ -88,6 +88,16 @@ if maxmind_dep.found() and python3.found()
     env: test_env, workdir: test_workdir, timeout: 30)
 endif
 
+# cstp-stream: CSTP packets split from a TLS byte stream, as with kernel TLS
+# (REQ-WORKER-NET-009). Textually includes tlslib.c so that the static
+# cstp_recv_stream_packet() is accessible from the test.
+cstp_stream_exe = executable('cstp-stream', 'cstp-stream.c',
+  dependencies: test_base_deps + [gnutls_dep],
+  include_directories: test_inc,
+)
+test('cstp-stream', cstp_stream_exe, env: test_env, workdir: test_workdir,
+  timeout: 120)
+
 # config-inherit: exercises vhost config inheritance (#705).
 # Textually includes config.c and its dependencies so that the static
 # parse_cfg_file() is accessible from the test.  Requires gnutls (for
@@ -371,7 +381,7 @@ if get_option('root-tests')
     'disconnect-user', 'disconnect-user2', 'terminate-commands',
     'ping-leases', 'test-ban-local', 'test-client-bypass-protocol',
     'ipv6-small-net', 'test-camouflage', 'test-camouflage-norealm',
-    'vhost-traffic', 'defvhost-traffic',
+    'vhost-traffic', 'defvhost-traffic', 'test-ktls',
     'test-occtl', 'test-occtl-commands', 'no-ipv6-ocv3',
     'test-config-per-group', 'test-config-per-group-url-pass',
     'test-config-per-group-url-cert', 'test-multiple-client-ip',

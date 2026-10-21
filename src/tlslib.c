@@ -24,6 +24,10 @@
 #include <gnutls/crypto.h>
 #include <gnutls/pkcs11.h>
 #include <gnutls/abstract.h>
+#if GNUTLS_VERSION_NUMBER >= 0x030703
+/* declares gnutls_transport_is_ktls_enabled() before GnuTLS 3.8.0 */
+#include <gnutls/socket.h>
+#endif /* GNUTLS_VERSION_NUMBER >= 0x030703 */
 #include <errno.h>
 #include <stdlib.h>
 #include <stdarg.h>
@@ -31,6 +35,7 @@
 #include <string.h>
 #include <sys/types.h>
 #include <sys/stat.h>
+#include <sys/utsname.h>
 #include <poll.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -118,10 +123,150 @@ ssize_t cstp_send_file(worker_st *ws, const char *file)
 	return total;
 }
 
+/* A CSTP packet travels in a single TLS record (REQ-PROTO-DATA-001), and a
+ * TLS record carries at most 2^14 bytes of data (RFC 8446, section 5.1). */
+#define CSTP_MAX_PACKET_SIZE 16384
+
+#if GNUTLS_VERSION_NUMBER >= 0x030703
+/* GnuTLS 3.7.3 built without kTLS returns an error code */
+bool cstp_ktls_enabled(worker_st *ws)
+{
+	/* the return type is an enum: convert before comparing with 0 */
+	int flags = gnutls_transport_is_ktls_enabled(ws->session);
+
+	return flags > 0;
+}
+
+static bool cstp_ktls_recv_enabled(worker_st *ws)
+{
+	int flags = gnutls_transport_is_ktls_enabled(ws->session);
+
+	return flags > 0 && (flags & GNUTLS_KTLS_RECV) != 0;
+}
+#else
+bool cstp_ktls_enabled(worker_st *ws)
+{
+	return false;
+}
+
+static bool cstp_ktls_recv_enabled(worker_st *ws)
+{
+	return false;
+}
+#endif /* GNUTLS_VERSION_NUMBER >= 0x030703 */
+
+/* Why workers keep GnuTLS from using kernel TLS, or NULL if they let it
+ * (REQ-WORKER-NET-005): a TLS 1.3 session survives its key updates only if
+ * the kernel can change the keys (Linux 6.14) and GnuTLS uses that (3.8.10),
+ * and GnuTLS gives the kernel a wrong IV for ChaCha20-Poly1305 under TLS 1.2
+ * before 3.8.13. */
+const char *ktls_unusable_reason(void)
+{
+#ifdef __linux__
+	struct utsname u;
+	unsigned int major, minor;
+
+	if (gnutls_check_version("3.8.13") == NULL)
+		return "GnuTLS is older than 3.8.13";
+	if (uname(&u) != 0 || sscanf(u.release, "%u.%u", &major, &minor) != 2)
+		return "the kernel version is unknown";
+	if (major < 6 || (major == 6 && minor < 14))
+		return "the kernel cannot update kTLS keys before Linux 6.14";
+	return NULL;
+#else
+	return "kTLS is only used on Linux";
+#endif /* __linux__ */
+}
+
+/* Returns the size of the CSTP packet at the start of rx, 0 if more data is
+ * needed, or GNUTLS_E_UNEXPECTED_PACKET_LENGTH if rx cannot start a CSTP
+ * packet: its header is not valid, or announces more than a TLS record holds. */
+static ssize_t cstp_rx_packet_size(const cstp_rx_st *rx)
+{
+	const uint8_t *p;
+	size_t size;
+
+	if (rx->len < 8)
+		return 0;
+
+	p = rx->buf + rx->off;
+	if (!cstp_header_valid(p))
+		return GNUTLS_E_UNEXPECTED_PACKET_LENGTH;
+
+	size = cstp_packet_size(p);
+	if (size > CSTP_MAX_PACKET_SIZE)
+		return GNUTLS_E_UNEXPECTED_PACKET_LENGTH;
+
+	if (rx->len < size)
+		return 0;
+
+	return size;
+}
+
+/* Whether cstp_recv_packet() would return a packet, or fail, without reading
+ * from the socket. The socket does not signal data that were already read. */
+bool cstp_recv_pending(worker_st *ws)
+{
+	return cstp_rx_packet_size(&ws->cstp_rx) != 0;
+}
+
+/* When the kernel decrypts the received records (kTLS),
+ * gnutls_record_recv_packet() fails (GnuTLS bug #1968: workaround, see
+ * REQ-WORKER-NET-009), and gnutls_record_recv() returns the data of as many
+ * records as fit, the last one possibly in part. The CSTP channel is then
+ * read as a stream, split into packets with the length in their header. */
+static ssize_t cstp_recv_stream_packet(worker_st *ws, gnutls_datum_t *data)
+{
+	cstp_rx_st *rx = &ws->cstp_rx;
+	ssize_t ret, size;
+
+	size = cstp_rx_packet_size(rx);
+	if (size == 0) {
+		if (rx->buf == NULL) {
+			rx->buf = talloc_size(ws, CSTP_MAX_PACKET_SIZE);
+			if (rx->buf == NULL)
+				return GNUTLS_E_MEMORY_ERROR;
+		} else if (rx->off > 0) {
+			memmove(rx->buf, rx->buf + rx->off, rx->len);
+			rx->off = 0;
+		}
+
+		ret = gnutls_record_recv(ws->session, rx->buf + rx->len,
+					 CSTP_MAX_PACKET_SIZE - rx->len);
+		if (ret <= 0)
+			return ret;
+		rx->len += ret;
+
+		size = cstp_rx_packet_size(rx);
+		if (size == 0)
+			return GNUTLS_E_AGAIN;
+	}
+
+	if (size < 0) {
+		oclog(ws, LOG_INFO,
+		      "unexpected CSTP header: %02x%02x%02x%02x %02x%02x %02x %02x",
+		      rx->buf[rx->off], rx->buf[rx->off + 1],
+		      rx->buf[rx->off + 2], rx->buf[rx->off + 3],
+		      rx->buf[rx->off + 4], rx->buf[rx->off + 5],
+		      rx->buf[rx->off + 6], rx->buf[rx->off + 7]);
+		return size;
+	}
+
+	data->data = rx->buf + rx->off;
+	data->size = size;
+	rx->off += size;
+	rx->len -= size;
+
+	return size;
+}
+
 ssize_t cstp_recv_packet(worker_st *ws, gnutls_datum_t *data, void **p)
 {
 	ssize_t ret;
 	gnutls_packet_t packet = NULL;
+
+	if (cstp_ktls_recv_enabled(ws))
+		return cstp_recv_stream_packet(ws, data);
 
 	ret = gnutls_record_recv_packet(ws->session, &packet);
 	if (ret > 0) {
@@ -140,6 +285,19 @@ ssize_t cstp_recv(worker_st *ws, void *data, size_t data_size)
 
 	do {
 		ret = gnutls_record_recv(ws->session, data, data_size);
+		if (ret == GNUTLS_E_AGAIN && cstp_ktls_recv_enabled(ws)) {
+			/* GnuTLS reads kTLS sockets with MSG_DONTWAIT
+			 * (lib/system/ktls.c:1044 in 3.8.13), but this one
+			 * blocks: wait for data as recv() would, until the
+			 * auth-timeout alarm (REQ-WORKER-NET-010) */
+			struct pollfd pfd = { ws->conn_fd, POLLIN, 0 };
+
+			if (poll(&pfd, 1, -1) >= 0)
+				continue;
+			if (errno != EINTR)
+				return GNUTLS_E_PULL_ERROR;
+			ret = GNUTLS_E_INTERRUPTED;
+		}
 		if (ret == GNUTLS_E_AGAIN || ret == GNUTLS_E_INTERRUPTED) {
 			counter--;
 			ms_sleep(20);
@@ -271,7 +429,6 @@ static void tls_log_func(int level, const char *str)
 {
 	oc_syslog(LOG_DEBUG, "TLS[<%d>]: %s", level, str);
 }
-#endif /* UNDER_TEST */
 
 static void tls_audit_log_func(gnutls_session_t session, const char *str)
 {
@@ -288,7 +445,6 @@ static void tls_audit_log_func(gnutls_session_t session, const char *str)
 	}
 }
 
-#ifndef UNDER_TEST
 static int verify_certificate_cb(gnutls_session_t session)
 {
 	unsigned int status;
@@ -384,12 +540,12 @@ no_cert:
 fail:
 	return GNUTLS_E_CERTIFICATE_ERROR;
 }
-#endif /* UNDER_TEST */
 
 void tls_global_init(void)
 {
 	gnutls_global_set_audit_log_function(tls_audit_log_func);
 }
+#endif /* UNDER_TEST */
 
 void tls_vhost_init(struct vhost_cfg_st *vhost)
 {

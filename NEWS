@@ -36,8 +36,10 @@
   A virtual host that does not set 'auth' inherits 'auth', 'enable-auth'
   and 'acct'. 'kkdcp' is inherited from the top-level configuration if not
   set.
-- Prevent GnuTLS from handing its TLS connection to the kTLS until
-  known bugs are fixed (#766)
+- Prevent GnuTLS from handing its TLS connection to the kernel (kTLS)
+  unless kTLS works reliably: with GnuTLS 3.8.13 or later on Linux 6.14 or
+  later. There the worker works around GnuTLS's kTLS bugs, and asks clients
+  to rekey TLS 1.2 kTLS sessions with a new tunnel (#766)
 - Virtual hosts inherit the select-group labels of the default virtual host.
   A virtual host's select-group entries replace the inherited ones, which
   is now specified rather than a side effect, and an entry with an empty

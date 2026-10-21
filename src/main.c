@@ -1527,6 +1527,7 @@ int main(int argc, char *argv[])
 	void *main_pool, *config_pool;
 	main_server_st *s;
 	char *str;
+	const char *ktls_reason;
 	int i;
 	int processor_count = 0;
 
@@ -1742,6 +1743,13 @@ int main(int argc, char *argv[])
 	}
 
 	mslog(s, NULL, LOG_INFO, "initialized %s", PACKAGE_STRING);
+	ktls_reason = ktls_unusable_reason();
+	if (ktls_reason != NULL)
+		mslog(s, NULL, LOG_INFO, "kernel TLS is kept off: %s",
+		      ktls_reason);
+	else
+		mslog(s, NULL, LOG_INFO,
+		      "kernel TLS is used when the GnuTLS configuration enables it");
 
 	/* chdir to our chroot directory, to allow opening the sec-mod
 	 * socket if necessary. */
