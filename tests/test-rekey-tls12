@@ -70,6 +70,14 @@ if [ ! -f "${CPIDFILE}" ]; then
 	fail $PID "It was not possible to establish session!"
 fi
 
+# a TLS 1.2 session whose keys the kernel holds is asked to rekey with a new
+# tunnel instead (REQ-PROTO-CTRL-001), which test-ktls checks
+server_ktls "${PORT}" "${NSNAME2}"
+if test "${KTLS}" = on; then
+	echo "The server's socket uses kernel TLS, so the in-place rehandshake is not offered; skipping"
+	exit 77
+fi
+
 set -e
 ${CMDNS1} ping -c 3 ${VPNADDR}
 set +e

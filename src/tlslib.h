@@ -169,7 +169,24 @@ inline static void packet_deinit(void *p)
 		gnutls_packet_deinit(packet);
 }
 
+/* The CSTP header: 'S' 'T' 'F' 1, the 16-bit length of the payload, the
+ * packet type and a zero byte. p must hold at least 8 bytes. */
+static inline bool cstp_header_valid(const uint8_t *p)
+{
+	return p[0] == 'S' && p[1] == 'T' && p[2] == 'F' && p[3] == 1 && !p[7];
+}
+
+/* The size of the packet, header included, that starts with the valid CSTP
+ * header p. */
+static inline size_t cstp_packet_size(const uint8_t *p)
+{
+	return 8 + ((p[4] << 8) | p[5]);
+}
+
 ssize_t cstp_recv_packet(struct worker_st *ws, gnutls_datum_t *data, void **p);
+bool cstp_recv_pending(struct worker_st *ws);
+bool cstp_ktls_enabled(struct worker_st *ws);
+const char *ktls_unusable_reason(void);
 ssize_t dtls_recv_packet(struct dtls_st *dtls, gnutls_datum_t *data, void **p);
 
 /* Helper functions */

@@ -155,6 +155,9 @@ int disable_system_calls(struct worker_st *ws)
 #if defined(SYS_getrandom) || defined(__NR_getrandom)
 	ADD_SYSCALL(getrandom, 0); /* used by gnutls 3.5.x */
 #endif
+	/* GnuTLS checks the kernel version before it hands the session keys
+	 * to the kernel (kTLS); its sandbox docs omit it (gnutls#1972) */
+	ADD_SYSCALL(uname, 0);
 	ADD_SYSCALL(recvmsg, 0);
 	ADD_SYSCALL(sendmsg, 0);
 

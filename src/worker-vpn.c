@@ -864,8 +864,8 @@ static void check_camouflage_url(struct worker_st *ws)
 /* Reads as GnuTLS's default pull function does, so that GnuTLS keeps the
  * session in user space: it does not hand a session that has its own pull
  * function to the kernel (kTLS, lib/handshake.c:2881-2889 in GnuTLS 3.8.13),
- * and has no documented way to keep kTLS off. The worker does not support
- * kTLS (REQ-WORKER-NET-005). */
+ * and has no documented way to keep kTLS off. The worker uses kTLS only when
+ * it works reliably (REQ-WORKER-NET-005). */
 static ssize_t tls_pull(gnutls_transport_ptr_t ptr, void *data, size_t size)
 {
 	int fd = (long)ptr;
@@ -979,7 +979,8 @@ void vpn_server(struct worker_st *ws)
 
 	gnutls_transport_set_ptr(session,
 				 (gnutls_transport_ptr_t)(long)ws->conn_fd);
-	gnutls_transport_set_pull_function(session, tls_pull);
+	if (ktls_unusable_reason() != NULL)
+		gnutls_transport_set_pull_function(session, tls_pull);
 
 	set_resume_db_funcs(session);
 	gnutls_db_set_ptr(session, ws);
@@ -2565,8 +2566,10 @@ static int connect_handler(worker_st *ws)
 		SEND_ERR(ret);
 
 		/* if the peer isn't patched for safe renegotiation, always
-		 * require him to open a new tunnel. */
-		if (gnutls_safe_renegotiation_status(ws->session) != 0)
+		 * require him to open a new tunnel. GnuTLS cannot renegotiate
+		 * either once the kernel holds the session keys (kTLS). */
+		if (gnutls_safe_renegotiation_status(ws->session) != 0 &&
+		    !cstp_ktls_enabled(ws))
 			method = WSRCONFIG(ws)->rekey_method;
 		else
 			method = REKEY_METHOD_NEW_TUNNEL;
@@ -3013,13 +3016,12 @@ static int parse_cstp_data(struct worker_st *ws, uint8_t *buf, size_t buf_size,
 		return -1;
 	}
 
-	if (buf[0] != 'S' || buf[1] != 'T' || buf[2] != 'F' || buf[3] != 1 ||
-	    buf[7]) {
+	if (!cstp_header_valid(buf)) {
 		oclog(ws, LOG_INFO, "can't recognise CSTP header");
 		return -1;
 	}
 
-	pktlen = (buf[4] << 8) + buf[5];
+	pktlen = cstp_packet_size(buf) - 8;
 	if (buf_size != 8 + pktlen) {
 		oclog(ws, LOG_INFO,
 		      "unexpected CSTP length (have %u, should be %zu)", pktlen,
@@ -3143,8 +3145,10 @@ static void tls_watcher_cb(EV_P_ ev_io *w, int revents)
 	 * so that the client's records do not wait behind TUN bursts
 	 * (REQ-WORKER-NET-004). Stop once tun_enqueue_write() has paused this
 	 * watcher: a further packet would find the TUN write slot busy and be
-	 * dropped. */
-	for (i = 0; i < READ_BURST_MAX; i++) {
+	 * dropped. With kTLS, one read can return more packets than a burst
+	 * handles, and the socket does not signal those that are left: handle
+	 * them too, without reading again (REQ-WORKER-NET-009). */
+	for (i = 0; i < READ_BURST_MAX || cstp_recv_pending(ws); i++) {
 		ret = tls_mainloop(ws, &tnow);
 		if (ret < 0) {
 			oclog(ws, LOG_DEBUG, "tls_mainloop failed %d", ret);
@@ -3241,6 +3245,9 @@ static void tun_write_watcher_cb(EV_P_ ev_io *w, int revents)
 	ws->tun_pending_len = 0;
 
 	ev_io_start(EV_A_ & tls_watcher);
+	/* packets that a kTLS read has already returned (REQ-WORKER-NET-009) */
+	if (cstp_recv_pending(ws))
+		ev_feed_event(EV_A_ & tls_watcher, EV_READ);
 	if (DTLS_ACTIVE(ws)->udp_state > UP_WAIT_FD)
 		ev_io_start(EV_A_ & DTLS_ACTIVE(ws)->io);
 	ev_io_stop(EV_A_ w);

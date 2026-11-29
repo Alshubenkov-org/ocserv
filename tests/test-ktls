@@ -1,0 +1,266 @@
+#!/bin/bash
+#
+# Copyright (C) 2026 Pierre-Yves Le Borgne
+#
+# This file is part of ocserv.
+#
+# ocserv is free software; you can redistribute it and/or modify it
+# under the terms of the GNU General Public License as published by the
+# Free Software Foundation; either version 2 of the License, or (at
+# your option) any later version.
+#
+# ocserv is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <http://www.gnu.org/licenses/>.
+#
+
+# Kernel TLS (#766, REQ-WORKER-NET-005, -009, -010). The server runs with a
+# GnuTLS configuration that enables kTLS. The test exits with 77 if
+# gnutls-cli, with the same configuration, completes a handshake with the
+# server without getting kTLS on its own connection (GnuTLS built without
+# kTLS, no tls module in the kernel), and fails if it cannot complete one. The
+# worker lets GnuTLS use kTLS only with GnuTLS 3.8.13 or later on Linux 6.14
+# or later: there the server's socket must hold the TLS keys, elsewhere it
+# must have no tls ULP. oc-client.py opens TLS-only tunnels with a raw
+# CONNECT, and sends each CSTP packet in its own TLS record:
+#   1. TLS 1.3: bursts of echo requests of varied sizes and contents, DPD
+#      requests and keepalives, whose records reach the server together, so
+#      that with kTLS one read returns several packets and splits others.
+#      Every echo reply and DPD response must carry the payload that was sent.
+#   2. A login whose client sends the password 0.5 s after the login form,
+#      over the same connection: the server must wait for it, although
+#      GnuTLS reads kTLS sockets without blocking.
+#   3. With kTLS, a malformed CSTP header, and a header announcing more than
+#      a TLS record holds: the server must close the connection
+#      (REQ-PROTO-DATA-001).
+#   4. TLS 1.2: the same traffic. The CONNECT reply must ask the client for
+#      new-tunnel rekeys with kTLS, since GnuTLS cannot renegotiate a kTLS
+#      session, and offer the in-place rekey without.
+#   5. With kTLS, a client that sends nothing after the login form: the server
+#      must close the connection when auth-timeout (3 s) expires.
+
+SERV="${SERV:-../src/ocserv}"
+srcdir=${srcdir:-.}
+PIDFILE=ocserv-pid.$$.tmp
+OUTFILE=ktls.$$.tmp
+CLIOUTFILE=ktls-gnutls-cli.$$.tmp
+GNUTLS_CONFIG=ktls-gnutls-config.$$.tmp
+OCCTL_SOCKET=./occtl-ktls-$$.socket
+SERVERCERT="pin-sha256:xp3scfzy3rOQsv9NcOve/8YVVv+pHr4qNCXEXrNl5s8="
+AES_GCM="-CIPHER-ALL:+AES-256-GCM:+AES-128-GCM"
+
+. "$(dirname "$0")"/common.sh
+. "$(dirname "$0")"/random-vpnnet.sh
+
+eval "${GETPORT}"
+
+require_oc_client
+# shown by oc_fail
+SERVER_LOG="${OUTFILE}"
+
+if ! test -x "$(command -v gnutls-cli)"; then
+	echo "gnutls-cli is needed to see whether GnuTLS uses kTLS here"
+	exit 77
+fi
+
+SS=$(PATH="${PATH}:/usr/sbin:/sbin" command -v ss)
+if test -z "${SS}"; then
+	echo "ss is needed to see whether the kernel holds the TLS keys"
+	exit 77
+fi
+
+function finish {
+	echo " * Cleaning up..."
+	test -n "${CPID}" && kill "${CPID}" >/dev/null 2>&1
+	test -n "${PID}" && kill "${PID}" >/dev/null 2>&1
+	wait
+	rm -f "${CONFIG}" "${OUTFILE}" "${CLIOUTFILE}" "${GNUTLS_CONFIG}" \
+		"${OC_OUT}" "${OC_LOG}"
+}
+trap finish EXIT
+
+printf '[global]\nktls = true\n' >"${GNUTLS_CONFIG}"
+
+# version_ge A B: whether version A is B or later
+version_ge() {
+	test "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n 1)" = "$2"
+}
+
+# The worker uses kTLS with GnuTLS 3.8.13 or later on Linux 6.14 or later
+# (REQ-WORKER-NET-005)
+GNUTLS_VERSION=$(gnutls-cli --version | head -n 1 | sed 's/.* //')
+KERNEL=$(uname -r)
+EXPECTED=off
+if test "$(uname -s)" = Linux && version_ge "${GNUTLS_VERSION}" 3.8.13 &&
+	version_ge "${KERNEL%%[!0-9.]*}" 6.14; then
+	EXPECTED=on
+fi
+
+# start_server PRIORITIES [CONFIG_LINE...]
+start_server() {
+	update_config ktls.config
+	echo "tls-priorities = \"$1\"" >>"${CONFIG}"
+	shift
+	for _line in "$@"; do
+		echo "${_line}" >>"${CONFIG}"
+	done
+	GNUTLS_SYSTEM_PRIORITY_FILE="${GNUTLS_CONFIG}" \
+		${SERV} -p "${PIDFILE}" -f -c "${CONFIG}" -d 1 >"${OUTFILE}" 2>&1 &
+	PID=$!
+	wait_server "${PID}"
+}
+
+stop_server() {
+	kill "${PID}"
+	wait "${PID}"
+	PID=
+}
+
+# fail_with_log MESSAGE: fails with the server's log, for a failure that no
+# oc-client.py command saw
+fail_with_log() {
+	cat "${OUTFILE}"
+	fail "${PID}" "$1"
+}
+
+# get_cookie: opens a new session, and sets COOKIE to its cookie
+get_cookie() {
+	COOKIE=$(echo "test" | ${OPENCONNECT} -q localhost:"${PORT}" -u test \
+		--servercert="${SERVERCERT}" --cookieonly 2>/dev/null)
+	# openconnect >= 9 prints "openconnect_strapkey=...; webvpn=VALUE"
+	case "${COOKIE}" in
+	*webvpn=*) COOKIE=$(echo "${COOKIE}" | sed 's/.*webvpn=\([^;]*\).*/\1/');;
+	esac
+	if test -z "${COOKIE}"; then
+		fail_with_log "could not obtain a session cookie"
+	fi
+}
+
+# run_client COMMAND [ARGS...]: opens a new session and runs the oc-client.py
+# tunnel COMMAND in it
+run_client() {
+	get_cookie
+	oc_run --client openconnect "$@" --cookie="${COOKIE}" \
+		--target "${VPNADDR}"
+}
+
+# wait_client LINE: waits until the oc-client.py command running in the
+# background (CPID) prints a line that starts with LINE, or exits
+wait_client() {
+	for _i in $(seq 1 30); do
+		grep -q "^$1" "${OC_OUT}" 2>/dev/null && break
+		kill -0 "${CPID}" 2>/dev/null || break
+		sleep 0.5
+	done
+}
+
+# check_ktls: opens a tunnel, and fails unless the server's end of its
+# connection is in the EXPECTED kernel TLS state. What the client printed,
+# the headers of the CONNECT reply among it, is left in OC_OUT.
+check_ktls() {
+	rm -f "${OC_OUT}"
+	oc_run --client openconnect connect --user test --password test \
+		--hold 5 &
+	CPID=$!
+	wait_client "tunnel open"
+	server_ktls "${PORT}"
+	wait "${CPID}"
+	ret=$?
+	CPID=
+	if test "${ret}" != 0; then
+		oc_fail "could not open a tunnel and keep it open"
+	fi
+	if test "${KTLS}" != "${EXPECTED}"; then
+		oc_fail "expected kTLS ${EXPECTED} with GnuTLS ${GNUTLS_VERSION} on Linux ${KERNEL}, the server's socket shows ${KTLS}"
+	fi
+}
+
+echo "Testing the CSTP channel with kernel TLS enabled in GnuTLS..."
+echo " * GnuTLS ${GNUTLS_VERSION}, Linux ${KERNEL}: expecting kTLS ${EXPECTED}"
+
+echo " * TLS 1.3..."
+start_server "NORMAL:-VERS-ALL:+VERS-TLS1.3:${AES_GCM}:%SERVER_PRECEDENCE"
+
+# gnutls-cli uses GnuTLS's own transport, so it gets kTLS where GnuTLS and
+# the kernel support it. A failed handshake is the server's fault, not a
+# missing kTLS (a worker that seccomp kills, for instance).
+echo | GNUTLS_SYSTEM_PRIORITY_FILE="${GNUTLS_CONFIG}" timeout 10 \
+	gnutls-cli --insecure --priority NORMAL -p "${PORT}" localhost \
+	>"${CLIOUTFILE}" 2>&1
+if ! grep -q "^- Handshake was completed" "${CLIOUTFILE}"; then
+	cat "${CLIOUTFILE}"
+	fail_with_log "gnutls-cli could not complete a TLS handshake with the server"
+fi
+if ! grep -q "^- KTLS: send, recv" "${CLIOUTFILE}"; then
+	echo "gnutls-cli did not get kTLS (GnuTLS without kTLS, or no tls module); skipping"
+	exit 77
+fi
+
+check_ktls
+
+echo " * Echo requests, DPD requests and keepalives (TLS 1.3)..."
+run_client cstp-traffic ||
+	oc_fail "the server did not answer every packet sent (TLS 1.3, kTLS ${EXPECTED})"
+
+echo " * A login whose client sends the password 0.5 s after the login form..."
+oc_run --client openconnect login --user test --password test --pause 0.5 ||
+	oc_fail "the login failed when the client paused 0.5 s before sending the password"
+
+if test "${EXPECTED}" = on; then
+	echo " * A malformed CSTP header over kTLS..."
+	run_client cstp-malformed ||
+		oc_fail "the server kept the connection after a malformed CSTP header"
+
+	echo " * A CSTP header announcing more than a TLS record holds..."
+	run_client cstp-malformed --oversized ||
+		oc_fail "the server kept the connection after an oversized CSTP header"
+fi
+
+stop_server
+
+echo " * TLS 1.2..."
+start_server "NORMAL:-VERS-ALL:+VERS-TLS1.2:${AES_GCM}:%SERVER_PRECEDENCE"
+check_ktls
+
+if test "${EXPECTED}" = on; then
+	method=new-tunnel
+else
+	method=ssl
+fi
+oc_expect "X-CSTP-Rekey-Method: ${method}" \
+	"the rekey method offered to a TLS 1.2 session with kTLS ${EXPECTED}"
+
+echo " * Echo requests, DPD requests and keepalives (TLS 1.2)..."
+run_client cstp-traffic ||
+	oc_fail "the server did not answer every packet sent (TLS 1.2, kTLS ${EXPECTED})"
+
+stop_server
+
+if test "${EXPECTED}" = on; then
+	echo " * A client that sends nothing after the login form (auth-timeout = 3)..."
+	start_server "NORMAL:-VERS-ALL:+VERS-TLS1.3:${AES_GCM}:%SERVER_PRECEDENCE" \
+		"auth-timeout = 3"
+	rm -f "${OC_OUT}"
+	oc_run --client openconnect idle-login &
+	CPID=$!
+	wait_client "login form received"
+	server_ktls "${PORT}"
+	wait "${CPID}"
+	ret=$?
+	CPID=
+	if test "${KTLS}" != on; then
+		oc_fail "the kernel does not hold the keys of the idle client's session (${KTLS})"
+	fi
+	if test "${ret}" != 0; then
+		oc_fail "the connection of a client that sent nothing outlived auth-timeout"
+	fi
+	cat "${OC_OUT}"
+	stop_server
+fi
+
+echo "kTLS tests passed (kTLS ${EXPECTED})"
+exit 0

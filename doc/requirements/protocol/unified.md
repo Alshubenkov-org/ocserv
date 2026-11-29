@@ -456,7 +456,14 @@ magic flagged `[Vague/undefined term]`); OCSERV `parse_cstp_data`
 `'S','T','F',1` and `buf[7]==0`, and `buf_size == 8 + pktlen`; any mismatch logs
 at `LOG_INFO` and returns -1 (closes connection — confirmed: callers of
 `parse_cstp_data` returning <0 lead to `exit_worker`/connection teardown per
-`internal/worker.md`'s main I/O loop description).
+`internal/worker.md`'s main I/O loop description). When GnuTLS has handed the
+receive direction to the kernel (kTLS), record boundaries are not visible to
+the worker, which delimits frames by their length field instead
+(REQ-WORKER-NET-009): the magic bytes, byte 7, and a frame size of at most
+2^14 bytes (one TLS record) are checked as soon as the header has arrived, and
+a violation closes the connection ("unexpected CSTP header"), but a frame
+split across records, or several frames in one record, are not detected
+there.
 **Acceptance (negative)**: a frame with `buf[0..3] != "STF\x01"`, or `buf[7] !=
 0`, or a length field not matching the actual payload size, MUST cause the
 connection to close with a logged "can't recognise CSTP header" /
@@ -466,7 +473,7 @@ OC-PROTO itself does not mandate the close-on-violation behavior (it is silent);
 OCSERV's choice (close) is the only behavior on record from any source, so there
 is no competing variant — this is "MAJORITY of 1 source that addresses the
 question at all."
-**Links**: REQ-PROTO-CONN-006
+**Links**: REQ-PROTO-CONN-006, REQ-WORKER-NET-009
 
 ### REQ-PROTO-DATA-002
 **Requirement**: The CSTP/DTLS payload type byte MUST be one of `0x00` (DATA),
@@ -622,9 +629,14 @@ response advertises `X-CSTP-Rekey-Method: ssl` and
 `src/worker-vpn.c:2111`).
 
 *TLS ≤ 1.2*: rekey is an in-place rehandshake, gated on RFC 5746 safe
-renegotiation (`gnutls_safe_renegotiation_status()`,
-`src/worker-vpn.c:2415-2419`), falling back to `new-tunnel` only for peers
-that lack it.
+renegotiation (`gnutls_safe_renegotiation_status()` in `connect_handler()`,
+`src/worker-vpn.c`), falling back to `new-tunnel` for peers that
+lack it, and for sessions whose keys GnuTLS has handed to the kernel (kTLS,
+`cstp_ktls_enabled()`), which GnuTLS cannot renegotiate: on such a session,
+the client's ClientHello makes `gnutls_record_recv()` fail with
+`GNUTLS_E_INVALID_REQUEST`, which would end the session. Tested by
+`tests/test-ktls` (TLS 1.2 kTLS session: `X-CSTP-Rekey-Method: new-tunnel`
+in the CONNECT response).
 
 *TLS 1.3+*: TLS 1.3 has no renegotiation, so with `rekey-method = ssl` the
 server performs the rekey itself, with no client involvement, via a TLS
@@ -672,7 +684,9 @@ the session, i.e. no rebuild; `TLS 1.3 session keys refreshed` logged;
 `X-CSTP-Rekey-Method: ssl` and the far-future `X-CSTP-Rekey-Time` seen in
 the client's CONNECT response; tunnel pings succeed before and after the
 rekey window) and `tests/test-rekey-tls12` (TLS 1.2 negative case: legacy
-rehandshake completes, no TLS 1.3 KeyUpdate logged). Both connect with
+rehandshake completes, no TLS 1.3 KeyUpdate logged; skipped when the
+server's socket uses kTLS, where the TLS 1.2 rekey is a new tunnel, as
+tested by `tests/test-ktls`). Both connect with
 `--no-dtls` so the assertions exercise CSTP/TLS, not DTLS.
 **Divergence**: both `ssl` and `new-tunnel` are implemented (not just
 advertised), so this is MAJORITY rather than EXTENSION; classified

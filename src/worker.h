@@ -214,6 +214,14 @@ typedef struct dtls_st {
 	time_t last_dtls_rehandshake;
 } dtls_st;
 
+/* CSTP data read with kernel TLS that cstp_recv_packet() has not returned
+ * yet: len bytes at buf + off */
+typedef struct cstp_rx_st {
+	uint8_t *buf;
+	size_t off;
+	size_t len;
+} cstp_rx_st;
+
 /* Given a base MTU, this macro provides the DTLS plaintext data we can send;
  * the output value does not include the DTLS header */
 #define DATA_MTU(ws, mtu) \
@@ -361,6 +369,8 @@ typedef struct worker_st {
 	/* packet held while writing to tun fd returns EAGAIN; NULL otherwise */
 	uint8_t *tun_pending;
 	size_t tun_pending_len;
+
+	cstp_rx_st cstp_rx;
 
 	/* information on the tun device addresses and network */
 	struct vpn_st vinfo;

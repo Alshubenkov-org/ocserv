@@ -52,6 +52,7 @@ import html
 import http.client
 import ipaddress
 import os
+import random
 import re
 import socket
 import ssl
@@ -261,6 +262,13 @@ def auth_ids(body):
 # ---------------------------------------------------------------------------
 
 AC_PKT_DATA = 0
+AC_PKT_DPD_OUT = 3
+AC_PKT_DPD_RESP = 4
+AC_PKT_DISCONN = 5
+AC_PKT_KEEPALIVE = 7
+AC_PKT_TERM_SERVER = 9
+# The largest CSTP packet, header included: one TLS record holds it
+MAX_CSTP_PACKET = 16384
 ICMP_ECHO_REPLY = 0
 ICMP_ECHO_REQUEST = 8
 
@@ -274,9 +282,11 @@ def checksum(data):
     return ~total & 0xFFFF
 
 
-def echo_request(src, dst, ident, seq):
+def echo_request(src, dst, ident, seq, payload=None):
+    if payload is None:
+        payload = b"cstp-burst %d" % seq
     icmp = struct.pack("!BBHHH", ICMP_ECHO_REQUEST, 0, 0, ident, seq)
-    icmp += b"cstp-burst %d" % seq
+    icmp += payload
     icmp = icmp[:2] + struct.pack("!H", checksum(icmp)) + icmp[4:]
     ip = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(icmp), seq, 0, 64,
                      socket.IPPROTO_ICMP, 0, src.packed, dst.packed)
@@ -284,8 +294,9 @@ def echo_request(src, dst, ident, seq):
     return ip + icmp
 
 
-def echo_reply_seq(packet, src, dst, ident):
-    """The sequence number of an echo reply from src to dst, or None."""
+def echo_reply(packet, src, dst, ident):
+    """The (sequence number, payload) of an echo reply from src to dst, or
+    None."""
     if len(packet) < 28 or packet[0] >> 4 != 4:
         return None
     hlen = (packet[0] & 0x0F) * 4
@@ -296,11 +307,17 @@ def echo_reply_seq(packet, src, dst, ident):
         "!BBHHH", packet[hlen:hlen + 8])
     if icmp_type != ICMP_ECHO_REPLY or reply_ident != ident:
         return None
-    return seq
+    return seq, packet[hlen + 8:]
 
 
-def cstp_record(payload):
-    return b"STF\x01" + struct.pack("!HBB", len(payload), AC_PKT_DATA,
+def echo_reply_seq(packet, src, dst, ident):
+    """The sequence number of an echo reply from src to dst, or None."""
+    reply = echo_reply(packet, src, dst, ident)
+    return None if reply is None else reply[0]
+
+
+def cstp_record(payload, packet_type=AC_PKT_DATA):
+    return b"STF\x01" + struct.pack("!HBB", len(payload), packet_type,
                                     0) + payload
 
 
@@ -350,11 +367,27 @@ class Tunnel:
             raise ProtocolError("no IPv4 X-CSTP-Address in the CONNECT "
                                 "reply")
 
-    def send(self, records):
-        self.server.trace(">", "%d CSTP record(s)" % len(records))
+    def header(self, name):
+        """The value of the first header NAME of the CONNECT reply, or
+        None."""
+        for line in self.headers:
+            key, _, value = line.partition(":")
+            if key.strip().lower() == name.lower():
+                return value.strip()
+        return None
+
+    def send(self, records, together=False):
+        """Sends the records; with together, the TCP socket is corked while
+        they are written, so that they reach the server together."""
+        self.server.trace(">", "%d CSTP record(s)%s" % (
+            len(records), " together" if together else ""))
+        if together:
+            self.tls.setsockopt(socket.IPPROTO_TCP, socket.TCP_CORK, 1)
         # one sendall() per record: each goes out in its own TLS record
         for record in records:
             self.tls.sendall(record)
+        if together:
+            self.tls.setsockopt(socket.IPPROTO_TCP, socket.TCP_CORK, 0)
 
     def echo_requests(self, target, ident, seqs):
         return [cstp_record(echo_request(self.address, target, ident, s))
@@ -491,11 +524,18 @@ def cmd_form(server, args):
     return OK
 
 
-@command("login",
-         arg("--group", help="group to propose, sent as given even if the "
-             "form does not offer it"),
-         arg("--user", required=True),
-         arg("--password", required=True))
+# connect logs in as login does, with the same options
+LOGIN_ARGS = (
+    arg("--group", help="group to propose, sent as given even if the "
+        "form does not offer it"),
+    arg("--user", required=True),
+    arg("--password", required=True),
+    arg("--pause", type=float, default=0,
+        help="seconds to wait after the login form before sending the "
+        "password over the same connection, as a user who types it does"))
+
+
+@command("login", *LOGIN_ARGS)
 def cmd_login(server, args):
     """Log in with a username and password.
 
@@ -505,6 +545,14 @@ def cmd_login(server, args):
     if reply.status != 200 or not asks_for_password(reply.body):
         raise ProtocolError("expected the login form, got HTTP %d"
                             % reply.status)
+    if args.pause > 0:
+        # a closed connection would be reopened for the password, and the
+        # server would not have had to wait for it
+        if server.conn.sock is None:
+            raise ProtocolError("the server closed the connection after "
+                                "the login form")
+        server.trace(">", "(%g s pause)" % args.pause)
+        time.sleep(args.pause)
     reply = server.post_xml(auth_reply(args.user, args.password, args.group))
     if reply.status == 401:
         server.report("login rejected")
@@ -517,16 +565,19 @@ def cmd_login(server, args):
 
 
 @command("connect",
-         arg("--group", help="group to propose, sent as given even if the "
-             "form does not offer it"),
-         arg("--user", required=True),
-         arg("--password", required=True))
+         *LOGIN_ARGS,
+         arg("--hold", type=float, default=0,
+             help="seconds to keep the tunnel open after printing the "
+             "headers"))
 def cmd_connect(server, args):
     """Log in, open the tunnel and print the headers of the CONNECT reply.
 
     One 'Name: value' line per header, as the server sent them, after
-    the lines of the login command. Succeeds if the server opens the
-    tunnel, refuses if it rejects the login or the CONNECT."""
+    the lines of the login command. With --hold, 'tunnel open' follows,
+    and the tunnel stays open for HOLD seconds, so that a test can look at
+    the server's end of the connection meanwhile. Succeeds if the server
+    opens the tunnel and keeps it open that long, refuses if it rejects
+    the login or the CONNECT, or closes the tunnel."""
     result = cmd_login(server, args)
     if result != OK:
         return result
@@ -537,6 +588,53 @@ def cmd_connect(server, args):
         return REFUSED
     for line in tun.headers:
         server.report(line)
+    if args.hold > 0:
+        server.report("tunnel open")
+        server.output.flush()
+        if tun.receive(args.hold, lambda packet_type, payload: False) \
+                == "closed":
+            server.report("the server closed the tunnel within %g s"
+                          % args.hold)
+            return REFUSED
+    return OK
+
+
+@command("idle-login",
+         arg("--timeout", type=float, default=10,
+             help="seconds to wait for the server to close the connection"))
+def cmd_idle_login(server, args):
+    """Start a login, then send nothing.
+
+    Prints 'login form received' once the server has sent the login form,
+    then waits, sending nothing more, for the server to close the
+    connection, as it must when auth-timeout expires. Succeeds if it closes
+    the connection within the timeout, refuses if it keeps it open."""
+    reply = server.post_xml(init_request())
+    if reply.status != 200 or not asks_for_password(reply.body):
+        raise ProtocolError("expected the login form, got HTTP %d"
+                            % reply.status)
+    sock = server.conn.sock
+    if sock is None:
+        raise ProtocolError("the server closed the connection after the "
+                            "login form")
+    server.report("login form received")
+    server.output.flush()
+    start = time.monotonic()
+    sock.settimeout(args.timeout)
+    try:
+        data = sock.recv(4096)
+    except socket.timeout:
+        server.report("the connection was still open %g s after the login "
+                      "form" % args.timeout)
+        return REFUSED
+    except (ConnectionError, ssl.SSLError):
+        data = b""
+    if data:
+        raise ProtocolError("unexpected data after the login form: %r"
+                            % data[:64])
+    server.trace("<", "connection closed")
+    server.report("the server closed the connection %.1f s after the login "
+                  "form" % (time.monotonic() - start))
     return OK
 
 
@@ -665,24 +763,135 @@ def cmd_cstp_echo(server, args):
     return OK
 
 
-@command("cstp-malformed", *TUNNEL_ARGS)
+@command("cstp-malformed",
+         *TUNNEL_ARGS,
+         arg("--oversized", action="store_true",
+             help="send a valid header announcing one byte more than a TLS "
+             "record holds instead of a header with a wrong magic"))
 def cmd_cstp_malformed(server, args):
     """Send echo requests, then a record with a malformed CSTP header.
 
-    Succeeds if the server closes the connection within the timeout,
-    refuses if it keeps it open."""
+    The header has a wrong magic or, with --oversized, announces a packet
+    one byte larger than a TLS record holds: the record that carries it is
+    full, and the last byte follows in another one. Succeeds if the server
+    closes the connection within the timeout, refuses if it keeps it
+    open."""
     tun = Tunnel(server, args.cookie)
-    bad_header = b"XTF\x01" + struct.pack("!HBB", 0, AC_PKT_DATA, 0)
-    tun.send(tun.echo_requests(args.target, os.getpid() & 0xFFFF, range(3))
-             + [bad_header])
+    records = tun.echo_requests(args.target, os.getpid() & 0xFFFF, range(3))
+    if args.oversized:
+        packet = cstp_record(bytes(MAX_CSTP_PACKET - 7), AC_PKT_DPD_OUT)
+        records += [packet[:MAX_CSTP_PACKET], packet[MAX_CSTP_PACKET:]]
+        sent = "a record with a CSTP header announcing %d bytes" % len(packet)
+        closed = sent
+    else:
+        records.append(b"XTF\x01" + struct.pack("!HBB", 0, AC_PKT_DATA, 0))
+        sent = "a record with a malformed CSTP header"
+        closed = "a malformed record"
+    tun.send(records)
     if tun.receive(args.timeout, lambda packet_type, payload: False) \
             == "closed":
-        server.report("the server closed the connection after a malformed "
-                      "record")
+        server.report("the server closed the connection after %s" % closed)
         return OK
-    server.report("the connection was still open %g s after a record with "
-                  "a malformed CSTP header" % args.timeout)
+    server.report("the connection was still open %g s after %s"
+                  % (args.timeout, sent))
     return REFUSED
+
+
+def random_bytes(rnd, size):
+    return rnd.getrandbits(8 * size).to_bytes(size, "big") if size else b""
+
+
+@command("cstp-traffic",
+         *TUNNEL_ARGS,
+         arg("--bursts", type=int, default=12, help="bursts to send"),
+         arg("--count", type=int, default=48,
+             help="echo requests per burst"),
+         arg("--seed", type=int, default=766,
+             help="seed of the random sizes and contents"))
+def cmd_cstp_traffic(server, args):
+    """Send bursts of echo and DPD requests, and check every answer.
+
+    Each burst has COUNT ICMP echo requests of random sizes, up to what the
+    tunnel's MTU carries, and random contents, mixed with keepalives and up
+    to three DPD requests of random sizes, up to the largest CSTP packet;
+    the first burst has the smallest and largest sizes. Each packet goes in
+    its own TLS record, and the TCP socket is corked while a burst is
+    written, so that its records reach the server together: a server that
+    reads them as a stream gets several packets in one read, and parts of
+    others. Succeeds if every request of every burst is answered with the
+    payload that was sent, within the timeout; refuses if one is not, or if
+    the server ends the session."""
+    tun = Tunnel(server, args.cookie)
+    try:
+        mtu = int(tun.header("X-CSTP-MTU"))
+    except (TypeError, ValueError):
+        raise ProtocolError("no X-CSTP-MTU in the CONNECT reply") from None
+    rnd = random.Random(args.seed)
+    ident = os.getpid() & 0xFFFF
+    # an echo request larger than the MTU would be answered in fragments
+    max_echo = min(mtu, MAX_CSTP_PACKET - 8) - 28
+    # a DPD request is answered with its payload, up to the largest packet
+    max_dpd = MAX_CSTP_PACKET - 8
+    echoes = {}     # sequence number: payload, of the unanswered requests
+    dpds = []       # payloads of the unanswered DPD requests, in order
+    wrong = []
+
+    def handle(packet_type, payload):
+        if packet_type == AC_PKT_DATA:
+            reply = echo_reply(payload, args.target, tun.address, ident)
+            if reply is not None and reply[0] in echoes:
+                sent = echoes.pop(reply[0])
+                if reply[1] != sent:
+                    wrong.append("the reply to echo request %d has %d bytes "
+                                 "of payload that differ from the %d sent"
+                                 % (reply[0], len(reply[1]), len(sent)))
+        elif packet_type == AC_PKT_DPD_RESP:
+            if not dpds:
+                raise ProtocolError("a DPD response to no DPD request")
+            sent = dpds.pop(0)
+            if payload != sent:
+                wrong.append("a DPD response has %d bytes of payload that "
+                             "differ from the %d sent"
+                             % (len(payload), len(sent)))
+        elif packet_type in (AC_PKT_DISCONN, AC_PKT_TERM_SERVER):
+            wrong.append("the server ended the session (CSTP packet type %d)"
+                         % packet_type)
+        return bool(wrong) or (not echoes and not dpds)
+
+    seq = sent_echoes = sent_dpds = 0
+    for burst in range(args.bursts):
+        sizes = [rnd.randint(0, max_echo) for _ in range(args.count)]
+        if burst == 0:
+            sizes[:4] = [0, 1, max_echo, max_echo - 1]
+        dpd_sizes = [0, rnd.randint(1, 1500),
+                     max_dpd if burst == 0 else rnd.randint(0, max_dpd)]
+        records = []
+        for i, size in enumerate(sizes):
+            echoes[seq] = random_bytes(rnd, size)
+            records.append(cstp_record(echo_request(
+                tun.address, args.target, ident, seq, echoes[seq])))
+            seq = (seq + 1) & 0xFFFF
+            if i % 16 == 5:
+                records.append(cstp_record(b"", AC_PKT_KEEPALIVE))
+            if i % 16 == 10 and dpd_sizes:
+                dpds.append(random_bytes(rnd, dpd_sizes.pop()))
+                records.append(cstp_record(dpds[-1], AC_PKT_DPD_OUT))
+        sent_echoes += len(echoes)
+        sent_dpds += len(dpds)
+        tun.send(records, together=True)
+        result = tun.receive(args.timeout, handle)
+        if wrong:
+            server.report("burst %d: %s" % (burst, wrong[0]))
+            return REFUSED
+        if result != "done":
+            server.report("burst %d: no reply to echo request(s) %s, %d DPD "
+                          "response(s) missing (connection %s)"
+                          % (burst, sorted(echoes), len(dpds), result))
+            return REFUSED
+    server.report("%d echo requests and %d DPD requests, in %d bursts, "
+                  "answered with the payload that was sent"
+                  % (sent_echoes, sent_dpds, args.bursts))
+    return OK
 
 
 def login_result(server, reply):

@@ -402,6 +402,26 @@ wait_ns_port() {
 	exit 1
 }
 
+# server_ktls PORT [NETNS]
+# Set KTLS to the kernel TLS state of the server's end of its established
+# connection on PORT (in network namespace NETNS, if given), as ss shows it:
+# "on" when the kernel holds the TLS keys, "failed" when GnuTLS attached the
+# tls ULP to the socket but could not set the keys, and "off" otherwise.
+server_ktls() {
+	local ss ulp
+	ss=$(PATH="${PATH}:/usr/sbin:/sbin" command -v ss)
+	if test -n "${ss}"; then
+		ulp=$(${ss} ${2:+-N "$2"} -tniH state established \
+			"( sport = :$1 )" | grep -o 'tcp-ulp-tls.*')
+	fi
+	echo " * Server socket: ${ulp:-no tls ULP}"
+	case "${ulp}" in
+	*"version:"*) KTLS=on;;
+	tcp-ulp-tls*) KTLS=failed;;
+	*) KTLS=off;;
+	esac
+}
+
 # wait_file_contents FILE PATTERN [MAX_SECS]
 # Poll until FILE contains PATTERN (ERE), or exit on timeout.
 # Polls every second; safe to call before the file exists.
