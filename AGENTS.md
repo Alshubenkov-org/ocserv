@@ -176,6 +176,16 @@ yum install -y pam-devel libseccomp-devel radcli-devel libcurl-devel \
   socket_wrapper pam_wrapper nss_wrapper uid_wrapper freeradius
 ```
 
+**openSUSE:**
+```bash
+zypper install -y gcc gcc-c++ make meson ninja pkg-config \
+  libgnutls-devel libev-devel readline-devel libtasn1-tools
+# Optional:
+zypper install -y pam-devel libseccomp-devel radcli-devel libcurl-devel \
+  protobuf-c-devel libtalloc-devel gperf \
+  socket_wrapper pam_wrapper nss_wrapper uid_wrapper freeradius-server
+```
+
 ---
 
 ## Testing
