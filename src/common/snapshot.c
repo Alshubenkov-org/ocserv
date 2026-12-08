@@ -266,6 +266,63 @@ cleanup:
 	return ret;
 }
 
+int snapshot_create_from_buf(struct snapshot_t *snapshot, const char *filename,
+			     const char *buf, size_t len)
+{
+	int ret = -1;
+	char tmp_file_name[_POSIX_PATH_MAX];
+	int fd_out = -1;
+	size_t off = 0;
+	snapshot_entry_t *entry = NULL;
+
+	if (snapshot == NULL || filename == NULL || (buf == NULL && len > 0))
+		return -1;
+
+	strlcpy(tmp_file_name, snapshot->tmp_filename_template,
+		_POSIX_PATH_MAX);
+
+	fd_out = mkstemp(tmp_file_name);
+	if (fd_out == -1) {
+		fprintf(stderr, ERRSTR "cannot create temp snapshot file\n");
+		goto cleanup;
+	}
+	unlink(tmp_file_name);
+
+	while (off < len) {
+		ssize_t written = write(fd_out, buf + off, len - off);
+
+		if (written < 0) {
+			if (errno == EINTR)
+				continue;
+			goto cleanup;
+		}
+		if (written == 0)
+			goto cleanup;
+		off += (size_t)written;
+	}
+
+	if (lseek(fd_out, 0, SEEK_SET) == (off_t)-1)
+		goto cleanup;
+
+	entry = snapshot_find(snapshot, filename);
+	if (entry != NULL) {
+		close(entry->fd);
+		entry->fd = fd_out;
+	} else {
+		if (snapshot_add_entry(snapshot, filename, fd_out) != 0)
+			goto cleanup;
+	}
+
+	fd_out = -1;
+	ret = 0;
+
+cleanup:
+	if (fd_out != -1)
+		close(fd_out);
+
+	return ret;
+}
+
 int snapshot_first(struct snapshot_t *snapshot, struct htable_iter *iter,
 		   int *fd, const char **file_name)
 {

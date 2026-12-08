@@ -47,6 +47,16 @@ void snapshot_terminate(struct snapshot_t *snapshot);
 int snapshot_create(struct snapshot_t *snapshot, const char *filename);
 
 /**
+ * snapshot_create_from_buf - create a snapshot from an in-memory buffer
+ * @snapshot: file snapshot collection
+ * @filename: logical key name used for worker lookup
+ * @buf: buffer contents
+ * @len: buffer length in bytes
+ */
+int snapshot_create_from_buf(struct snapshot_t *snapshot, const char *filename,
+			     const char *buf, size_t len);
+
+/**
  * snapshot_entry_count - get a count of the entries
  * @snapshot: file snapshot collection
  */

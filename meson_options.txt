@@ -33,3 +33,4 @@ option('tests',             type: 'boolean',  value: true,      description: 'Bu
 option('with-werror',       type: 'boolean',  value: false,     description: 'Treat compiler warnings as errors')
 option('pager',             type: 'string',   value: 'less',    description: 'Default pager for occtl (empty string for none)')
 option('firewall-script',   type: 'combo',    choices: ['auto', 'nftables', 'iptables'], value: 'nftables', description: 'Firewall script backend (nftables by default; auto is an alias for nftables)')
+option('vendor-confdir',      type: 'string',   value: '/usr/lib/ocserv', description: 'Vendor configuration directory for UAPI layered configuration')

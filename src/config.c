@@ -57,11 +57,344 @@
 #include "common-config.h"
 #include "config-copy.h"
 
+#include <dirent.h>
 #include <getopt.h>
 #include "common/snapshot.h"
 
 #define OLD_DEFAULT_CFG_FILE "/etc/ocserv.conf"
 #define DEFAULT_CFG_FILE "/etc/ocserv/ocserv.conf"
+#define ETC_CFG_DIR "/etc/ocserv"
+#define RUN_CFG_DIR "/run/ocserv"
+#ifndef VENDOR_CFG_DIR
+#define VENDOR_CFG_DIR "/usr/lib/ocserv"
+#endif /* VENDOR_CFG_DIR */
+#define MAX_DROPIN_FILES 256
+#define MAX_COMBINED_CFG_BYTES (4U * 1024U * 1024U)
+
+struct uapi_dropin_entry_st {
+	char *name;
+	char *path; /* NULL when masked by /dev/null symlink */
+};
+
+static int uapi_dropin_cmp(const void *a, const void *b)
+{
+	const struct uapi_dropin_entry_st *ea = a;
+	const struct uapi_dropin_entry_st *eb = b;
+
+	return strcmp(ea->name, eb->name);
+}
+
+static int uapi_is_devnull_mask(const char *fullpath, const struct stat *lst)
+{
+	char linkbuf[64];
+	ssize_t n;
+
+	if (!S_ISLNK(lst->st_mode))
+		return 0;
+	n = readlink(fullpath, linkbuf, sizeof(linkbuf) - 1);
+	if (n <= 0)
+		return 0;
+	linkbuf[n] = '\0';
+	return (strcmp(linkbuf, "/dev/null") == 0) ? 1 : 0;
+}
+
+int uapi_resolve_main_cfg(const char *file, const char *etc_dir,
+			  const char *run_dir, const char *vendor_dir,
+			  char *out, size_t out_size)
+{
+	const char *dirs[3];
+	char cand[_POSIX_PATH_MAX];
+	size_t i;
+
+	if (file == NULL || out == NULL || out_size == 0)
+		return -1;
+
+	if (strcmp(file, DEFAULT_CFG_FILE) != 0) {
+		if (strlcpy(out, file, out_size) >= out_size)
+			return -1;
+		return 0;
+	}
+
+	dirs[0] = etc_dir;
+	dirs[1] = run_dir;
+	dirs[2] = vendor_dir;
+
+	for (i = 0; i < ARRAY_SIZE(dirs); i++) {
+		struct stat st;
+		int n;
+
+		if (dirs[i] == NULL || dirs[i][0] == '\0')
+			continue;
+		n = snprintf(cand, sizeof(cand), "%s/ocserv.conf", dirs[i]);
+		if (n <= 0 || (size_t)n >= sizeof(cand))
+			return -1;
+		if (stat(cand, &st) == 0) {
+			if (strlcpy(out, cand, out_size) >= out_size)
+				return -1;
+			return 0;
+		}
+		if (errno != ENOENT && errno != ENOTDIR)
+			return -1;
+	}
+
+	{
+		struct stat st;
+
+		if (stat(OLD_DEFAULT_CFG_FILE, &st) == 0) {
+			if (strlcpy(out, OLD_DEFAULT_CFG_FILE, out_size) >=
+			    out_size)
+				return -1;
+			return 0;
+		}
+		if (errno != ENOENT && errno != ENOTDIR)
+			return -1;
+	}
+
+	if (strlcpy(out, file, out_size) >= out_size)
+		return -1;
+	return 0;
+}
+
+int uapi_collect_dropins(void *pool, const char *const *dirs, size_t n_dirs,
+			 char ***out_paths, size_t *out_count)
+{
+	struct uapi_dropin_entry_st *entries = NULL;
+	size_t n_entries = 0;
+	size_t d, i, kept = 0;
+	char **result = NULL;
+	void *tmp_pool = NULL;
+
+	if (out_paths == NULL || out_count == NULL)
+		return -1;
+	*out_paths = NULL;
+	*out_count = 0;
+
+	if (dirs == NULL || n_dirs == 0)
+		return 0;
+
+	tmp_pool = talloc_new(pool);
+	if (tmp_pool == NULL)
+		return -1;
+
+	entries = talloc_zero_array(tmp_pool, struct uapi_dropin_entry_st,
+				    MAX_DROPIN_FILES);
+	if (entries == NULL)
+		goto fail;
+
+	for (d = 0; d < n_dirs; d++) {
+		DIR *dp;
+		struct dirent *de;
+
+		if (dirs[d] == NULL || dirs[d][0] == '\0')
+			continue;
+
+		dp = opendir(dirs[d]);
+		if (dp == NULL) {
+			if (errno == ENOENT)
+				continue;
+			goto fail;
+		}
+
+		for (;;) {
+			const char *name;
+			size_t nlen;
+			char fullpath[_POSIX_PATH_MAX];
+			struct stat lst, st;
+			int n, masked;
+			size_t idx;
+
+			errno = 0;
+			de = readdir(dp);
+			if (de == NULL) {
+				if (errno != 0) {
+					closedir(dp);
+					goto fail;
+				}
+				break;
+			}
+			name = de->d_name;
+			nlen = strlen(name);
+
+			if (name[0] == '.' || strchr(name, '/') != NULL)
+				continue;
+			if (nlen <= 5 || strcmp(name + nlen - 5, ".conf") != 0)
+				continue;
+
+			n = snprintf(fullpath, sizeof(fullpath), "%s/%s",
+				     dirs[d], name);
+			if (n <= 0 || (size_t)n >= sizeof(fullpath)) {
+				closedir(dp);
+				goto fail;
+			}
+
+			if (lstat(fullpath, &lst) != 0) {
+				closedir(dp);
+				goto fail;
+			}
+
+			masked = uapi_is_devnull_mask(fullpath, &lst);
+			if (!masked) {
+				if (stat(fullpath, &st) != 0 ||
+				    !S_ISREG(st.st_mode)) {
+					closedir(dp);
+					goto fail;
+				}
+			}
+
+			for (idx = 0; idx < n_entries; idx++) {
+				if (strcmp(entries[idx].name, name) == 0)
+					break;
+			}
+
+			if (idx < n_entries) {
+				talloc_free(entries[idx].path);
+				entries[idx].path =
+					masked ? NULL :
+						 talloc_strdup(tmp_pool,
+							       fullpath);
+				if (!masked && entries[idx].path == NULL) {
+					closedir(dp);
+					goto fail;
+				}
+			} else {
+				if (n_entries >= MAX_DROPIN_FILES) {
+					closedir(dp);
+					goto fail;
+				}
+				entries[n_entries].name =
+					talloc_strdup(tmp_pool, name);
+				entries[n_entries].path =
+					masked ? NULL :
+						 talloc_strdup(tmp_pool,
+							       fullpath);
+				if (entries[n_entries].name == NULL ||
+				    (!masked &&
+				     entries[n_entries].path == NULL)) {
+					closedir(dp);
+					goto fail;
+				}
+				n_entries++;
+			}
+		}
+		closedir(dp);
+	}
+
+	if (n_entries > 1)
+		qsort(entries, n_entries, sizeof(entries[0]), uapi_dropin_cmp);
+
+	for (i = 0; i < n_entries; i++) {
+		if (entries[i].path != NULL)
+			kept++;
+	}
+
+	if (kept > 0) {
+		size_t pos = 0;
+
+		result = talloc_array(pool, char *, kept);
+		if (result == NULL)
+			goto fail;
+		for (i = 0; i < n_entries; i++) {
+			if (entries[i].path != NULL) {
+				result[pos] =
+					talloc_strdup(result, entries[i].path);
+				if (result[pos] == NULL) {
+					talloc_free(result);
+					goto fail;
+				}
+				pos++;
+			}
+		}
+	}
+
+	*out_paths = result;
+	*out_count = kept;
+	talloc_free(tmp_pool);
+	return 0;
+
+fail:
+	talloc_free(tmp_pool);
+	return -1;
+}
+
+#if defined(PROC_FS_SUPPORTED)
+static int append_bytes_to_buf(void *pool, const char *data, size_t nbytes,
+			       char **buf, size_t *len, size_t *cap)
+{
+	if (nbytes == 0)
+		return 0;
+	if (nbytes > (MAX_COMBINED_CFG_BYTES - *len))
+		return -1;
+	if ((*len + nbytes + 1) > *cap) {
+		size_t new_cap = (*cap == 0) ? 8192 : *cap;
+		char *grown;
+
+		while (new_cap < (*len + nbytes + 1)) {
+			if (new_cap > (MAX_COMBINED_CFG_BYTES / 2)) {
+				new_cap = MAX_COMBINED_CFG_BYTES + 1;
+				break;
+			}
+			new_cap *= 2;
+		}
+		grown = talloc_realloc(pool, *buf, char, new_cap);
+		if (grown == NULL)
+			return -1;
+		*buf = grown;
+		*cap = new_cap;
+	}
+	memcpy(*buf + *len, data, nbytes);
+	*len += nbytes;
+	return 0;
+}
+
+static int append_file_to_buf(void *pool, const char *path, char **buf,
+			      size_t *len, size_t *cap)
+{
+	int fd;
+	char chunk[4096];
+	size_t start_len = *len;
+
+	do {
+		fd = open(path, O_RDONLY);
+	} while (fd < 0 && errno == EINTR);
+	if (fd < 0)
+		return -1;
+
+	for (;;) {
+		ssize_t nread = read(fd, chunk, sizeof(chunk));
+
+		if (nread < 0) {
+			if (errno == EINTR)
+				continue;
+			close(fd);
+			return -1;
+		}
+		if (nread == 0)
+			break;
+		if (append_bytes_to_buf(pool, chunk, (size_t)nread, buf, len,
+					cap) != 0) {
+			close(fd);
+			return -1;
+		}
+	}
+	close(fd);
+
+	/* Strip leading UTF-8 BOM per file so worker matches per-file inih parsing. */
+	if ((*len - start_len) >= 3 &&
+	    (unsigned char)(*buf)[start_len] == 0xEF &&
+	    (unsigned char)(*buf)[start_len + 1] == 0xBB &&
+	    (unsigned char)(*buf)[start_len + 2] == 0xBF) {
+		memmove(*buf + start_len, *buf + start_len + 3,
+			(*len - start_len) - 3);
+		*len -= 3;
+	}
+
+	if (*len > 0 && (*buf)[*len - 1] != '\n') {
+		if (append_bytes_to_buf(pool, "\n", 1, buf, len, cap) != 0)
+			return -1;
+	}
+	return 0;
+}
+#endif /* PROC_FS_SUPPORTED */
 
 static int parse_syslog_facility(const char *name)
 {
@@ -1745,27 +2078,104 @@ static void parse_cfg_file(void *pool, const char *file, struct list_head *head,
 			}
 		}
 	} else {
-		const char *local_cfg_file = file;
+		char resolved_cfg[_POSIX_PATH_MAX];
+		const char *local_cfg_file = NULL;
+		const char *dropin_dirs[3];
+		char custom_dropin_dir[_POSIX_PATH_MAX];
+		size_t n_dropin_dirs = 0;
+		char **dropins = NULL;
+		size_t dropin_count = 0;
+		size_t di;
 
-		if (local_cfg_file == NULL) {
+		if (file == NULL) {
 			fprintf(stderr, ERRSTR "no config file!\n");
 			exit(EXIT_FAILURE);
 		}
 
-		/* parse configuration
-		*/
-		ret = ini_parse(local_cfg_file, cfg_ini_handler, &ctx);
-		if (ret < 0 && strcmp(file, DEFAULT_CFG_FILE) == 0) {
-			local_cfg_file = OLD_DEFAULT_CFG_FILE;
-			ret = ini_parse(local_cfg_file, cfg_ini_handler, &ctx);
+		if (uapi_resolve_main_cfg(file, ETC_CFG_DIR, RUN_CFG_DIR,
+					  VENDOR_CFG_DIR, resolved_cfg,
+					  sizeof(resolved_cfg)) != 0) {
+			fprintf(stderr,
+				ERRSTR "cannot resolve config file %s\n", file);
+			exit(EXIT_FAILURE);
 		}
+		local_cfg_file = resolved_cfg;
 
+		/* parse main configuration */
+		ret = ini_parse(local_cfg_file, cfg_ini_handler, &ctx);
 		if (ret != 0) {
 			CONFIG_ERROR(local_cfg_file, ret);
 			exit(EXIT_FAILURE);
 		}
 
-		ret = snapshot_create(config_snapshot, local_cfg_file);
+		if (strcmp(file, DEFAULT_CFG_FILE) == 0) {
+			dropin_dirs[0] = VENDOR_CFG_DIR "/ocserv.conf.d";
+			dropin_dirs[1] = RUN_CFG_DIR "/ocserv.conf.d";
+			dropin_dirs[2] = ETC_CFG_DIR "/ocserv.conf.d";
+			n_dropin_dirs = 3;
+		} else {
+			int n = snprintf(custom_dropin_dir,
+					 sizeof(custom_dropin_dir), "%s.d",
+					 local_cfg_file);
+			if (n <= 0 || (size_t)n >= sizeof(custom_dropin_dir)) {
+				fprintf(stderr,
+					ERRSTR "drop-in path too long for %s\n",
+					local_cfg_file);
+				exit(EXIT_FAILURE);
+			}
+			dropin_dirs[0] = custom_dropin_dir;
+			n_dropin_dirs = 1;
+		}
+
+		if (uapi_collect_dropins(pool, dropin_dirs, n_dropin_dirs,
+					 &dropins, &dropin_count) != 0) {
+			fprintf(stderr,
+				ERRSTR "error collecting drop-in configs\n");
+			exit(EXIT_FAILURE);
+		}
+
+		for (di = 0; di < dropin_count; di++) {
+			ret = ini_parse(dropins[di], cfg_ini_handler, &ctx);
+			if (ret != 0) {
+				CONFIG_ERROR(dropins[di], ret);
+				exit(EXIT_FAILURE);
+			}
+		}
+
+		if (dropin_count > 0 || strcmp(local_cfg_file, file) != 0) {
+			char *combined = NULL;
+			size_t comb_len = 0, comb_cap = 0;
+
+			if (append_file_to_buf(pool, local_cfg_file, &combined,
+					       &comb_len, &comb_cap) != 0) {
+				fprintf(stderr,
+					ERRSTR "cannot read config file %s\n",
+					local_cfg_file);
+				exit(EXIT_FAILURE);
+			}
+			for (di = 0; di < dropin_count; di++) {
+				/* Reset inih section and prev_name so each drop-in
+				 * starts in the default vhost section as in main. */
+				if (append_bytes_to_buf(pool, "[]\n", 3,
+							&combined, &comb_len,
+							&comb_cap) != 0 ||
+				    append_file_to_buf(pool, dropins[di],
+						       &combined, &comb_len,
+						       &comb_cap) != 0) {
+					fprintf(stderr,
+						ERRSTR
+						"cannot read drop-in %s\n",
+						dropins[di]);
+					exit(EXIT_FAILURE);
+				}
+			}
+			ret = snapshot_create_from_buf(config_snapshot, file,
+						       combined, comb_len);
+			talloc_free(combined);
+		} else {
+			ret = snapshot_create(config_snapshot, local_cfg_file);
+		}
+		talloc_free(dropins);
 		if (ret < 0) {
 			fprintf(stderr,
 				ERRSTR "cannot snapshot config file %s\n",
@@ -1789,25 +2199,66 @@ static void parse_cfg_file(void *pool, const char *file, struct list_head *head,
 		}
 	}
 #else
-	const char *local_cfg_file = file;
+	char resolved_cfg[_POSIX_PATH_MAX];
+	const char *local_cfg_file = NULL;
+	const char *dropin_dirs[3];
+	char custom_dropin_dir[_POSIX_PATH_MAX];
+	size_t n_dropin_dirs = 0;
+	char **dropins = NULL;
+	size_t dropin_count = 0;
+	size_t di;
 
-	if (local_cfg_file == NULL) {
+	if (file == NULL) {
 		fprintf(stderr, ERRSTR "no config file!\n");
 		exit(EXIT_FAILURE);
 	}
 
-	/* parse configuration
-	*/
-	ret = ini_parse(local_cfg_file, cfg_ini_handler, &ctx);
-	if (ret < 0 && file != NULL && strcmp(file, DEFAULT_CFG_FILE) == 0) {
-		local_cfg_file = OLD_DEFAULT_CFG_FILE;
-		ret = ini_parse(local_cfg_file, cfg_ini_handler, &ctx);
+	if (uapi_resolve_main_cfg(file, ETC_CFG_DIR, RUN_CFG_DIR,
+				  VENDOR_CFG_DIR, resolved_cfg,
+				  sizeof(resolved_cfg)) != 0) {
+		fprintf(stderr, ERRSTR "cannot resolve config file %s\n", file);
+		exit(EXIT_FAILURE);
 	}
+	local_cfg_file = resolved_cfg;
 
+	/* parse main configuration */
+	ret = ini_parse(local_cfg_file, cfg_ini_handler, &ctx);
 	if (ret != 0) {
 		CONFIG_ERROR(local_cfg_file, ret);
 		exit(EXIT_FAILURE);
 	}
+
+	if (strcmp(file, DEFAULT_CFG_FILE) == 0) {
+		dropin_dirs[0] = VENDOR_CFG_DIR "/ocserv.conf.d";
+		dropin_dirs[1] = RUN_CFG_DIR "/ocserv.conf.d";
+		dropin_dirs[2] = ETC_CFG_DIR "/ocserv.conf.d";
+		n_dropin_dirs = 3;
+	} else {
+		int n = snprintf(custom_dropin_dir, sizeof(custom_dropin_dir),
+				 "%s.d", local_cfg_file);
+		if (n <= 0 || (size_t)n >= sizeof(custom_dropin_dir)) {
+			fprintf(stderr, ERRSTR "drop-in path too long for %s\n",
+				local_cfg_file);
+			exit(EXIT_FAILURE);
+		}
+		dropin_dirs[0] = custom_dropin_dir;
+		n_dropin_dirs = 1;
+	}
+
+	if (uapi_collect_dropins(pool, dropin_dirs, n_dropin_dirs, &dropins,
+				 &dropin_count) != 0) {
+		fprintf(stderr, ERRSTR "error collecting drop-in configs\n");
+		exit(EXIT_FAILURE);
+	}
+
+	for (di = 0; di < dropin_count; di++) {
+		ret = ini_parse(dropins[di], cfg_ini_handler, &ctx);
+		if (ret != 0) {
+			CONFIG_ERROR(dropins[di], ret);
+			exit(EXIT_FAILURE);
+		}
+	}
+	talloc_free(dropins);
 #endif
 
 	/* Step 2: apply to each named vhost the default vhost's lists that its

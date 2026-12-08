@@ -103,6 +103,17 @@ config_inherit_exe = executable('config-inherit', 'config-inherit.c',
 test('config-inherit', config_inherit_exe,
   env: test_env, workdir: test_workdir, timeout: 30)
 
+# uapi-dropin-config: verifies UAPI layered config resolution, drop-in
+# precedence/masking, and worker snapshot equivalence (REQ-CONFIG-UAPI-001).
+uapi_dropin_config_exe = executable('uapi-dropin-config',
+  ['uapi-dropin-config.c', '../src/common/snapshot.c'],
+  c_args: ['-DOCSERV_WORKER_PROCESS'],
+  dependencies: test_base_deps + [gnutls_dep, inih_dep, ipc_dep, pcl_dep],
+  include_directories: test_inc,
+)
+test('uapi-dropin-config', uapi_dropin_config_exe,
+  env: test_env, workdir: test_workdir, timeout: 30)
+
 # pam-guard-page: verifies that the PROT_NONE guard page beneath the PCL
 # coroutine stack converts a stack overflow into a crash (#619, #657).
 # Linux only; returns 77 (skip) on other platforms.

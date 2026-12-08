@@ -99,4 +99,10 @@ void *oidc_get_brackets_string(void *pool, struct static_cfg_st *config,
 void parse_kkdcp_string(char *str, int *socktype, char **_port, char **_server,
 			char **_path, char **_realm);
 
+int uapi_resolve_main_cfg(const char *file, const char *etc_dir,
+			  const char *run_dir, const char *vendor_dir,
+			  char *out, size_t out_size);
+int uapi_collect_dropins(void *pool, const char *const *dirs, size_t n_dirs,
+			 char ***out_paths, size_t *out_count);
+
 #endif

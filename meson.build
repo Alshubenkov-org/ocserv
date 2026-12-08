@@ -325,6 +325,7 @@ endforeach
 cdata = configuration_data()
 
 cdata.set('ANYCONNECT_CLIENT_COMPAT',         get_option('anyconnect-compat').enabled())
+cdata.set_quoted('VENDOR_CFG_DIR',            get_option('vendor-confdir'))
 cdata.set('CAPTURE_LATENCY_SUPPORT',          latency_enabled)
 cdata.set('ENABLE_ADAPTIVE_RATE_LIMIT_SUPPORT', adaptive_rate)
 cdata.set('ENABLE_COMPRESSION',               compression_enabled)
