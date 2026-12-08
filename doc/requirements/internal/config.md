@@ -728,6 +728,46 @@ covers the same addresses. `::/0` is not recognized.
 **Links:** REQ-CONFIG-CFG-006, REQ-CONFIG-CFG-012, REQ-MAIN-SEC-008,
 REQ-MAIN-NET-007, REQ-WORKER-NET-008, REQ-PROTO-CONN-007
 
+### REQ-CONFIG-UAPI-001 — Layered UAPI configuration and `ocserv.conf.d/*.conf` drop-ins
+
+**Requirement:** Configuration loading (`parse_cfg_file()`) MUST support
+layered UAPI configuration (upstream `#797`):
+  - When `file` is `DEFAULT_CFG_FILE` (`/etc/ocserv/ocserv.conf`), the main
+    configuration file MUST be resolved by taking the first existing file in
+    priority order: `/etc/ocserv/ocserv.conf`, `/run/ocserv/ocserv.conf`,
+    `VENDOR_CFG_DIR "/ocserv.conf"` (Meson option `vendor-confdir`, default
+    `/usr/lib/ocserv`), and legacy `/etc/ocserv.conf`. When an explicit `-c`
+    path is passed, that path is used verbatim.
+  - Drop-in `*.conf` files MUST be collected from the corresponding `.d`
+    directories (lowest to highest priority: `VENDOR_CFG_DIR "/ocserv.conf.d"`,
+    `/run/ocserv/ocserv.conf.d`, `/etc/ocserv/ocserv.conf.d` for the default
+    configuration; `<file>.d` for an explicit `-c <file>`).
+  - A drop-in with the same basename in a higher-priority directory MUST
+    override any lower-priority drop-in; a symlink targeting `/dev/null` in a
+    higher-priority directory MUST mask that basename completely.
+  - Surviving drop-ins MUST be applied in ASCII lexical (`strcmp`) order of
+    their basenames after the main configuration file. Hidden files (leading
+    `.`) and names not ending in `.conf` MUST be ignored.
+  - Non-regular drop-in entries (e.g. directories, FIFOs, sockets other than a
+    `/dev/null` mask symlink) and exceeding `MAX_DROPIN_FILES` (256) MUST fail
+    closed.
+  - When drop-ins are present, the root-created worker snapshot MUST contain
+    the concatenated effective configuration (main + sorted drop-ins) so
+    `CFG_FLAG_WORKER` and `SIGHUP` reloads see identical configuration.
+**Strength:** MUST
+**Status:** DESIGN
+**Source:** `meson_options.txt`, `meson.build`, `src/common/snapshot.{h,c}`,
+`src/config.c` (`uapi_resolve_main_cfg`, `uapi_collect_dropins`,
+`parse_cfg_file`)
+**Acceptance:** unit, local (ASan+UBSan+LSan) — `tests/uapi-dropin-config.c`:
+  - Positive: main file resolution priority (`/etc` > `/run` > vendor),
+    lexical drop-in override (`10-base.conf` -> `50-site.conf`), higher-priority
+    shadowing, `/dev/null` symlink masking, drop-in `[vhost:...]` definition,
+    and worker `CFG_FLAG_WORKER` snapshot reload equivalence.
+  - Negative: non-`.conf` and hidden `.hidden.conf` files ignored; non-regular
+    directory named `99-bad.conf` fails closed.
+**Links:** REQ-CONFIG-SEC-001
+
 ---
 
 ## SEC
