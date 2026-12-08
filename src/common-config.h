@@ -73,6 +73,7 @@ typedef struct pam_cfg_st {
 
 typedef struct oidc_cfg_st {
 	char *config;
+	char *provider_ca;
 	unsigned int mode;
 } oidc_cfg_st;
 

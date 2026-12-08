@@ -400,6 +400,18 @@ void *oidc_get_brackets_string(void *pool, struct static_cfg_st *config,
 					vals[i].value ? vals[i].value : "");
 				exit(EXIT_FAILURE);
 			}
+		} else if (strcasecmp(vals[i].name, "provider-ca") == 0) {
+			if (vals[i].value == NULL || vals[i].value[0] == '\0') {
+				fprintf(stderr,
+					"oidc: provider-ca requires a non-empty path\n");
+				exit(EXIT_FAILURE);
+			}
+			additional->provider_ca =
+				talloc_strdup(additional, vals[i].value);
+			if (additional->provider_ca == NULL) {
+				fprintf(stderr, "memory error\n");
+				exit(EXIT_FAILURE);
+			}
 		} else {
 			fprintf(stderr, "oidc: unknown option '%s'\n",
 				vals[i].name);

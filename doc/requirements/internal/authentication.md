@@ -1631,3 +1631,27 @@ fail `gss_accept_sec_context()`.
 endpoint; confirm `gss_accept_sec_context` fails (`ERR_AUTH_FAIL`) rather than
 silently accepting a non-SPNEGO mechanism.
 **Links:** REQ-AUTH-AUTH-031, REQ-AUTH-AUTH-032
+
+### REQ-AUTH-AUTH-044 — OIDC provider HTTPS requests MUST support an exclusive custom CA bundle
+
+**Requirement:** The OIDC authentication backend MUST accept an optional
+custom PEM CA bundle path configured via the bracketed `provider-ca=<path>`
+suboption or the `ca_file` string in the OIDC JSON configuration file. When
+configured, `oidc_vhost_init()` MUST verify that the path is a non-empty,
+readable file (`access(path, R_OK) == 0`) and MUST fail closed at startup if
+`provider-ca` and `ca_file` specify different paths or if the path is invalid
+or unreadable. Every libcurl HTTPS request issued by `oidc_fetch_json_from_uri()`
+(discovery metadata, JWKS, and token exchange) MUST apply `CURLOPT_CAINFO`
+with the configured path, clear `CURLOPT_CAPATH` (`NULL`), and clear
+`CURLOPT_SSL_OPTIONS` (`0L`) so ambient system CA stores do not override the
+configured trust anchor.
+**Strength:** MUST
+**Status:** DESIGN
+**Source:** src/common-config.h (`oidc_cfg_st`), src/subconfig.c (`oidc_get_brackets_string`), src/auth/openidconnect.c (`oidc_vhost_init`, `oidc_fetch_json_from_uri`)
+**Acceptance:** [AUTH] positive — start `ocserv` against a local HTTPS OIDC
+provider signed by a private test CA with `provider-ca=<ca.pem>` and with
+`"ca_file": "<ca.pem>"` in `oidc.json`; confirm discovery and JWKS fetch
+succeed. [AUTH] negative — confirm startup fails when neither option is set
+against the private CA, when the path does not exist, or when `provider-ca`
+and `ca_file` conflict.
+**Links:** REQ-AUTH-AUTH-037, REQ-AUTH-AUTH-042
