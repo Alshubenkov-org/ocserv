@@ -1291,17 +1291,18 @@ static int mtu_not_ok(worker_st *ws, struct dtls_st *dtls)
 			return 0;
 		}
 
-		oclog(ws, LOG_DEBUG,
-		      "setting (via IPV6_PATHMTU) connection MTU to %u",
-		      mtuinfo.ip6m_mtu);
-		link_mtu_set(ws, dtls, mtuinfo.ip6m_mtu);
-
 		if (mtuinfo.ip6m_mtu > ws->adv_link_mtu) {
 			oclog(ws, LOG_INFO,
 			      "the discovered IPv6 MTU (%u) is larger than the advertised (%u); disabling MTU discovery",
 			      (unsigned int)mtuinfo.ip6m_mtu, ws->adv_link_mtu);
+			disable_mtu_disc(ws, dtls);
 			return 0;
 		}
+
+		oclog(ws, LOG_DEBUG,
+		      "setting (via IPV6_PATHMTU) connection MTU to %u",
+		      mtuinfo.ip6m_mtu);
+		link_mtu_set(ws, dtls, mtuinfo.ip6m_mtu);
 #else
 		link_mtu_set(ws, dtls, MIN_MTU(ws));
 #endif
@@ -1326,12 +1327,30 @@ static void mtu_discovery_init(worker_st *ws, struct dtls_st *dtls,
 		disable_mtu_disc(ws, dtls);
 	}
 
-	if (!WSRCONFIG(ws)->try_mtu)
+	if (WSRCONFIG(ws)->try_mtu)
 		oclog(ws, LOG_DEBUG,
 		      "Initializing MTU discovery; initial MTU: %u", mtu);
 
 	ws->last_good_mtu = mtu;
 	ws->last_bad_mtu = mtu;
+}
+
+static ssize_t send_dtls_dpd_probe(worker_st *ws, struct dtls_st *dtls,
+				   unsigned int data_mtu)
+{
+	ssize_t ret;
+
+	memset(ws->buffer + 1, 0, data_mtu);
+	ws->buffer[0] = AC_PKT_DPD_OUT;
+
+	ret = dtls_send(dtls, ws->buffer, data_mtu + 1);
+	if (ret == GNUTLS_E_LARGE_PACKET) {
+		oclog(ws, LOG_TRANSFER_DEBUG, "could not send DPD of %u bytes",
+		      data_mtu + 1);
+		mtu_not_ok(ws, dtls);
+		ret = dtls_send(dtls, ws->buffer, 1);
+	}
+	return ret;
 }
 
 static void mtu_ok(worker_st *ws, struct dtls_st *dtls)
@@ -1551,10 +1570,7 @@ static int periodic_check(worker_st *ws, struct timespec *tnow,
 		      "have not received any UDP message or DPD for long (%d secs, DPD is %u)",
 		      (int)(now - ws->last_msg_udp), dpd);
 
-		memset(ws->buffer + 1, 0, data_mtu);
-		ws->buffer[0] = AC_PKT_DPD_OUT;
-
-		ret = dtls_send(DTLS_ACTIVE(ws), ws->buffer, data_mtu + 1);
+		ret = send_dtls_dpd_probe(ws, DTLS_ACTIVE(ws), data_mtu);
 		if (dtls_fail(ws, DTLS_ACTIVE(ws), "send", ret) == 0 &&
 		    now - ws->last_msg_udp > DPD_MAX_TRIES * dpd) {
 			oclog(ws, LOG_ERR,
@@ -2232,6 +2248,33 @@ static void calc_mtu_values(worker_st *ws)
 	ws->adv_link_mtu = ws->link_mtu;
 }
 
+static void apply_tcp_pmtu_reduction(worker_st *ws, unsigned int max)
+{
+	if (max >= MIN_MTU(ws) && max < ws->link_mtu) {
+		oclog(ws, LOG_DEBUG, "reducing MTU due to TCP/PMTU to %u", max);
+		link_mtu_set(ws, DTLS_ACTIVE(ws), max);
+		ws->adv_link_mtu = ws->link_mtu;
+	}
+}
+
+#ifdef OCSERV_WORKER_VPN_TEST
+void worker_vpn_test_apply_tcp_pmtu(worker_st *ws, unsigned int max)
+{
+	apply_tcp_pmtu_reduction(ws, max);
+}
+
+int worker_vpn_test_mtu_not_ok(worker_st *ws, struct dtls_st *dtls)
+{
+	return mtu_not_ok(ws, dtls);
+}
+
+ssize_t worker_vpn_test_send_dtls_dpd(worker_st *ws, struct dtls_st *dtls,
+				      unsigned int data_mtu)
+{
+	return send_dtls_dpd_probe(ws, dtls, data_mtu);
+}
+#endif /* OCSERV_WORKER_VPN_TEST */
+
 /* connect_handler:
  * @ws: an initialized worker structure
  *
@@ -2389,14 +2432,6 @@ static int connect_handler(worker_st *ws)
 		}
 	}
 
-	/* Attempt to use the TCP connection maximum segment size to set a more
-	 * precise MTU. */
-	max = get_pmtu_approx(ws);
-	if (max > 0 && max < ws->vinfo.mtu) {
-		oclog(ws, LOG_DEBUG, "reducing MTU due to TCP/PMTU to %u", max);
-		link_mtu_set(ws, DTLS_ACTIVE(ws), max);
-	}
-
 	calc_mtu_values(ws);
 
 	/* Invariant: MIN_MTU must always exceed the computed DTLS overhead so
@@ -2404,6 +2439,13 @@ static int connect_handler(worker_st *ws)
 	 * protocol addition erodes the margin. */
 	assert(MIN_MTU(ws) >
 	       ws->dtls_crypto_overhead + ws->dtls_proto_overhead);
+
+	/* Attempt to use the TCP connection maximum segment size to set a more
+	 * precise MTU. Applied after calc_mtu_values() so overhead is computed
+	 * and the reduced MTU is preserved in ws->link_mtu and ws->adv_link_mtu. */
+	max = get_pmtu_approx(ws);
+	if (max > 0)
+		apply_tcp_pmtu_reduction(ws, (unsigned int)max);
 
 	if (DATA_MTU(ws, ws->link_mtu) < 1280 && ws->vinfo.ipv6 &&
 	    req->no_ipv6 == 0) {
