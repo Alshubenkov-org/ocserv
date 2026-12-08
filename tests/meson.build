@@ -128,6 +128,18 @@ if oidc_enabled
   )
 endif
 
+if radcli_dep.found()
+  radius_challenge_exe = executable('radius-challenge-state',
+    ['radius-challenge-state.c', '../src/auth/radius.c', '../src/auth/common.c'],
+    c_args: ['-ffunction-sections', '-fdata-sections'],
+    link_args: ['-Wl,--gc-sections'],
+    dependencies: test_base_deps + [gnutls_dep, radcli_dep],
+    include_directories: test_inc,
+  )
+  test('radius-challenge-state', radius_challenge_exe,
+    env: test_env, workdir: test_workdir, timeout: 30)
+endif
+
 # --------------------------------------------------------------------------
 # Shell script tests – always run
 # --------------------------------------------------------------------------
