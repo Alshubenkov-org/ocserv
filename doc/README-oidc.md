@@ -9,9 +9,16 @@ A server serves one or the other, so that the administrator decides which
 kind of client is accepted:
 
 ```
-auth = "oidc[config=/etc/ocserv/oidc.json]"               # bearer tokens
-auth = "oidc[config=/etc/ocserv/oidc.json,mode=browser]"  # browser login
+auth = "oidc[config=/etc/ocserv/oidc.json]"                                          # bearer tokens
+auth = "oidc[config=/etc/ocserv/oidc.json,mode=browser]"                             # browser login
+auth = "oidc[config=/etc/ocserv/oidc.json,mode=browser,provider-ca=/etc/ocserv/provider-ca.pem]"
 ```
+
+When the OIDC provider uses a private CA, pass a PEM CA bundle with the
+`provider-ca` suboption or the `ca_file` field in `oidc.json`. Setting both
+to different paths is a configuration error. When set, `provider-ca` /
+`ca_file` replaces the default CA bundle and disables ambient CA directories
+and native trust stores for OIDC provider HTTPS requests.
 
 Only one OIDC method can be configured on a virtual host, whether in 'auth'
 or in 'enable-auth'. A virtual host without an 'auth' of its own inherits the
@@ -248,6 +255,7 @@ The remaining fields are only used with `mode=browser`; 'client_id' and
 |client_secret|Omit it for public clients; the exchange is then protected by PKCE alone.|
 |redirect_uri|Where the provider sends the user back. It must point at `/sso/callback` on this server and match the value registered with the provider. With 'camouflage' enabled it must also carry the secret as its first query parameter.|
 |groups_claim|The claim carrying the user's groups. When absent, group membership is not used.|
+|ca_file|Optional readable PEM CA bundle path for HTTPS requests to the OIDC provider (replaces the default CA bundle and disables ambient CA directories and native trust stores). Must not conflict with `provider-ca`.|
 |sso_login_timeout|How long the user has to complete the browser login, in seconds. Defaults to 600.|
 |sso_max_pending|How many browser logins can be in progress at once. Every login form served starts one, so the number is bounded; further forms are refused until some complete or expire. Defaults to 1024. With several sec-mod instances (sec-mod-scale) each one counts its own logins.|
 |sso_max_pending_per_ip|How many of those can come from one client address, so that a single client cannot take them all. Many users behind one NAT address share this limit. Defaults to 32.|

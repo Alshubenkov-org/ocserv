@@ -315,6 +315,15 @@ if oidc_enabled
     workdir:      test_workdir,
     priority:     0,
   )
+  if python3.found()
+    test('test-oidc-ca-bundle', python3,
+      args:         [files('test-oidc-ca-bundle.py')],
+      env:          test_env,
+      timeout:      60,
+      workdir:      test_workdir,
+      priority:     0,
+    )
+  endif
 endif
 
 # tun tests (require /dev/net/tun)
