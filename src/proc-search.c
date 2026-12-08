@@ -23,12 +23,6 @@
 #include "main.h"
 #include "common/common.h"
 
-struct find_ip_st {
-	struct sockaddr_storage *sockaddr;
-	unsigned int sockaddr_size;
-	unsigned int found_ips;
-};
-
 struct find_dtls_id_st {
 	const uint8_t *dtls_id;
 	unsigned int dtls_id_size;
@@ -217,63 +211,69 @@ void proc_table_del(main_server_st *s, struct proc_st *proc)
 	htable_del(s->proc_table.db_sid, rehash_sid(proc, NULL), proc);
 }
 
-static bool local_ip_cmp(const void *_c1, void *_c2)
+static bool proc_matches_ip(const struct proc_st *c1,
+			    const struct sockaddr_storage *sockaddr,
+			    unsigned int sockaddr_size)
 {
-	const struct proc_st *c1 = _c1;
-	struct find_ip_st *c2 = _c2;
+	if (sockaddr_size == 0)
+		return false;
 
-	if (c2->sockaddr_size == 0)
-		return 0;
-
-	/* Test if peer IP matches DTLS IP */
-	if (c1->dtls_remote_addr_len == c2->sockaddr_size &&
+	if (c1->dtls_remote_addr_len == sockaddr_size &&
 	    memcmp(SA_IN_P_GENERIC(&c1->dtls_remote_addr,
 				   c1->dtls_remote_addr_len),
-		   SA_IN_P_GENERIC(c2->sockaddr, c2->sockaddr_size),
-		   SA_IN_SIZE(c1->dtls_remote_addr_len)) == 0) {
-		c2->found_ips++;
-		return 1;
-	}
+		   SA_IN_P_GENERIC(sockaddr, sockaddr_size),
+		   SA_IN_SIZE(c1->dtls_remote_addr_len)) == 0)
+		return true;
 
-	/* Test if peer IP matches CSTP IP */
-	if (c1->remote_addr_len == c2->sockaddr_size &&
+	if (c1->remote_addr_len == sockaddr_size &&
 	    memcmp(SA_IN_P_GENERIC(&c1->remote_addr, c1->remote_addr_len),
-		   SA_IN_P_GENERIC(c2->sockaddr, c2->sockaddr_size),
-		   SA_IN_SIZE(c1->remote_addr_len)) == 0) {
-		c2->found_ips++;
-		return 1;
-	}
+		   SA_IN_P_GENERIC(sockaddr, sockaddr_size),
+		   SA_IN_SIZE(c1->remote_addr_len)) == 0)
+		return true;
 
-	return 0;
+	return false;
 }
 
-/* returns a result only if there is a single IP matching
- */
+/* returns a result only if there is a single distinct proc matching
+ * across both db_dtls_ip and db_ip (|S_dtls U S_cstp| == 1) */
 struct proc_st *proc_search_single_ip(struct main_server_st *s,
 				      struct sockaddr_storage *sockaddr,
 				      unsigned int sockaddr_size)
 {
-	struct proc_st *proc;
-	struct find_ip_st fip;
+	struct proc_st *match = NULL;
+	struct proc_st *cand;
+	struct htable_iter iter;
 	size_t h;
 
-	fip.sockaddr = sockaddr;
-	fip.sockaddr_size = sockaddr_size;
+	if (sockaddr == NULL || sockaddr_size == 0)
+		return NULL;
 
 	h = hash_any(SA_IN_P_GENERIC(sockaddr, sockaddr_size),
 		     SA_IN_SIZE(sockaddr_size), 0);
 
-	fip.found_ips = 0;
-	proc = htable_get(s->proc_table.db_dtls_ip, h, local_ip_cmp, &fip);
-	if (proc && fip.found_ips == 1)
-		return proc;
+	for (cand = htable_firstval(s->proc_table.db_dtls_ip, &iter, h);
+	     cand != NULL;
+	     cand = htable_nextval(s->proc_table.db_dtls_ip, &iter, h)) {
+		if (!proc_matches_ip(cand, sockaddr, sockaddr_size))
+			continue;
+		if (match == NULL)
+			match = cand;
+		else if (match != cand)
+			return NULL;
+	}
 
-	fip.found_ips = 0;
-	proc = htable_get(s->proc_table.db_ip, h, local_ip_cmp, &fip);
-	if (proc && fip.found_ips == 1)
-		return proc;
+	for (cand = htable_firstval(s->proc_table.db_ip, &iter, h);
+	     cand != NULL;
+	     cand = htable_nextval(s->proc_table.db_ip, &iter, h)) {
+		if (!proc_matches_ip(cand, sockaddr, sockaddr_size))
+			continue;
+		if (match == NULL)
+			match = cand;
+		else if (match != cand)
+			return NULL;
+	}
 
-	return NULL;
+	return match;
 }
 
 static bool dtls_id_cmp(const void *_c1, void *_c2)

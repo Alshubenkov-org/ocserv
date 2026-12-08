@@ -71,7 +71,6 @@ static unsigned int recv_from_new_fd(struct worker_st *ws, struct dtls_st *dtls,
 				 ws->buffer_size);
 	/* we receive GNUTLS_E_AGAIN in case the packet was discarded */
 	if (ret > 0) {
-		ret = 1;
 		goto revert;
 	}
 
@@ -80,7 +79,7 @@ revert:
 	*tmsg = dtls->dtls_tptr.msg;
 	dtls->dtls_tptr.fd = saved_fd;
 	dtls->dtls_tptr.msg = saved_tmsg;
-	return ret;
+	return (unsigned int)ret;
 }
 
 int handle_commands_from_main(struct worker_st *ws)
@@ -119,6 +118,7 @@ int handle_commands_from_main(struct worker_st *ws)
 		exit_worker_reason(ws, REASON_SERVER_DISCONNECT);
 	case CMD_UDP_FD: {
 		unsigned int has_hello = 1;
+		unsigned int first_pkt_len = 0;
 
 		if (DTLS_ACTIVE(ws)->udp_state != UP_WAIT_FD) {
 			oclog(ws, LOG_DEBUG, "received another UDP fd!");
@@ -145,7 +145,9 @@ int handle_commands_from_main(struct worker_st *ws)
 		if (has_hello == 0) {
 			/* check if the first packet received is a valid one -
 			 * if not discard the new fd */
-			if (!recv_from_new_fd(ws, DTLS_ACTIVE(ws), fd, &tmsg)) {
+			first_pkt_len = recv_from_new_fd(ws, DTLS_ACTIVE(ws),
+							 fd, &tmsg);
+			if (first_pkt_len == 0) {
 				oclog(ws, LOG_INFO,
 				      "received UDP fd message but its session has invalid data!");
 				if (tmsg)
@@ -169,6 +171,14 @@ int handle_commands_from_main(struct worker_st *ws)
 		oclog(ws, LOG_DEBUG,
 		      "received new UDP fd and connected to peer");
 		ws->udp_recv_time = time(NULL);
+
+		if (first_pkt_len > 0) {
+			dtls->udp_state = UP_ACTIVE;
+			if (worker_parse_dtls_data(ws, ws->buffer,
+						   first_pkt_len,
+						   ws->udp_recv_time) < 0)
+				oclog(ws, LOG_INFO, "error parsing DTLS data");
+		}
 
 		return 0;
 

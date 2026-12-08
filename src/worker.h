@@ -439,6 +439,8 @@ int complete_vpn_info(worker_st *ws, struct vpn_st *vinfo);
 
 int send_tun_mtu(worker_st *ws, unsigned int mtu);
 int handle_commands_from_main(struct worker_st *ws);
+int worker_parse_dtls_data(struct worker_st *ws, uint8_t *buf, size_t buf_size,
+			   time_t now);
 void dtls_set_socket(struct dtls_st *dtls, int fd, UdpFdMsg *msg);
 int disable_system_calls(struct worker_st *ws);
 void ocsigaltstack(struct worker_st *ws);

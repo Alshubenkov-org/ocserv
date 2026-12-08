@@ -746,3 +746,17 @@ not imply successful decompression or IP-payload validation.
   pipelined requests.]`
 - **GSSAPI/KKDCP ASN.1 init** (`asn1_array2tree(kkdcp_asn1_tab, ...)`,
   src/worker.c:175-182): fatal on failure at startup; not analyzed further.
+
+### REQ-WORKER-NET-014: NAT rebind MUST deliver the first decrypted DTLS record
+
+**Requirement:** When `handle_commands_from_main()` receives `CMD_UDP_FD` with
+`has_hello == 0`, `recv_from_new_fd()` MUST return the decrypted payload byte
+count and, on a positive return, `handle_commands_from_main()` MUST set
+`dtls->udp_state = UP_ACTIVE` and deliver that decrypted record via
+`worker_parse_dtls_data()` instead of discarding it.
+**Strength:** MUST
+**Status:** DESIGN
+**Source:** src/worker-misc.c (`recv_from_new_fd`, `handle_commands_from_main`), src/worker-vpn.c (`worker_parse_dtls_data`)
+**Acceptance:** [NET] positive — NAT port rebind delivers the first decrypted
+DTLS record to TUN without dropping it.
+**Links:** none
