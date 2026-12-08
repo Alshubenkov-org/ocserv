@@ -19,6 +19,9 @@
 
 #include "config.h"
 
+#include <errno.h>
+#include <fcntl.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -41,7 +44,108 @@
 static const char alphabet[] =
 	"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ./";
 
+static bool ocpasswd_valid_field(const char *s, bool allow_empty)
+{
+	size_t i;
+
+	if (s == NULL)
+		return false;
+	if (!allow_empty && s[0] == '\0')
+		return false;
+	for (i = 0; s[i] != '\0'; i++) {
+		unsigned char c = (unsigned char)s[i];
+		if (c == ':' || c < 0x20 || c == 0x7f)
+			return false;
+	}
+	return true;
+}
+
 #define SALT_SIZE 16
+
+static FILE *open_tmp_passwd(const char *fpasswd, char **tmp_out)
+{
+	size_t fpasswd_len = strlen(fpasswd);
+	size_t tmp_passwd_len = fpasswd_len + 5;
+	char *tmp_passwd;
+	int fd_num;
+	FILE *fp;
+
+	tmp_passwd = malloc(tmp_passwd_len);
+	if (tmp_passwd == NULL) {
+		fprintf(stderr, "memory error\n");
+		exit(EXIT_FAILURE);
+	}
+
+	snprintf(tmp_passwd, tmp_passwd_len, "%s.tmp", fpasswd);
+	fd_num = open(tmp_passwd, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW,
+		      0600);
+	if (fd_num < 0) {
+		if (errno == EEXIST || errno == ELOOP)
+			fprintf(stderr, "file '%s' is locked.\n", fpasswd);
+		else
+			fprintf(stderr, "Cannot open '%s' for writing.\n",
+				tmp_passwd);
+		free(tmp_passwd);
+		exit(EXIT_FAILURE);
+	}
+
+	fp = fdopen(fd_num, "w");
+	if (fp == NULL) {
+		close(fd_num);
+		unlink(tmp_passwd);
+		fprintf(stderr, "Cannot open '%s' for writing.\n", tmp_passwd);
+		free(tmp_passwd);
+		exit(EXIT_FAILURE);
+	}
+
+	*tmp_out = tmp_passwd;
+	return fp;
+}
+
+static void commit_tmp_passwd(FILE *fp, char *tmp_passwd, const char *fpasswd)
+{
+	int err = 0;
+
+	if (ferror(fp) || fflush(fp) != 0)
+		err = 1;
+	if (!err && fsync(fileno(fp)) != 0 && errno != EINVAL && errno != EROFS)
+		err = 1;
+	if (fclose(fp) != 0)
+		err = 1;
+
+	if (err) {
+		unlink(tmp_passwd);
+		fprintf(stderr, "Cannot write to '%s'.\n", fpasswd);
+		free(tmp_passwd);
+		exit(EXIT_FAILURE);
+	}
+
+	if (rename(tmp_passwd, fpasswd) < 0) {
+		unlink(tmp_passwd);
+		fprintf(stderr, "Cannot write to '%s'.\n", fpasswd);
+		free(tmp_passwd);
+		exit(EXIT_FAILURE);
+	}
+
+	free(tmp_passwd);
+}
+
+static void abort_tmp_passwd(FILE *fd, FILE *fd2, char *tmp_passwd, char *line,
+			     const char *action, const char *fpasswd, int err)
+{
+	free(line);
+	if (fd != NULL)
+		fclose(fd);
+	if (fd2 != NULL)
+		fclose(fd2);
+	if (tmp_passwd != NULL) {
+		unlink(tmp_passwd);
+		free(tmp_passwd);
+	}
+	fprintf(stderr, "Cannot %s '%s': %s\n", action, fpasswd, strerror(err));
+	exit(EXIT_FAILURE);
+}
+
 static void crypt_int(const char *fpasswd, const char *username,
 		      const char *groupname, const char *passwd)
 {
@@ -50,13 +154,10 @@ static void crypt_int(const char *fpasswd, const char *username,
 	char *p, *cr_passwd;
 	char *tmp_passwd;
 	unsigned int i;
-	unsigned int fpasswd_len = strlen(fpasswd);
-	unsigned int tmp_passwd_len;
 	unsigned int username_len = strlen(username);
-	struct stat st;
 	FILE *fd, *fd2;
 	char *line = NULL;
-	size_t line_size;
+	size_t line_size = 0;
 	ssize_t len, l;
 	int ret;
 
@@ -70,11 +171,7 @@ static void crypt_int(const char *fpasswd, const char *username,
 		exit(EXIT_FAILURE);
 	}
 
-#ifdef TRY_SHA2_CRYPT
-	strcpy(salt, "$5$");
-#else
-	strcpy(salt, "$1$");
-#endif
+	strcpy(salt, "$6$");
 	p = salt + 3;
 
 	for (i = 0; i < sizeof(_salt); i++) {
@@ -87,36 +184,24 @@ static void crypt_int(const char *fpasswd, const char *username,
 	p++;
 
 	cr_passwd = crypt(passwd, salt);
-	if (cr_passwd == NULL) { /* try MD5 */
-		salt[1] = '1';
+	if (cr_passwd == NULL || strncmp(cr_passwd, "$6$", 3) != 0) {
+		salt[1] = '5';
 		cr_passwd = crypt(passwd, salt);
-	}
-	if (cr_passwd == NULL) {
-		fprintf(stderr, "Error in crypt().\n");
-		exit(EXIT_FAILURE);
-	}
-
-	tmp_passwd_len = fpasswd_len + 5;
-	tmp_passwd = malloc(tmp_passwd_len);
-	if (tmp_passwd == NULL) {
-		fprintf(stderr, "memory error\n");
-		exit(EXIT_FAILURE);
+		if (cr_passwd == NULL || strncmp(cr_passwd, "$5$", 3) != 0) {
+			fprintf(stderr,
+				"Error: crypt() does not support SHA-512 or SHA-256 hashing.\n");
+			exit(EXIT_FAILURE);
+		}
 	}
 
-	snprintf(tmp_passwd, tmp_passwd_len, "%s.tmp", fpasswd);
-	if (stat(tmp_passwd, &st) != -1) {
-		fprintf(stderr, "file '%s' is locked.\n", fpasswd);
-		exit(EXIT_FAILURE);
-	}
-
-	fd2 = fopen(tmp_passwd, "w");
-	if (fd2 == NULL) {
-		fprintf(stderr, "Cannot open '%s' for writing.\n", tmp_passwd);
-		exit(EXIT_FAILURE);
-	}
+	fd2 = open_tmp_passwd(fpasswd, &tmp_passwd);
 
 	fd = fopen(fpasswd, "r");
 	if (fd == NULL) {
+		if (errno != ENOENT) {
+			abort_tmp_passwd(NULL, fd2, tmp_passwd, NULL,
+					 "open for reading", fpasswd, errno);
+		}
 		fprintf(fd2, "%s:%s:%s\n", username, groupname, cr_passwd);
 	} else {
 		int found = 0;
@@ -136,6 +221,10 @@ static void crypt_int(const char *fpasswd, const char *username,
 				fwrite(line, 1, len, fd2);
 			}
 		}
+		if (ferror(fd)) {
+			abort_tmp_passwd(fd, fd2, tmp_passwd, line, "read",
+					 fpasswd, errno);
+		}
 		free(line);
 		fclose(fd);
 
@@ -144,14 +233,7 @@ static void crypt_int(const char *fpasswd, const char *username,
 				cr_passwd); /* lgtm[cpp/cleartext-storage-file] */
 	}
 
-	fclose(fd2);
-
-	ret = rename(tmp_passwd, fpasswd);
-	if (ret < 0) {
-		fprintf(stderr, "Cannot write to '%s'.\n", fpasswd);
-		exit(EXIT_FAILURE);
-	}
-	free(tmp_passwd);
+	commit_tmp_passwd(fd2, tmp_passwd, fpasswd);
 }
 
 static void delete_user(const char *fpasswd, const char *username)
@@ -159,36 +241,18 @@ static void delete_user(const char *fpasswd, const char *username)
 	FILE *fd, *fd2;
 	char *tmp_passwd;
 	char *line, *p;
-	unsigned int fpasswd_len = strlen(fpasswd);
-	unsigned int tmp_passwd_len;
 	unsigned int username_len = strlen(username);
-	int ret;
 	ssize_t len, l;
-	size_t line_size;
-	struct stat st;
+	size_t line_size = 0;
 
-	tmp_passwd_len = fpasswd_len + 5;
-	tmp_passwd = malloc(tmp_passwd_len);
-	if (tmp_passwd == NULL) {
-		fprintf(stderr, "memory error\n");
-		exit(EXIT_FAILURE);
-	}
-
-	snprintf(tmp_passwd, tmp_passwd_len, "%s.tmp", fpasswd);
-	if (stat(tmp_passwd, &st) != -1) {
-		fprintf(stderr, "file '%s' is locked.\n", fpasswd);
-		exit(EXIT_FAILURE);
-	}
+	fd2 = open_tmp_passwd(fpasswd, &tmp_passwd);
 
 	fd = fopen(fpasswd, "r");
 	if (fd == NULL) {
+		fclose(fd2);
+		unlink(tmp_passwd);
+		free(tmp_passwd);
 		fprintf(stderr, "Cannot open '%s' for reading.\n", fpasswd);
-		exit(EXIT_FAILURE);
-	}
-
-	fd2 = fopen(tmp_passwd, "w");
-	if (fd2 == NULL) {
-		fprintf(stderr, "Cannot open '%s' for writing.\n", tmp_passwd);
 		exit(EXIT_FAILURE);
 	}
 
@@ -206,16 +270,14 @@ static void delete_user(const char *fpasswd, const char *username)
 		}
 	}
 
+	if (ferror(fd)) {
+		abort_tmp_passwd(fd, fd2, tmp_passwd, line, "read", fpasswd,
+				 errno);
+	}
+
 	free(line);
 	fclose(fd);
-	fclose(fd2);
-
-	ret = rename(tmp_passwd, fpasswd);
-	if (ret == -1) {
-		fprintf(stderr, "Cannot write to '%s'.\n", fpasswd);
-		exit(EXIT_FAILURE);
-	}
-	free(tmp_passwd);
+	commit_tmp_passwd(fd2, tmp_passwd, fpasswd);
 }
 
 static void lock_user(const char *fpasswd, const char *username)
@@ -223,36 +285,18 @@ static void lock_user(const char *fpasswd, const char *username)
 	FILE *fd, *fd2;
 	char *tmp_passwd;
 	char *line, *p;
-	unsigned int fpasswd_len = strlen(fpasswd);
-	unsigned int tmp_passwd_len;
 	unsigned int username_len = strlen(username);
-	int ret;
 	ssize_t len, l;
-	size_t line_size;
-	struct stat st;
+	size_t line_size = 0;
 
-	tmp_passwd_len = fpasswd_len + 5;
-	tmp_passwd = malloc(tmp_passwd_len);
-	if (tmp_passwd == NULL) {
-		fprintf(stderr, "memory error\n");
-		exit(EXIT_FAILURE);
-	}
-
-	snprintf(tmp_passwd, tmp_passwd_len, "%s.tmp", fpasswd);
-	if (stat(tmp_passwd, &st) != -1) {
-		fprintf(stderr, "file '%s' is locked.\n", fpasswd);
-		exit(EXIT_FAILURE);
-	}
+	fd2 = open_tmp_passwd(fpasswd, &tmp_passwd);
 
 	fd = fopen(fpasswd, "r");
 	if (fd == NULL) {
+		fclose(fd2);
+		unlink(tmp_passwd);
+		free(tmp_passwd);
 		fprintf(stderr, "Cannot open '%s' for reading.\n", fpasswd);
-		exit(EXIT_FAILURE);
-	}
-
-	fd2 = fopen(tmp_passwd, "w");
-	if (fd2 == NULL) {
-		fprintf(stderr, "Cannot open '%s' for writing.\n", tmp_passwd);
 		exit(EXIT_FAILURE);
 	}
 
@@ -282,16 +326,14 @@ static void lock_user(const char *fpasswd, const char *username)
 		}
 	}
 
+	if (ferror(fd)) {
+		abort_tmp_passwd(fd, fd2, tmp_passwd, line, "read", fpasswd,
+				 errno);
+	}
+
 	free(line);
 	fclose(fd);
-	fclose(fd2);
-
-	ret = rename(tmp_passwd, fpasswd);
-	if (ret == -1) {
-		fprintf(stderr, "Cannot write to '%s'.\n", fpasswd);
-		exit(EXIT_FAILURE);
-	}
-	free(tmp_passwd);
+	commit_tmp_passwd(fd2, tmp_passwd, fpasswd);
 }
 
 static void unlock_user(const char *fpasswd, const char *username)
@@ -299,36 +341,18 @@ static void unlock_user(const char *fpasswd, const char *username)
 	FILE *fd, *fd2;
 	char *tmp_passwd;
 	char *line, *p;
-	unsigned int fpasswd_len = strlen(fpasswd);
-	unsigned int tmp_passwd_len;
 	unsigned int username_len = strlen(username);
-	int ret;
 	ssize_t len, l;
-	size_t line_size;
-	struct stat st;
+	size_t line_size = 0;
 
-	tmp_passwd_len = fpasswd_len + 5;
-	tmp_passwd = malloc(tmp_passwd_len);
-	if (tmp_passwd == NULL) {
-		fprintf(stderr, "memory error\n");
-		exit(EXIT_FAILURE);
-	}
-
-	snprintf(tmp_passwd, tmp_passwd_len, "%s.tmp", fpasswd);
-	if (stat(tmp_passwd, &st) != -1) {
-		fprintf(stderr, "file '%s' is locked.\n", fpasswd);
-		exit(EXIT_FAILURE);
-	}
+	fd2 = open_tmp_passwd(fpasswd, &tmp_passwd);
 
 	fd = fopen(fpasswd, "r");
 	if (fd == NULL) {
+		fclose(fd2);
+		unlink(tmp_passwd);
+		free(tmp_passwd);
 		fprintf(stderr, "Cannot open '%s' for reading.\n", fpasswd);
-		exit(EXIT_FAILURE);
-	}
-
-	fd2 = fopen(tmp_passwd, "w");
-	if (fd2 == NULL) {
-		fprintf(stderr, "Cannot open '%s' for writing.\n", tmp_passwd);
 		exit(EXIT_FAILURE);
 	}
 
@@ -357,16 +381,14 @@ static void unlock_user(const char *fpasswd, const char *username)
 		}
 	}
 
+	if (ferror(fd)) {
+		abort_tmp_passwd(fd, fd2, tmp_passwd, line, "read", fpasswd,
+				 errno);
+	}
+
 	free(line);
 	fclose(fd);
-	fclose(fd2);
-
-	ret = rename(tmp_passwd, fpasswd);
-	if (ret == -1) {
-		fprintf(stderr, "Cannot write to '%s'.\n", fpasswd);
-		exit(EXIT_FAILURE);
-	}
-	free(tmp_passwd);
+	commit_tmp_passwd(fd2, tmp_passwd, fpasswd);
 }
 
 static const struct option long_options[] = {
@@ -426,7 +448,8 @@ int main(int argc, char *argv[])
 	char *groupname = NULL, *fpasswd = NULL;
 	char *passwd = NULL;
 	unsigned int free_passwd = 0;
-	size_t l, i;
+	ssize_t l;
+	size_t i = 0;
 	unsigned int flags = 0;
 
 	ret = gnutls_global_init();
@@ -502,6 +525,14 @@ int main(int argc, char *argv[])
 		fprintf(stderr, "memory error\n");
 		exit(EXIT_FAILURE);
 	}
+	if (!ocpasswd_valid_field(username, false)) {
+		fprintf(stderr, "Invalid username\n");
+		exit(EXIT_FAILURE);
+	}
+	if (!ocpasswd_valid_field(groupname, true)) {
+		fprintf(stderr, "Invalid groupname\n");
+		exit(EXIT_FAILURE);
+	}
 	if (!fpasswd)
 		fpasswd = strdup(DEFAULT_OCPASSWD);
 	if (!fpasswd) {
@@ -529,29 +560,53 @@ int main(int argc, char *argv[])
 			p2 = strdup(passwd);
 			passwd = getpass("Re-enter password: ");
 			if (passwd == NULL) {
+				if (p2 != NULL) {
+					gnutls_memset(p2, 0, strlen(p2));
+					free(p2);
+				}
 				fprintf(stderr, "Please specify a password\n");
 				exit(EXIT_FAILURE);
 			}
 
 			if (p2 == NULL || strcmp(passwd, p2) != 0) {
+				if (p2 != NULL) {
+					gnutls_memset(p2, 0, strlen(p2));
+					free(p2);
+				}
+				gnutls_memset(passwd, 0, strlen(passwd));
 				fprintf(stderr, "Passwords do not match\n");
 				exit(EXIT_FAILURE);
 			}
+			gnutls_memset(p2, 0, strlen(p2));
 			free(p2);
 		} else {
 			passwd = NULL;
+			i = 0;
 			l = getline(&passwd, &i, stdin);
-			if (l <= 1) {
+			if (l <= 0) {
+				free(passwd);
 				fprintf(stderr, "Please specify a password\n");
 				exit(EXIT_FAILURE);
 			}
 
 			free_passwd = 1;
-			if (passwd[l - 1] == '\n')
+			if (passwd[l - 1] == '\n') {
 				passwd[l - 1] = 0;
+				l--;
+			}
+			if (l > 0 && passwd[l - 1] == '\r') {
+				passwd[l - 1] = 0;
+				l--;
+			}
+			if (l == 0) {
+				free(passwd);
+				fprintf(stderr, "Please specify a password\n");
+				exit(EXIT_FAILURE);
+			}
 		}
 
 		crypt_int(fpasswd, username, groupname, passwd);
+		gnutls_memset(passwd, 0, strlen(passwd));
 		if (free_passwd)
 			free(passwd);
 	}

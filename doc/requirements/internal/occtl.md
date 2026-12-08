@@ -1204,3 +1204,24 @@ REQ-OCCTL-IPC-004
   server needs root (CI), because main accepts only uid 0 occtl peers
   (REQ-OCCTL-SEC-001) and `uid_wrapper` does not reach occtl as a separate
   process.
+
+### REQ-OCCTL-CLI-013 — `ocpasswd` MUST perform atomic fail-closed password file updates
+
+**Requirement:** `ocpasswd` MUST reject usernames and groupnames containing
+`:`, ASCII control characters (`< 0x20`), or `0x7f` (and empty usernames).
+Before reading an existing password file, `ocpasswd` MUST create `<file>.tmp`
+exclusively with `O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW` and mode `0600`.
+If opening an existing password file fails with any error other than `ENOENT`
+(or if `ferror()` is set while copying entries), `ocpasswd` MUST unlink
+`<file>.tmp` and exit non-zero without replacing `<file>`. Before `rename()`,
+`ocpasswd` MUST check `ferror()`, `fflush()`, `fsync()` (ignoring `EINVAL`
+and `EROFS`), and `fclose()`, unlinking `<file>.tmp` on error. `ocpasswd`
+MUST fail closed on `crypt()` errors without falling back to `$1$` MD5, handle
+empty/EOF stdin safely, and wipe password buffers with `gnutls_memset()`.
+**Strength:** MUST
+**Status:** DESIGN
+**Source:** src/ocpasswd/ocpasswd.c (`ocpasswd_valid_field`, `open_tmp_passwd`, `commit_tmp_passwd`, `abort_tmp_passwd`, `crypt_int`, `delete_user`, `lock_user`, `unlock_user`, `main`)
+**Acceptance:** [SEC] positive and negative, local — `tests/ocpasswd-hardening`
+verifies atomic updates, symlink `.tmp` rejection, unreadable source file
+preservation, delimiter rejection, and safe EOF handling.
+**Links:** none
