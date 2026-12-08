@@ -112,8 +112,7 @@ static inline void worker_exit(int status)
 
 /* Packets that one wakeup reads at most, from the TUN device or as CSTP or
  * DTLS records: avoids one epoll_wait() per packet, and bounds the latency
- * added to the other paths (REQ-WORKER-NET-004). */
-#define READ_BURST_MAX 8
+ * added to the other paths (REQ-WORKER-NET-004). Defined in worker.h. */
 
 struct worker_st *global_ws;
 
@@ -1419,21 +1418,43 @@ static bool cstp_transparent_rekey_capable(gnutls_session_t session)
 		return false;
 }
 
+static void set_tls_watcher_events(worker_st *ws, int events)
+{
+	if (worker_loop == NULL)
+		return;
+	if (ev_is_active(&tls_watcher) &&
+	    (tls_watcher.events & (EV_READ | EV_WRITE)) == events)
+		return;
+	if (ev_is_active(&tls_watcher))
+		ev_io_stop(worker_loop, &tls_watcher);
+	ev_io_set(&tls_watcher, ws->conn_fd, events);
+	if (ws->tun_pending == NULL)
+		ev_io_start(worker_loop, &tls_watcher);
+}
+
+#define CSTP_TLS13_REKEY_TIMEOUT_SECS 30
+
 static void cstp_transparent_rekey_update(worker_st *ws, time_t now)
 {
-	int counter = 300; /* allow 30 seconds for the KeyUpdate to be sent */
 	int ret;
 
-	do {
-		ret = gnutls_session_key_update(ws->session, GNUTLS_KU_PEER);
-		if (ret == GNUTLS_E_AGAIN || ret == GNUTLS_E_INTERRUPTED)
-			ms_sleep(100);
-	} while ((ret == GNUTLS_E_AGAIN || ret == GNUTLS_E_INTERRUPTED) &&
-		 --counter > 0);
+	ret = gnutls_session_key_update(ws->session, GNUTLS_KU_PEER);
+	if (ret == GNUTLS_E_AGAIN || ret == GNUTLS_E_INTERRUPTED) {
+		if (ws->tls_rekey_started == 0) {
+			ws->tls_rekey_started = now;
+			set_tls_watcher_events(ws, EV_READ | EV_WRITE);
+			return;
+		}
+		if (now - ws->tls_rekey_started <
+		    CSTP_TLS13_REKEY_TIMEOUT_SECS) {
+			set_tls_watcher_events(ws, EV_READ | EV_WRITE);
+			return;
+		}
+	}
 
-	/* Atomic: the rekey either completes within the timeout above or the
-	 * session is torn down. There is no partial state where a stalled
-	 * KeyUpdate is left pending for a later retry. */
+	ws->tls_rekey_started = 0;
+	set_tls_watcher_events(ws, EV_READ);
+
 	if (ret < 0) {
 		if (gnutls_error_is_fatal(ret) != 0)
 			GNUTLS_ALERT_PRINT(ws, ws->session, ret);
@@ -1483,13 +1504,26 @@ static bool cstp_transparent_rekey_due(worker_st *ws, time_t now)
 		return false;
 }
 
+static unsigned int periodic_check_interval(unsigned int dpd)
+{
+	unsigned int interval = PERIODIC_CHECK_TIME;
+
+	if (dpd > 0) {
+		unsigned int half_dpd = (dpd / 2U) > 0U ? (dpd / 2U) : 1U;
+		if (half_dpd < interval)
+			interval = half_dpd;
+	}
+	return interval;
+}
+
 static int periodic_check(worker_st *ws, struct timespec *tnow,
 			  unsigned int dpd)
 {
 	int max, ret;
 	time_t now = tnow->tv_sec;
+	unsigned int check_interval = periodic_check_interval(dpd);
 
-	if (now - ws->last_periodic_check < PERIODIC_CHECK_TIME)
+	if (now - ws->last_periodic_check < (time_t)check_interval)
 		return 0;
 
 	/* we set an alarm at each periodic check to prevent any
@@ -1532,7 +1566,7 @@ static int periodic_check(worker_st *ws, struct timespec *tnow,
 	 * (connect_handler(), CSTP_TLS13_ADVERTISED_REKEY_TIME) and so is not
 	 * expected to initiate its own rekey within the session; only the
 	 * server does, here, on the real (short) cadence. */
-	if (cstp_transparent_rekey_due(ws, now))
+	if (ws->tls_rekey_started != 0 || cstp_transparent_rekey_due(ws, now))
 		cstp_transparent_rekey_update(ws, now);
 
 #if defined(CAPTURE_LATENCY_SUPPORT)
@@ -1546,26 +1580,38 @@ static int periodic_check(worker_st *ws, struct timespec *tnow,
 	if (DTLS_ACTIVE(ws)->udp_state == UP_ACTIVE &&
 	    now - ws->last_msg_udp > DPD_TRIES * dpd && dpd > 0) {
 		unsigned int data_mtu = DATA_MTU(ws, ws->link_mtu);
+		unsigned int first_udp_probe = (ws->dpd_udp_sent_time == 0);
 
 		oclog(ws, LOG_NOTICE,
 		      "have not received any UDP message or DPD for long (%d secs, DPD is %u)",
 		      (int)(now - ws->last_msg_udp), dpd);
+
+		if (first_udp_probe)
+			ws->dpd_udp_sent_time = now;
 
 		memset(ws->buffer + 1, 0, data_mtu);
 		ws->buffer[0] = AC_PKT_DPD_OUT;
 
 		ret = dtls_send(DTLS_ACTIVE(ws), ws->buffer, data_mtu + 1);
 		if (dtls_fail(ws, DTLS_ACTIVE(ws), "send", ret) == 0 &&
+		    !first_udp_probe &&
+		    now - ws->dpd_udp_sent_time >= (time_t)dpd &&
 		    now - ws->last_msg_udp > DPD_MAX_TRIES * dpd) {
 			oclog(ws, LOG_ERR,
 			      "have not received UDP message or DPD for very long; disabling UDP port");
 			DTLS_ACTIVE(ws)->udp_state = UP_INACTIVE;
+			ws->dpd_udp_sent_time = 0;
 		}
 	}
 	if (dpd > 0 && now - ws->last_msg_tcp > DPD_TRIES * dpd) {
+		unsigned int first_tcp_probe = (ws->dpd_tcp_sent_time == 0);
+
 		oclog(ws, LOG_NOTICE,
 		      "have not received TCP DPD for long (%d secs)",
 		      (int)(now - ws->last_msg_tcp));
+		if (first_tcp_probe)
+			ws->dpd_tcp_sent_time = now;
+
 		ws->buffer[0] = 'S';
 		ws->buffer[1] = 'T';
 		ws->buffer[2] = 'F';
@@ -1579,7 +1625,9 @@ static int periodic_check(worker_st *ws, struct timespec *tnow,
 		CSTP_FATAL_ERR_CMD(ws, ret,
 				   exit_worker_reason(ws, REASON_ERROR));
 
-		if (now - ws->last_msg_tcp > DPD_MAX_TRIES * dpd) {
+		if (!first_tcp_probe &&
+		    now - ws->dpd_tcp_sent_time >= (time_t)dpd &&
+		    now - ws->last_msg_tcp > DPD_MAX_TRIES * dpd) {
 			oclog(ws, LOG_NOTICE,
 			      "connection timeout (DPD); tearing down connection");
 			exit_worker_reason(ws, REASON_DPD_TIMEOUT);
@@ -1812,25 +1860,35 @@ static int dtls_mainloop(worker_st *ws, struct dtls_st *dtls,
 		mtu_discovery_init(ws, dtls, ws->link_mtu);
 		break;
 
-	case UP_HANDSHAKE:
+	case UP_HANDSHAKE: {
+		unsigned int large_pkt_retries = 0;
+		unsigned int app_data_retries = 0;
+
 hsk_restart:
 		ret = gnutls_handshake(dtls->dtls_session);
+		if (ret == GNUTLS_E_GOT_APPLICATION_DATA) {
+			/* in a rehandshake, a data record of the current
+			 * epoch; drop it as a lost datagram before dtls_fail()
+			 * since GnuTLS classifies GOT_APPLICATION_DATA as fatal */
+			ret = dtls_recv_packet(dtls, &data, &packet);
+			packet_deinit(packet);
+			packet = NULL;
+			if (ret > 0 && ++app_data_retries < READ_BURST_MAX)
+				goto hsk_restart;
+			if (ret < 0)
+				dtls_fail(ws, dtls, "receive", ret);
+			break;
+		}
 		if (dtls_fail(ws, dtls, "handshake", ret))
 			break;
 
 		if (ret == GNUTLS_E_LARGE_PACKET) {
+			unsigned int prev_mtu = ws->link_mtu;
+
 			/* adjust mtu */
 			mtu_not_ok(ws, dtls);
-			goto hsk_restart;
-		} else if (ret == GNUTLS_E_GOT_APPLICATION_DATA) {
-			/* in a rehandshake, a data record of the current
-			 * epoch; drop it as a lost datagram */
-			ret = dtls_recv_packet(dtls, &data, &packet);
-			packet_deinit(packet);
-			packet = NULL;
-			if (ret > 0)
+			if (ws->link_mtu < prev_mtu && large_pkt_retries++ < 2)
 				goto hsk_restart;
-			dtls_fail(ws, dtls, "receive", ret);
 			break;
 		} else if (ret == 0 && dtls == DTLS_ACTIVE(ws)) {
 			/* a rehandshake; new sessions start in the inactive
@@ -1858,6 +1916,7 @@ hsk_restart:
 		}
 
 		break;
+	}
 	default:
 		break;
 	}
@@ -1867,6 +1926,14 @@ cleanup:
 	packet_deinit(packet);
 	return ret;
 }
+
+#ifdef OCSERV_WORKER_VPN_TEST
+int worker_vpn_test_dtls_mainloop(worker_st *ws, struct dtls_st *dtls,
+				  struct timespec *now)
+{
+	return dtls_mainloop(ws, dtls, now);
+}
+#endif /* OCSERV_WORKER_VPN_TEST */
 
 /* Returns 1 if a CSTP packet was read, 0 if none was, and a negative value
  * on error. */
@@ -3091,6 +3158,7 @@ static int parse_cstp_data(struct worker_st *ws, uint8_t *buf, size_t buf_size,
 	/* whatever we received treat it as DPD response.
 	 * it indicates that the channel is alive */
 	ws->last_msg_tcp = now;
+	ws->dpd_tcp_sent_time = 0;
 
 	return ret;
 }
@@ -3109,8 +3177,33 @@ static int parse_dtls_data(struct worker_st *ws, uint8_t *buf, size_t buf_size,
 
 	ret = parse_data(ws, buf, buf_size, now, 1);
 	ws->last_msg_udp = now;
+	ws->dpd_udp_sent_time = 0;
 	return ret;
 }
+
+#ifdef OCSERV_WORKER_VPN_TEST
+int worker_vpn_test_tls_mainloop(worker_st *ws, struct timespec *now)
+{
+	return tls_mainloop(ws, now);
+}
+
+int worker_vpn_test_periodic_check(worker_st *ws, struct timespec *tnow,
+				   unsigned int dpd)
+{
+	return periodic_check(ws, tnow, dpd);
+}
+
+void worker_vpn_test_rekey_update(worker_st *ws, time_t now)
+{
+	cstp_transparent_rekey_update(ws, now);
+}
+
+int worker_vpn_test_parse_dtls_data(struct worker_st *ws, uint8_t *buf,
+				    size_t buf_size, time_t now)
+{
+	return parse_dtls_data(ws, buf, buf_size, now);
+}
+#endif /* OCSERV_WORKER_VPN_TEST */
 
 static int test_for_tcp_health_probe(struct worker_st *ws)
 {
@@ -3192,6 +3285,11 @@ static void tls_watcher_cb(EV_P_ ev_io *w, int revents)
 	int ret, i;
 
 	gettime(&tnow);
+
+	if (ws->tls_rekey_started != 0)
+		cstp_transparent_rekey_update(ws, tnow.tv_sec);
+	if (!(revents & EV_READ) || ws->tun_pending != NULL)
+		return;
 
 	/* Handle a burst of records, as tun_watcher_cb() does with packets,
 	 * so that the client's records do not wait behind TUN bursts
@@ -3401,9 +3499,15 @@ static int worker_event_loop(struct worker_st *ws)
 		      gnutls_strerror(ret));
 		goto exit;
 	}
-	ev_timer_set(&period_check_watcher,
-		     rnd % (unsigned int)WORKER_MAINTENANCE_TIME,
-		     WORKER_MAINTENANCE_TIME);
+	{
+		unsigned int check_interval =
+			periodic_check_interval(ws->user_config->dpd);
+		unsigned int timer_period = MIN(
+			(unsigned int)WORKER_MAINTENANCE_TIME, check_interval);
+
+		ev_timer_set(&period_check_watcher, rnd % timer_period,
+			     timer_period);
+	}
 	ev_timer_start(worker_loop, &period_check_watcher);
 
 	/* start dead peer detection */

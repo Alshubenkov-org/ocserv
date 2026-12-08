@@ -709,6 +709,74 @@ unchanged; a later DTLS record may reactivate DTLS. Framing validation does
 not imply successful decompression or IP-payload validation.
 **Links:** REQ-WORKER-NET-009, REQ-WORKER-NET-010, REQ-WORKER-NET-011
 
+### REQ-WORKER-NET-013 — DPD `< 30s` never disconnects on the same tick as the first probe
+
+**Requirement:** `periodic_check()` MUST track the first-probe timestamp
+independently for CSTP (`ws->dpd_tcp_sent_time`) and DTLS
+(`ws->dpd_udp_sent_time`), clearing each timestamp whenever a corresponding
+TCP/CSTP or UDP/DTLS packet is received. The periodic check interval MUST be
+bounded by `min(PERIODIC_CHECK_TIME, max(dpd / 2, 1))` when `dpd > 0` (and
+`worker_event_loop()` MUST schedule `period_check_watcher` at most that
+frequently). When `now - ws->last_msg_* > DPD_TRIES * dpd` and the channel's
+`dpd_*_sent_time == 0`, `periodic_check()` MUST send a DPD probe, record
+`dpd_*_sent_time = now`, and MUST NOT disable DTLS or tear down CSTP on that
+same tick; timeout teardown/demotion MAY occur only on a subsequent tick once
+`now - dpd_*_sent_time >= dpd` AND `now - ws->last_msg_* > DPD_MAX_TRIES *
+dpd`.
+**Strength:** MUST
+**Status:** DERIVED
+**Source:** src/worker-vpn.c (`periodic_check()`, `parse_cstp_data()`,
+`parse_dtls_data()`, `worker_event_loop()`); src/worker.h (`worker_st`)
+**Acceptance:** unit, local — `tests/dpd-rekey-dtls.c`: with `dpd = 10` and
+`now - ws->last_msg_tcp = 35` (`> DPD_MAX_TRIES * 10`), the first
+`periodic_check()` sends a DPD probe, records `dpd_tcp_sent_time`, and does
+NOT disconnect; a tick 5s later still does not disconnect; a tick 10s later
+with no reply disconnects; receiving a CSTP message clears
+`dpd_tcp_sent_time` and prevents disconnection.
+**Links:** REQ-WORKER-NET-009, REQ-WORKER-NET-012
+
+### REQ-WORKER-NET-014 — TLS 1.3 KeyUpdate is driven asynchronously without blocking the worker event loop
+
+**Requirement:** `cstp_transparent_rekey_update()` (`src/worker-vpn.c`, RFC
+8446 §4.6.3) MUST NOT spin with `ms_sleep()` waiting for
+`gnutls_session_key_update()`. It MUST issue a single non-blocking
+`gnutls_session_key_update(ws->session, GNUTLS_KU_PEER)` call per event-loop
+step: on `GNUTLS_E_AGAIN` or `GNUTLS_E_INTERRUPTED`, it MUST record
+`ws->tls_rekey_started = now` (if not already set), arm `tls_watcher` for
+`EV_READ | EV_WRITE` (respecting `ws->tun_pending == NULL` backpressure),
+and return immediately. Subsequent `tls_watcher_cb()` wakeups and
+`periodic_check()` ticks MUST resume the update; once
+`now - ws->tls_rekey_started >= 30` seconds without completion, or on any
+other negative return, the worker MUST close the session with `REASON_ERROR`.
+**Strength:** MUST
+**Status:** DERIVED
+**Source:** src/worker-vpn.c (`cstp_transparent_rekey_update()`,
+`set_tls_watcher_events()`, `tls_watcher_cb()`, `periodic_check()`);
+src/worker.h (`worker_st`)
+**Acceptance:** unit, local — `tests/dpd-rekey-dtls.c`: `GNUTLS_E_AGAIN`
+returns immediately and sets `ws->tls_rekey_started`; a subsequent success
+clears `ws->tls_rekey_started` and updates `ws->last_tls_rehandshake`;
+`GNUTLS_E_AGAIN` past the 30-second deadline terminates the worker with a
+non-zero exit status.
+**Links:** REQ-WORKER-NET-004, REQ-WORKER-NET-009
+
+### REQ-WORKER-NET-015 — DTLS handshake retries on `GOT_APPLICATION_DATA` and `LARGE_PACKET` are bounded
+
+**Requirement:** In `dtls_mainloop()` (`UP_HANDSHAKE`), `GNUTLS_E_GOT_APPLICATION_DATA`
+MUST be handled before `dtls_fail()` (because GnuTLS classifies it as fatal)
+by draining and discarding the current-epoch data record and retrying the
+handshake at most `READ_BURST_MAX` times per wakeup. On
+`GNUTLS_E_LARGE_PACKET`, `dtls_mainloop()` MUST retry `gnutls_handshake()`
+only if `mtu_not_ok()` strictly lowered `ws->link_mtu` and at most twice per
+wakeup.
+**Strength:** MUST
+**Status:** DERIVED
+**Source:** src/worker-vpn.c (`dtls_mainloop()`)
+**Acceptance:** unit, local — `tests/dpd-rekey-dtls.c`: `GNUTLS_E_LARGE_PACKET`
+with unchanged MTU stops after 1 call; `GNUTLS_E_GOT_APPLICATION_DATA` stops
+after `READ_BURST_MAX` calls without triggering fatal `dtls_fail()`.
+**Links:** REQ-WORKER-NET-004, REQ-WORKER-NET-010, REQ-WORKER-NET-011
+
 ## Completeness notes
 
 - **`worker-vpn.c` main loops** (`tls_mainloop`, `dtls_mainloop`,

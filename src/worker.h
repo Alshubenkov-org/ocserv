@@ -274,6 +274,8 @@ typedef struct worker_st {
 	/* for dead peer detection */
 	time_t last_msg_udp;
 	time_t last_msg_tcp;
+	time_t dpd_udp_sent_time;
+	time_t dpd_tcp_sent_time;
 
 	time_t last_nc_msg; /* last message that wasn't control, on any channel */
 
@@ -288,6 +290,7 @@ typedef struct worker_st {
 
 	/* protection from multiple rehandshakes */
 	time_t last_tls_rehandshake;
+	time_t tls_rekey_started;
 
 	/* the time the last stats message was sent */
 	time_t last_stats_msg;
@@ -484,5 +487,18 @@ int parse_proxy_proto_header(struct worker_st *ws, int fd);
 void cookie_authenticate_or_exit(worker_st *ws);
 
 int add_owasp_headers(worker_st *ws);
+
+#define READ_BURST_MAX 8
+
+#ifdef OCSERV_WORKER_VPN_TEST
+int worker_vpn_test_dtls_mainloop(worker_st *ws, struct dtls_st *dtls,
+				  struct timespec *now);
+int worker_vpn_test_tls_mainloop(worker_st *ws, struct timespec *now);
+int worker_vpn_test_periodic_check(worker_st *ws, struct timespec *tnow,
+				   unsigned int dpd);
+void worker_vpn_test_rekey_update(worker_st *ws, time_t now);
+int worker_vpn_test_parse_dtls_data(struct worker_st *ws, uint8_t *buf,
+				    size_t buf_size, time_t now);
+#endif /* OCSERV_WORKER_VPN_TEST */
 
 #endif
