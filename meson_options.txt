@@ -12,6 +12,7 @@ option('compression',       type: 'feature', value: 'enabled',  description: 'Co
 option('seccomp',           type: 'feature', value: 'auto',     description: 'seccomp worker isolation')
 option('systemd',           type: 'feature', value: 'auto',     description: 'systemd socket-activation support')
 option('oidc-auth',         type: 'feature', value: 'disabled', description: 'OpenID Connect authentication support')
+option('acme',              type: 'feature', value: 'auto',     description: 'Built-in ACME client for the server certificate')
 option('latency-stats',     type: 'feature', value: 'disabled', description: 'Capture latency statistics')
 option('anyconnect-compat', type: 'feature', value: 'enabled',  description: 'Cisco AnyConnect client compatibility')
 option('namespaces',        type: 'feature', value: 'enabled',  description: 'Linux network namespace support')

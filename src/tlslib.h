@@ -49,6 +49,9 @@ typedef struct tls_st {
 	gnutls_priority_t cprio;
 	gnutls_dh_params_t dh_params;
 	gnutls_datum_t ocsp_response;
+	/* worker only: answers the tls-alpn-01 validation of acme_domain */
+	gnutls_certificate_credentials_t acme_xcred;
+	const char *acme_domain;
 } tls_st;
 
 struct vhost_cfg_st;

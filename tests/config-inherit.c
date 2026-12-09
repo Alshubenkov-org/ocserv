@@ -30,7 +30,7 @@
 #include <snapshot.h>
 
 /* -----------------------------------------------------------------------
- * TLS stubs: config.c calls these five functions; no real TLS is needed.
+ * TLS stubs: config.c calls these functions; no real TLS is needed.
  * ----------------------------------------------------------------------- */
 void tls_vhost_init(struct vhost_cfg_st *v)
 {
@@ -66,6 +66,12 @@ void *calc_sha1_hash(void *pool, char *file, unsigned int cert)
 	(void)cert;
 	return NULL;
 }
+#ifdef SUPPORT_ACME
+void acme_challenge_load(struct vhost_cfg_st *v)
+{
+	(void)v;
+}
+#endif /* SUPPORT_ACME */
 
 /* -----------------------------------------------------------------------
  * Compression stub: called from config.c under OCSERV_WORKER_PROCESS.
@@ -160,6 +166,7 @@ int snapshot_restore_entry(struct snapshot_t *snap, int fd, const char *name)
 #include "../src/config-ports.c"
 #include "../src/subconfig.c"
 #include "../src/config-kkdcp.c"
+#include "../src/valid-hostname.c"
 #include "../src/config-copy.c"
 #include "../src/config.c"
 

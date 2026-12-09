@@ -51,7 +51,9 @@
 #include "vpn.h"
 #include "cfg.pb-c.h"
 #include "main.h"
+#include "worker.h"
 #include "tlslib.h"
+#include "acme.h"
 #include "occtl/ctl.h"
 #include <gnutls/crypto.h>
 #include "common-config.h"
@@ -1226,6 +1228,21 @@ static int cfg_ini_handler(void *_ctx, const char *section, const char *name,
 			READ_STRING(vhost->static_config.srk_pin_file);
 		} else if (strcmp(name, "ca-cert") == 0) {
 			READ_STRING(vhost->static_config.ca);
+		} else if (strcmp(name, "acme-url") == 0) {
+			READ_STRING(vhost->static_config.acme_url);
+		} else if (strcmp(name, "acme-requested-domain") == 0) {
+			READ_MULTI_LINE(vhost->static_config.acme_domain,
+					vhost->static_config.acme_domain_size);
+		} else if (strcmp(name, "acme-contact") == 0) {
+			READ_STRING(vhost->static_config.acme_contact);
+		} else if (strcmp(name, "acme-terms-agreed") == 0) {
+			READ_TF(vhost->static_config.acme_terms_agreed);
+		} else if (strcmp(name, "acme-ca-file") == 0) {
+			READ_STRING(vhost->static_config.acme_ca_file);
+		} else if (strcmp(name, "acme-state-dir") == 0) {
+			if (error_on_vhost(vhost->name, "acme-state-dir"))
+				return 0;
+			PREAD_STRING(pool, vhost->static_config.acme_state_dir);
 #if !defined(OCSERV_WORKER_PROCESS)
 		} else if (strcmp(name, "key-pin") == 0) {
 			READ_STRING(vhost->static_config.key_pin);
@@ -1919,6 +1936,8 @@ static void parse_cfg_file(void *pool, const char *file, struct list_head *head,
 			tls_load_files(NULL, vhost, silent);
 			tls_load_prio(NULL, vhost);
 			tls_reload_crl(NULL, vhost, 1);
+			if (ctx.is_worker)
+				acme_challenge_load(vhost);
 		}
 
 		load_kkdcp(vhost, defvhost);
@@ -2001,6 +2020,7 @@ static void vhost_inherit_static_config(vhost_cfg_st *vhost,
 	VHOST_INHERIT_STRDUP(occtl_socket_file);
 	VHOST_INHERIT(use_occtl);
 	VHOST_INHERIT_STRDUP(chroot_dir);
+	VHOST_INHERIT_STRDUP(acme_state_dir);
 
 	/* --- [scope: vhost (non-reloadable)] — inherit if not set --- */
 
@@ -2074,6 +2094,70 @@ static void vhost_inherit_static_config(vhost_cfg_st *vhost,
 }
 
 /* sanity checks on config */
+/* The acme-* options of a vhost stand or fall together: acme-url enables
+ * the ACME client for the vhost's first server-cert, and needs the rest.
+ */
+static void check_acme_cfg(vhost_cfg_st *vhost)
+{
+	struct static_cfg_st *sc = &vhost->static_config;
+	const char *missing = NULL;
+	unsigned int i;
+	char *p;
+
+	if (sc->acme_url == NULL) {
+		if (sc->acme_domain_size == 0)
+			return;
+		missing = "acme-url";
+	} else if (sc->acme_domain_size == 0) {
+		missing = "acme-requested-domain";
+	} else if (sc->acme_state_dir == NULL) {
+		missing = "acme-state-dir";
+	}
+
+	if (missing != NULL) {
+		fprintf(stderr,
+			ERRSTR
+			"%sthe ACME options are incomplete: '%s' is not set\n",
+			PREFIX_VHOST(vhost), missing);
+		exit(EXIT_FAILURE);
+	}
+
+#ifndef SUPPORT_ACME
+	fprintf(stderr,
+		ERRSTR
+		"%s'acme-url' is set but ACME support is not compiled in\n",
+		PREFIX_VHOST(vhost));
+	exit(EXIT_FAILURE);
+#endif /* SUPPORT_ACME */
+
+	if (strncmp(sc->acme_url, "https://", 8) != 0) {
+		fprintf(stderr, ERRSTR "%s'acme-url' must be an https:// URL\n",
+			PREFIX_VHOST(vhost));
+		exit(EXIT_FAILURE);
+	}
+
+	if (!sc->acme_terms_agreed) {
+		fprintf(stderr,
+			ERRSTR
+			"%s'acme-terms-agreed' must be set to true to state that you agree to the terms of service of the certificate authority in 'acme-url'\n",
+			PREFIX_VHOST(vhost));
+		exit(EXIT_FAILURE);
+	}
+
+	for (i = 0; i < sc->acme_domain_size; i++) {
+		for (p = sc->acme_domain[i]; *p != 0; p++)
+			*p = tolower((unsigned char)*p);
+
+		if (!valid_fqdn(sc->acme_domain[i])) {
+			fprintf(stderr,
+				ERRSTR
+				"%s'acme-requested-domain' is not a DNS host name: '%s'\n",
+				PREFIX_VHOST(vhost), sc->acme_domain[i]);
+			exit(EXIT_FAILURE);
+		}
+	}
+}
+
 static void check_cfg(vhost_cfg_st *vhost, vhost_cfg_st *defvhost,
 		      unsigned int silent)
 {
@@ -2111,6 +2195,8 @@ static void check_cfg(vhost_cfg_st *vhost, vhost_cfg_st *defvhost,
 			PREFIX_VHOST(vhost));
 		exit(EXIT_FAILURE);
 	}
+
+	check_acme_cfg(vhost);
 
 	if (config->network->ipv4 == NULL && config->network->ipv6 == NULL) {
 		fprintf(stderr,

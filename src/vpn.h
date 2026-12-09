@@ -264,6 +264,14 @@ struct static_cfg_st {
 	char *ca; /* [scope: vhost (non-reloadable)] */
 	char *dh_params_file; /* [scope: vhost (non-reloadable)] */
 
+	char *acme_url; /* [scope: vhost (non-reloadable)] */
+	char **acme_domain; /* [scope: vhost (non-reloadable)] */
+	size_t acme_domain_size; /* [scope: vhost (non-reloadable)] */
+	char *acme_contact; /* [scope: vhost (non-reloadable)] */
+	unsigned int acme_terms_agreed; /* [scope: vhost (non-reloadable)] */
+	char *acme_ca_file; /* [scope: vhost (non-reloadable)] */
+	char *acme_state_dir; /* [scope: global (non-reloadable)] */
+
 	char *listen_host; /* [scope: global (non-reloadable)] */
 	char *udp_listen_host; /* [scope: global (non-reloadable)] */
 	char *listen_netns_name; /* [scope: global (non-reloadable)] */

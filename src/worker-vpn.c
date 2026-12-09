@@ -76,6 +76,7 @@ static inline void worker_exit(int status)
 #include "ipc.pb-c.h"
 #include "worker.h"
 #include "tlslib.h"
+#include "acme.h"
 #include <llhttp.h>
 
 #if defined(CAPTURE_LATENCY_SUPPORT)
@@ -967,6 +968,7 @@ void vpn_server(struct worker_st *ws)
 	ret = gnutls_priority_set(session, WSCREDS(ws)->cprio);
 	GNUTLS_FATAL_ERR(ret);
 	gnutls_session_set_ptr(session, ws);
+	acme_challenge_arm(ws, session);
 
 	/* if we have a single vhost, avoid going through a callback to set credentials. */
 	if (!HAVE_VHOSTS(ws)) {
@@ -999,6 +1001,12 @@ void vpn_server(struct worker_st *ws)
 	oclog(ws, LOG_DEBUG, "TLS handshake completed");
 
 	ws->session = session;
+
+	if (acme_challenge_served(session)) {
+		oclog(ws, LOG_INFO, "answered an ACME tls-alpn-01 validation");
+		cstp_close(ws);
+		exit_worker(ws);
+	}
 
 	session_info_send(ws);
 

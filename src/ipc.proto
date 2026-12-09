@@ -460,6 +460,28 @@ message secm_terminate_session_reply_msg
 /* same as: ban_ip_msg */
 
 
+/* ACME_CHALLENGE: sent from the ACME helper to main. With cert, main makes
+ * the tls-alpn-01 challenge certificate of domain available to the workers;
+ * without it, main withdraws that certificate. */
+message acme_challenge_msg
+{
+	required string domain = 1;
+	optional bytes cert = 2;
+}
+
+/* ACME_CERT: sent from the ACME helper to main; the certificate chain the
+ * authority issued, in PEM. */
+message acme_cert_msg
+{
+	required bytes chain = 1;
+}
+
+/* ACME_REPLY: main's reply to both ACME commands */
+message acme_reply_msg
+{
+	required bool accepted = 1 [default = false];
+}
+
 /* snapshot_state */
 message snapshot_state_msg
 {

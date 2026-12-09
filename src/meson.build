@@ -174,6 +174,10 @@ if gssapi_dep.found()
   core_sources += [kkdcp_asn1]
 endif
 
+if acme_enabled
+  core_sources += files('acme-challenge.c')
+endif
+
 # Authentication sources
 auth_sources = files(
   'auth/common.c',
@@ -250,8 +254,14 @@ ocserv_sources = core_sources + auth_sources + acct_sources + files(
   'main-limits.c',
 )
 
+ocserv_deps = core_deps
+if acme_enabled
+  ocserv_sources += files('acme-mod.c', 'acme-privs.c', 'main-acme.c')
+  ocserv_deps += [curl_dep, jansson_dep]
+endif
+
 executable('ocserv', ocserv_sources,
-  dependencies: core_deps,
+  dependencies: ocserv_deps,
   include_directories: all_inc,
   install: true,
   install_dir: get_option('sbindir'),

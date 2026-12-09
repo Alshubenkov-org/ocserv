@@ -77,6 +77,11 @@ typedef enum {
 	CMD_BAN_IP_REPLY = 17,
 	CMD_LATENCY_STATS_DELTA = 18,
 
+	/* from the ACME helper to main and vice versa */
+	CMD_ACME_CHALLENGE = 100, /* sync: reply is CMD_ACME_REPLY */
+	CMD_ACME_CERT, /* sync: reply is CMD_ACME_REPLY */
+	CMD_ACME_REPLY,
+
 	/* from worker to sec-mod */
 	CMD_SEC_AUTH_INIT = 120,
 	CMD_SEC_AUTH_CONT,
