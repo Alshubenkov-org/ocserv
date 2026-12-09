@@ -11,6 +11,8 @@ sources:
   - src/main-sec-mod-cmd.c
   - src/main-proc.c
   - src/main-user.c
+  - src/main-acme.c
+  - src/acme-mod.c
   - src/ocserv-fw-nftables
   - src/ocserv-fw-iptables
   - src/ip-lease.c
@@ -28,7 +30,8 @@ leasing, the per-connection ban list, and worker process lifecycle. It
 delegates authentication and credential handling to sec-mod entirely (see
 `internal/ipc.md` and `internal/sec-mod.md`). This document covers main's
 own state: listener setup, the fork/worker-spawn sequence, IP lease
-allocation, and the ban-score database (`src/main-ban.c`).
+allocation, the ban-score database (`src/main-ban.c`), and the ACME client
+that renews the server certificate (`src/main-acme.c`, `src/acme-mod.c`).
 
 ## INIT
 
@@ -684,6 +687,161 @@ route validation)
 
 ---
 
+### REQ-MAIN-SEC-009 — The ACME helper is a one-shot child of main that gives up main's descriptors, keys and privileges before it uses the network
+
+**Requirement:** When ocserv is built with ACME support (`SUPPORT_ACME`)
+and a certificate is due (REQ-MAIN-CFG-002), main MUST obtain it in a
+forked child (`acme_spawn()`), never in its own event loop, so that a slow
+or hostile certificate authority cannot stall the server. The child is
+given one end of a socket pair to main (REQ-IPC-100). Before it contacts
+the authority the child MUST: reset its signal mask to `sig_default_set`;
+call `clear_lists(s)`; zero `s->hmac_key` and `s->sso_key` with
+`safe_memset()`; close every descriptor other than standard error and
+the socket to main, and open `/dev/null` as its standard input and output,
+which main closes at start and may have reused (`acme_close_fds()`), so
+that it keeps no listener, sec-mod or worker descriptor of main; read the
+files it needs (REQ-MAIN-SEC-010); and then drop to `run-as-group` and
+`run-as-user` as a worker does, set `RLIMIT_NPROC` to zero, make itself
+undumpable unless the server was started with `--traceable`, and confine
+its system calls (REQ-MAIN-SEC-013) (`acme_drop_privileges()`). A failure
+to change the group or the user MUST end the child. Since the child cannot create a thread after that, it
+MUST look up the addresses of the authority's hosts itself and hand them
+to libcurl (`acme_resolve()`). The child MUST terminate with its parent
+(`kill_on_parent_kill(SIGTERM)`) and after at most `ACME_HELPER_TIMEOUT`
+seconds (`alarm()`); main MUST kill a child that is still running
+`ACME_KILL_DELAY` seconds after it was started.
+**Strength:** MUST
+**Status:** DERIVED
+**Source:** src/main-acme.c `acme_spawn()`, `acme_kill_watcher_cb()`;
+src/acme-mod.c `acme_mod_run()`, `acme_close_fds()`,
+`acme_drop_privileges()`, `acme_resolve()`
+**Acceptance:** tests/test-acme — positive, local: the server keeps
+accepting TLS connections while the helper runs (the authority validates
+on the server's own port during the order); where nss_wrapper is
+available the authority is reached by a host name, which the helper
+resolves after `RLIMIT_NPROC` is zero (libcurl's own lookup fails there).
+[SEC] negative, local — `[OPEN]`: inspect `/proc/<helper pid>/status` and
+`/proc/<helper pid>/fd` of a server started as root for the uid, the gid
+and the open descriptors; not automated, as the tests run without root.
+**Links:** REQ-MAIN-INIT-001, REQ-MAIN-INIT-002, REQ-MAIN-SEC-001,
+REQ-MAIN-SEC-010, REQ-MAIN-SEC-012, REQ-MAIN-SEC-013, REQ-IPC-100
+
+### REQ-MAIN-SEC-010 — The server's private key signs for ACME inside sec-mod; the helper holds only the account key
+
+**Requirement:** The ACME helper MUST NOT load the vhost's `server-key`.
+The signatures that need it — on the certificate request sent to the
+authority (`acme_csr()`) and on the tls-alpn-01 challenge certificate
+(`acme_set_challenge()`) — MUST be made through sec-mod's signing socket
+with the proxy key of `tls_secmod_privkey_init()`, the same path a worker
+uses for its TLS handshakes (REQ-WORKER-SEC-001), so that keys held in
+PKCS #11 or a TPM work unchanged and a compromised helper gains no key
+material of the server. Sec-mod is given nothing that comes from the
+authority other than these requests to sign. The only private key the
+helper holds is the ACME account key, `<acme-state-dir>/account.key`,
+which it MUST create with mode 0600 when missing and reuse afterwards, so
+that the server keeps one account with the authority; it reads or creates
+that key, and reads the vhost's `server-cert`, before it drops its
+privileges (REQ-MAIN-SEC-009). When `acme-state-dir` is missing main MUST
+create it with mode 0700 before it starts the helper, together with any
+missing directory above it (`acme_make_state_dir()`). The helper MUST
+verify the self-signature of the request before it sends it
+(`gnutls_x509_crq_verify()`), which also detects a `server-key` that does
+not belong to `server-cert`.
+**Strength:** MUST
+**Status:** DERIVED
+**Source:** src/main-acme.c `acme_make_state_dir()`; src/acme-mod.c
+`acme_load_account_key()`, `acme_load_server_key()`, `acme_csr()`,
+`acme_set_challenge()`; src/tlslib.c `tls_secmod_privkey_init()`
+**Acceptance:** tests/test-acme — positive, local: the authority verifies
+the request's self-signature and the challenge certificate, both made
+with the server's key, before it issues; the state directory, configured
+two levels below an existing directory, is created with mode 700;
+`account.key` has mode 600 and a renewal reports `account-found`, with a
+single `account-created` over the run.
+**Links:** REQ-WORKER-SEC-001, REQ-IPC-050, REQ-IPC-051, REQ-MAIN-SEC-009
+
+### REQ-MAIN-SEC-011 — An issued certificate is installed by main, only if it is usable for the vhost, and replaces `server-cert` atomically
+
+**Requirement:** The ACME helper MUST NOT write the certificate it
+obtains: it hands the chain to main (`ACME_CERT`, REQ-IPC-100). Before
+main replaces the vhost's first `server-cert` it MUST check that the chain
+(a) loads with `tls_import_cert_chain()`, the function the server loads
+its certificates with; (b) has, in its first certificate, the public key
+of the certificate the vhost has now (equal SHA-256 key IDs); and (c)
+names every `acme-requested-domain` (`gnutls_x509_crt_check_hostname()`).
+If any check fails main MUST leave `server-cert` untouched, log the reason
+at `LOG_ERR` and tell the helper that the chain was refused. The
+replacement MUST be written to a temporary file in the directory of
+`server-cert`, given the mode and owner of the file it replaces, and
+moved over it with `rename()`, so that a reader never sees a partial
+file. In the helper, responses of the authority MUST be size-capped
+(`ACME_MAX_RESPONSE`) and every URL the helper is directed to MUST be
+`https://`.
+**Strength:** MUST
+**Status:** DERIVED
+**Source:** src/main-acme.c `acme_handle_cert()`, `acme_import_ours()`,
+`acme_write_file()`; src/acme-mod.c `acme_submit()`, `acme_http()`
+**Acceptance:** tests/test-acme — negative, local: an authority that
+issues for another key (`acme-mock-ca.py --wrong-key`), or for a name
+that was not requested (`--wrong-name`), leaves the self-signed
+`server-cert` byte-identical and the server answering; positive: an
+issued chain is installed and verifies against the authority.
+**Links:** REQ-MAIN-SEC-009, REQ-MAIN-SEC-012, REQ-MAIN-CFG-003
+
+### REQ-MAIN-SEC-012 — Main stores a tls-alpn-01 challenge certificate only for a name and the key of the vhost, and withdraws it when the helper ends
+
+**Requirement:** The file a worker answers a tls-alpn-01 validation from
+(REQ-WORKER-NET-013) MUST be written by main, not by the ACME helper, in
+`acme-state-dir` with mode 0600, so that neither the helper nor a worker,
+which run as `run-as-user`, can change it. When the helper asks for a
+challenge certificate to be put in place (`ACME_CHALLENGE` with `cert`),
+main MUST refuse unless: `domain` is an `acme-requested-domain` of the
+vhost the helper was started for; `cert` is at most `ACME_MAX_CHALLENGE`
+bytes and holds exactly one certificate that loads with
+`tls_import_cert_chain()`; that certificate has the public key of the
+certificate the vhost has now; it matches `domain`; and it carries a
+critical acmeIdentifier extension (RFC 8737, 3). Without `cert` main MUST
+remove the file of that name. When the helper ends, however it ends, and
+before one is started, main MUST remove the challenge files of every
+`acme-requested-domain` of the vhost (`acme_clear_challenges()`).
+**Strength:** MUST
+**Status:** DERIVED
+**Source:** src/main-acme.c `acme_handle_challenge()`,
+`acme_import_ours()`, `acme_clear_challenges()`,
+`acme_child_watcher_cb()`
+**Acceptance:** tests/test-acme — positive, local: the authority's
+tls-alpn-01 connection to the server's port is answered with the
+certificate main stored, and only `account.key` remains in the state
+directory after a successful and after a refused order. [SEC] negative,
+local — `[OPEN]`: a helper that sends a certificate for another name or
+key; not automated, as it needs a modified helper.
+**Links:** REQ-MAIN-SEC-009, REQ-WORKER-NET-013, REQ-IPC-101
+
+### REQ-MAIN-SEC-013 — With `isolate-workers` the ACME helper is confined to the system calls it needs
+
+**Requirement:** When `isolate-workers` is set and ocserv is built with
+libseccomp, the ACME helper MUST load a seccomp filter after it has
+dropped its privileges and before it contacts the authority
+(`acme_disable_system_calls()`), as a worker does (REQ-GEN-SEC-002).
+The filter MUST allow what the helper does from then on — resolving
+names, HTTPS to the authority, the messages to main and sec-mod, logging
+— and MUST NOT allow it to start or signal a process, to trace one, to
+change its user, or to create, write, rename or remove a file: `open` and
+`openat` are allowed only for reading, without `O_CREAT` and `O_TRUNC`.
+As for a worker, a filter that cannot be loaded is logged and does not
+end the helper.
+**Strength:** MUST
+**Status:** DERIVED
+**Source:** src/acme-privs.c `acme_disable_system_calls()`; src/acme-mod.c
+`acme_drop_privileges()`
+**Acceptance:** tests/test-acme — positive, local: the test's server sets
+`isolate-workers`, so in a build with `-Dseccomp-trap=true` a system call
+outside the filter ends the helper and fails every scenario that obtains
+a certificate. [SEC] negative, local — `[OPEN]`: a helper that attempts
+`kill()`, `execve()` or to create a file; not automated, as it needs a
+modified helper.
+**Links:** REQ-MAIN-SEC-009, REQ-GEN-SEC-002
+
 ## TEARDOWN
 
 ### REQ-MAIN-TEARDOWN-001 — Workers exceeding auth_timeout without completing authentication are killed
@@ -761,6 +919,54 @@ entry. Negative: make `secmod_reload()` fail (e.g. stop one sec-mod
 instance before SIGHUP); confirm main initiates full shutdown rather than a
 partial reload.
 **Links:** REQ-SECMOD-INIT-001
+
+### REQ-MAIN-CFG-002 — A certificate is requested when it is self-signed, lacks an `acme-requested-domain`, or is in the last third of its lifetime
+
+**Requirement:** For every vhost that sets `acme-url`, main MUST check
+the first certificate of the vhost's first `server-cert` shortly after
+start (`ACME_START_DELAY`) and in every maintenance cycle
+(`perform_maintenance()` → `acme_check()`), and MUST start the ACME
+helper (REQ-MAIN-SEC-009) when the certificate is self-signed, does not
+match every `acme-requested-domain`, or has less than 1/`ACME_RENEW_FRACTION` of
+its validity period left. A certificate that is not due MUST NOT cause
+any request to the authority. At most one helper MUST run at a time,
+whatever the number of vhosts. After a helper that failed, main MUST NOT
+start another for that vhost before `ACME_RETRY_MIN` seconds, doubling
+with each consecutive failure up to `ACME_RETRY_MAX`, because certificate
+authorities rate-limit failed validations; after a success it MUST wait
+`ACME_RETRY_MIN` as well, which bounds the request rate if the installed
+certificate is still judged due. Two vhosts that set `acme-url` and share
+their first `server-cert` file MUST be refused at startup.
+**Strength:** MUST
+**Status:** DERIVED
+**Source:** src/main-acme.c `acme_init()`, `acme_check()`,
+`acme_cert_is_due()`, `acme_child_watcher_cb()`; src/main.c
+`perform_maintenance()`
+**Acceptance:** tests/test-acme — positive, local: a self-signed
+certificate and one with 10 of 70 days left are replaced. Negative,
+local: a certificate that is not due causes no order and stays
+byte-identical; after a failed validation no second order is placed.
+The length of the back-off is `[OPEN]` (not waited for by the test).
+**Links:** REQ-MAIN-SEC-009, REQ-MAIN-CFG-003, REQ-CONFIG-CFG-014
+
+### REQ-MAIN-CFG-003 — A successful ACME helper is followed by the SIGHUP reload path
+
+**Requirement:** Once the ACME helper whose chain main installed
+(REQ-MAIN-SEC-011) has ended, main MUST run its configuration reload
+exactly as for a `SIGHUP`
+(`ev_feed_signal_event(loop, SIGHUP)`, REQ-MAIN-CFG-001), because workers
+are served the snapshot of `server-cert` taken at the last (re)load
+(REQ-CONFIG-SEC-001) and would otherwise keep presenting the replaced
+certificate. A helper whose chain was not installed MUST NOT cause a
+reload, whatever its exit status.
+**Strength:** MUST
+**Status:** DERIVED
+**Source:** src/main-acme.c `acme_child_watcher_cb()`
+**Acceptance:** tests/test-acme — positive, local: after the helper
+installs a certificate, a new connection that asks for the
+`acme-requested-domain` is presented a certificate that verifies against
+the authority for that name, without any signal sent by the test.
+**Links:** REQ-MAIN-CFG-001, REQ-MAIN-SEC-011, REQ-CONFIG-SEC-001
 
 ## Completeness notes
 

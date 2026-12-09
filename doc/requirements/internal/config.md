@@ -249,7 +249,8 @@ all vhosts in reverse-add order (default vhost first, per
 `vhost_inherit_static_config(vhost, defvhost)`. This function MUST:
   - **unconditionally** copy every `[scope: global (non-reloadable)]` field
     (`port`, `udp_port`, `uid`, `gid`, `sec_mod_scale`, `stats_reset_time`,
-    `socket_file_prefix`, `occtl_socket_file`, `chroot_dir`) from the default
+    `socket_file_prefix`, `occtl_socket_file`, `chroot_dir`,
+    `acme_state_dir`) from the default
     vhost — named vhosts cannot override these regardless of what they set;
   - **conditionally** copy every `[scope: vhost (non-reloadable)]` field
     (`cert`/`cert_size`, `key`/`key_size`, `ca`, `dh_params_file`,
@@ -263,7 +264,8 @@ all vhosts in reverse-add order (default vhost first, per
     sentinel to distinguish "not set" from "explicitly set to the default" —
     a named vhost needing a different `sup-config` MUST set it explicitly.
     This exclusion is enumerated in `STATIC_VHOST_INHERIT_EXCEPTIONS`
-    (REQ-CONFIG-CFG-001(h)).
+    (REQ-CONFIG-CFG-001(h));
+  - **exclude** the `acme_*` fields of a vhost (REQ-CONFIG-CFG-014).
 **Strength:** MUST
 **Status:** DERIVED
 **Source:** src/config.c:1766-1768 (call site, post-parse loop),
@@ -730,6 +732,32 @@ REQ-MAIN-NET-007, REQ-WORKER-NET-008, REQ-PROTO-CONN-007
 
 ---
 
+### REQ-CONFIG-CFG-014 — The `acme-*` options of a vhost are not inherited; `acme-state-dir` is global
+
+**Requirement:** `acme-url`, `acme-requested-domain`, `acme-contact`,
+`acme-terms-agreed` and `acme-ca-file` are `[scope: vhost
+(non-reloadable)]` options that `vhost_inherit_static_config()` MUST NOT
+copy from the default vhost: a certificate is requested for the names
+and the `server-cert` of one vhost, and a vhost that inherited the
+options would request the certificate of another. They are listed in
+`STATIC_VHOST_INHERIT_EXCEPTIONS` (REQ-CONFIG-CFG-001(h)).
+`acme-state-dir` is `[scope: global (non-reloadable)]`: it MUST be
+rejected in a `[vhost:NAME]` section (REQ-CONFIG-CFG-004) and copied
+unconditionally to named vhosts, as the account key and the pending
+challenge are shared by the whole server. The names in `acme-requested-domain`
+MUST be stored in lower case.
+**Strength:** MUST
+**Status:** DERIVED
+**Source:** src/config.c `cfg_ini_handler()`,
+`vhost_inherit_static_config()`, `check_acme_cfg()`; src/vpn.h
+`struct static_cfg_st`; tests/check-config-scope.py
+**Acceptance:** tests/check-config-scope.py — unit, local (rules (h) and
+(i)); tests/test-acme — positive, local: a named vhost with its own
+`acme-*` options obtains a certificate while the default vhost, which
+sets only `acme-state-dir`, requests none.
+**Links:** REQ-CONFIG-CFG-001, REQ-CONFIG-CFG-003, REQ-CONFIG-CFG-004,
+REQ-CONFIG-ERR-002
+
 ## SEC
 
 ### REQ-CONFIG-SEC-001 — The worker process parses configuration from a root-created snapshot, never the live config file path
@@ -832,6 +860,26 @@ partially-valid config. Positive: the same config with the netmask present
 **Links:** REQ-CONFIG-CFG-002, REQ-CONFIG-CFG-003
 
 ---
+
+### REQ-CONFIG-ERR-002 — Incomplete or unusable ACME settings fail closed at startup
+
+**Requirement:** `check_cfg()` MUST terminate with `exit(EXIT_FAILURE)` and
+a message naming the option when a vhost: sets `acme-url` without
+`acme-requested-domain` or without `acme-state-dir`; sets
+`acme-requested-domain` without `acme-url`; sets `acme-url` in a build
+without ACME support; sets an `acme-url` that is not an `https://` URL;
+does not set `acme-terms-agreed = true`, since agreeing to the authority's
+terms is a decision of the administrator that the server must not take; or
+lists an `acme-requested-domain` that is not a DNS host name
+(`valid_fqdn()`), which also keeps the name safe to use in a file name
+under `acme-state-dir`.
+**Strength:** MUST
+**Status:** DERIVED
+**Source:** src/config.c `check_acme_cfg()`
+**Acceptance:** tests/test-acme — negative, local: the server refuses to
+start for each of these configurations (the build without ACME support
+is not covered, as the test only runs with it).
+**Links:** REQ-CONFIG-ERR-001, REQ-CONFIG-CFG-014
 
 ## Completeness notes
 

@@ -12,6 +12,7 @@ sources:
   - src/worker-misc.c
   - src/isolate.c
   - src/tlslib.c
+  - src/acme-challenge.c
   - src/worker.h
   - doc/design.md#the-worker-processes
   - doc/requirements/internal/ipc.md
@@ -723,6 +724,44 @@ test currently distinguishes these channel-selection cases.
 unchanged; a later DTLS record may reactivate DTLS. Framing validation does
 not imply successful decompression or IP-payload validation.
 **Links:** REQ-WORKER-NET-009, REQ-WORKER-NET-010, REQ-WORKER-NET-011
+
+### REQ-WORKER-NET-013 — A pending tls-alpn-01 challenge is answered on `acme-tls/1`, and such a connection carries nothing else
+
+**Requirement:** When ocserv is built with ACME support, a worker MUST
+load, while it parses its configuration and is still privileged
+(`acme_challenge_load()`), the challenge certificate main left
+in `<acme-state-dir>/<domain>.tls-alpn-01.pem` for an
+`acme-requested-domain` of a vhost, with a sec-mod proxy key
+(REQ-WORKER-SEC-001). Only if some vhost has such a certificate, the worker
+MUST offer the ALPN protocol `acme-tls/1` (`acme_challenge_arm()`,
+non-mandatory, so that clients that offer other protocols or none are
+unaffected). If the handshake selects `acme-tls/1` (RFC 8737), the worker
+MUST present the challenge certificate of the vhost whose pending
+`acme-requested-domain` equals the ClientHello's `server_name`, without
+requesting a client certificate, and MUST fail the handshake
+(`GNUTLS_E_UNRECOGNIZED_NAME`) when there is no such vhost or no DNS
+`server_name`. The match MUST be made on `acme-requested-domain` across all
+vhosts, not on the vhost selected by SNI (REQ-WORKER-NET-001), since an
+`acme-requested-domain` need not be the name of the vhost that requests it.
+After such a handshake the worker MUST close the connection and exit
+without processing any HTTP request. When no challenge is pending,
+`acme-tls/1` MUST NOT be negotiated and the handshake MUST be the one of a
+build without ACME support. A challenge certificate that cannot be loaded
+MUST only be logged; the worker serves its connection as usual.
+**Strength:** MUST
+**Status:** DERIVED
+**Source:** src/acme-challenge.c `acme_challenge_load()`,
+`acme_challenge_arm()`, `acme_post_client_hello()`,
+`acme_challenge_served()`; src/config.c `parse_cfg_file()`;
+src/worker-vpn.c `vpn_server()`
+**Acceptance:** tests/test-acme — positive, local: the authority's
+tls-alpn-01 validation of the server's port succeeds (it requires
+`acme-tls/1`, the acmeIdentifier extension with the expected digest and
+the name in the certificate), also when the name selects another vhost
+than the one that requests it. Negative, local: without a pending
+challenge a client that offers `acme-tls/1` gets no ALPN protocol and
+the server's own certificate.
+**Links:** REQ-WORKER-SEC-001, REQ-WORKER-NET-001, REQ-MAIN-SEC-010
 
 ## Completeness notes
 

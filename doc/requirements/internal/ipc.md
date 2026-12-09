@@ -14,6 +14,8 @@ sources:
   - src/main-sec-mod-cmd.c
   - src/worker-auth.c
   - src/worker-oidc.c
+  - src/main-acme.c
+  - src/acme-mod.c
   - src/auth/openidconnect.c
   - src/tlslib.c
   - doc/design.md#ipc-communication
@@ -756,6 +758,68 @@ two bytes and `sec_mod_instance_index_get()` returns 0, 255, 256 and 65535
 unchanged (tests/sec-mod-instance.c).
 **Links:** REQ-SECMOD-SEC-001, REQ-MAIN-SESSION-001, REQ-IPC-093,
 REQ-MAIN-INIT-006
+
+---
+
+## ACME_CHALLENGE / ACME_CERT (ACME helper <-> main)
+
+The ACME helper (REQ-MAIN-SEC-009) is a child of main that talks to the
+certificate authority without privileges. It reaches main over a socket
+pair of its own, on which only these messages travel. Main does not trust
+what arrives there: the helper may be under the control of the authority
+it talked to.
+
+### REQ-IPC-100 — Each ACME request always elicits ACME_REPLY
+
+**Requirement:** Main MUST answer every `ACME_CHALLENGE` and `ACME_CERT`
+it unpacks with an `ACME_REPLY`, with `accepted = false` when it did not
+do what was asked. The helper MUST treat a missing reply (after
+`ACME_MAIN_TIMEOUT` seconds) or `accepted = false` as a failure: it does
+not ask the authority to validate a name whose challenge certificate main
+refused, and it exits with failure when main refused the chain.
+**Strength:** MUST
+**Status:** DERIVED
+**Source:** src/main-acme.c (`acme_io_watcher_cb`), src/acme-mod.c
+(`acme_ask_main`, `acme_send_challenge`, `acme_submit`)
+**Acceptance:** negative, local — an authority that issues for another
+key or name; confirm the helper reports no success and the certificate is
+not retried at once. See tests/test-acme.
+**Links:** REQ-MAIN-SEC-011, REQ-MAIN-SEC-012
+
+### REQ-IPC-101 — The values carried are checked by main, not trusted
+
+**Requirement:** Main MUST NOT act on a value from these messages beyond
+the following. `domain` is only compared with the
+`acme-requested-domain` names of the vhost the helper was started for,
+and the file name is made from the configured name, not from the message.
+`cert` and `chain` are only parsed with `tls_import_cert_chain()` and
+written if they pass the checks of REQ-MAIN-SEC-012 and REQ-MAIN-SEC-011.
+The vhost is the one main started the helper for; the messages carry
+none.
+**Strength:** MUST
+**Status:** DERIVED
+**Source:** src/main-acme.c (`acme_handle_challenge`, `acme_handle_cert`,
+`acme_import_ours`)
+**Acceptance:** negative, local — see REQ-MAIN-SEC-011; `[OPEN]` for a
+`domain` or `cert` made by a modified helper (REQ-MAIN-SEC-012).
+**Links:** REQ-MAIN-SEC-011, REQ-MAIN-SEC-012
+
+### REQ-IPC-102 — What a helper can make main do is bounded
+
+**Requirement:** Main MUST read the header of a message first and refuse
+one that is empty or longer than `ACME_MAX_MSG` bytes without reading it
+(REQ-IPC-001), and MUST wait at most `ACME_MSG_TIMEOUT` seconds for the
+rest of a message. It MUST accept at most two messages per
+`acme-requested-domain` and one more from a helper, the number an order
+needs. A helper that sends a message that is too long, incomplete,
+unknown, impossible to unpack or beyond that number MUST be killed and
+its socket closed, so that it can hold up main's event loop at most once.
+**Strength:** MUST
+**Status:** DERIVED
+**Source:** src/main-acme.c (`acme_io_watcher_cb`, `acme_drop_helper`)
+**Acceptance:** `[OPEN]` — negative, local: needs a modified helper; not
+automated.
+**Links:** REQ-IPC-001, REQ-IPC-002, REQ-MAIN-SEC-009
 
 ---
 
