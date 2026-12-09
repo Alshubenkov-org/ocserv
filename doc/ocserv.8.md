@@ -51,8 +51,14 @@ server.
     and 9999.
 
   * **-c, --config**=_FILE_:
-    Specify the configuration file for the server. The default is
-    _/etc/ocserv/ocserv.conf_.
+    Specify the configuration file for the server. When omitted, `ocserv`
+    resolves the highest-priority existing `ocserv.conf` across
+    _/etc/ocserv/_, _/run/ocserv/_, and the configured `vendor-confdir`
+    (default _/usr/lib/ocserv/_). Drop-in `*.conf` files from the
+    corresponding `ocserv.conf.d/` directories (or `_FILE_.d/` when `-c` is
+    specified) are then applied in lexical order; a higher-priority file with
+    the same name overrides a lower-priority one, and a symlink to `/dev/null`
+    masks it.
 
   * **-t, --test-config**:
     Test the provided configuration file and exit. A successful exit error code

@@ -108,6 +108,15 @@ int snapshot_create(struct snapshot_t *snap, const char *file)
 	(void)file;
 	return 0;
 }
+int snapshot_create_from_buf(struct snapshot_t *snap, const char *file,
+			     const char *buf, size_t len)
+{
+	(void)snap;
+	(void)file;
+	(void)buf;
+	(void)len;
+	return 0;
+}
 void snapshot_terminate(struct snapshot_t *snap)
 {
 	(void)snap;
