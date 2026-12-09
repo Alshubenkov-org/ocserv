@@ -23,6 +23,7 @@
 #define OC_TLSLIB_H
 
 #include <gnutls/gnutls.h>
+#include <gnutls/abstract.h>
 #include <gnutls/pkcs11.h>
 #include "vpn.h"
 #include "ccan/htable/htable.h"
@@ -60,6 +61,15 @@ void tls_vhost_deinit(struct vhost_cfg_st *vhost);
 void tls_load_files(struct main_server_st *s, struct vhost_cfg_st *vhost,
 		    unsigned int silent);
 void tls_load_prio(struct main_server_st *s, struct vhost_cfg_st *vhost);
+
+/* A private key whose operations are run by the sec-mod listening at
+ * socket_file, on its key number idx of the vhost */
+int tls_secmod_privkey_init(void *pool, const char *vhostname, unsigned int idx,
+			    gnutls_pubkey_t pubkey, const char *socket_file,
+			    gnutls_privkey_t *key);
+int tls_import_cert_chain(void *pool, const gnutls_datum_t *data,
+			  gnutls_pcert_st **pcert_list,
+			  unsigned int *pcert_list_size);
 
 size_t tls_get_overhead(gnutls_protocol_t, gnutls_cipher_algorithm_t,
 			gnutls_mac_algorithm_t);

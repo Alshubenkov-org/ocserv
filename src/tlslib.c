@@ -680,6 +680,79 @@ static void key_cb_deinit_func(gnutls_privkey_t key, void *userdata)
 	talloc_free(userdata);
 }
 
+int tls_secmod_privkey_init(void *pool, const char *vhostname, unsigned int idx,
+			    gnutls_pubkey_t pubkey, const char *socket_file,
+			    gnutls_privkey_t *key)
+{
+	struct key_cb_data *cdata;
+	int ret;
+
+	ret = gnutls_privkey_init(key);
+	if (ret < 0)
+		return ret;
+
+	cdata = talloc_zero(pool, struct key_cb_data);
+	if (cdata == NULL) {
+		gnutls_privkey_deinit(*key);
+		return GNUTLS_E_MEMORY_ERROR;
+	}
+
+	cdata->idx = idx;
+	cdata->vhost = vhostname;
+
+	cdata->sa.sun_family = AF_UNIX;
+	strlcpy(cdata->sa.sun_path, socket_file, sizeof(cdata->sa.sun_path));
+	cdata->sa_len = SUN_LEN(&cdata->sa);
+
+#if GNUTLS_VERSION_NUMBER >= 0x030600
+	cdata->pk = gnutls_pubkey_get_pk_algorithm(pubkey, &cdata->bits);
+	ret = gnutls_privkey_import_ext4(*key, cdata, key_cb_sign_data_func,
+					 key_cb_sign_hash_func,
+					 key_cb_decrypt_func,
+					 key_cb_deinit_func, key_cb_info_func,
+					 GNUTLS_PRIVKEY_IMPORT_AUTO_RELEASE);
+#else
+	ret = gnutls_privkey_import_ext2(
+		*key, gnutls_pubkey_get_pk_algorithm(pubkey, NULL), cdata,
+		key_cb_sign_func, key_cb_decrypt_func, key_cb_deinit_func,
+		GNUTLS_PRIVKEY_IMPORT_AUTO_RELEASE);
+#endif /* GNUTLS_VERSION_NUMBER >= 0x030600 */
+	if (ret < 0) {
+		talloc_free(cdata);
+		gnutls_privkey_deinit(*key);
+	}
+
+	return ret;
+}
+
+int tls_import_cert_chain(void *pool, const gnutls_datum_t *data,
+			  gnutls_pcert_st **pcert_list,
+			  unsigned int *pcert_list_size)
+{
+	unsigned int flags;
+	int ret;
+
+	*pcert_list_size = 8;
+	*pcert_list = talloc_array(pool, gnutls_pcert_st, *pcert_list_size);
+	if (*pcert_list == NULL)
+		return GNUTLS_E_MEMORY_ERROR;
+
+	flags = GNUTLS_X509_CRT_LIST_FAIL_IF_UNSORTED |
+		GNUTLS_X509_CRT_LIST_IMPORT_FAIL_IF_EXCEED;
+#if GNUTLS_VERSION_NUMBER > 0x030409
+	flags |= GNUTLS_X509_CRT_LIST_SORT;
+#endif /* GNUTLS_VERSION_NUMBER > 0x030409 */
+
+	ret = gnutls_pcert_list_import_x509_raw(
+		*pcert_list, pcert_list_size, data, GNUTLS_X509_FMT_PEM, flags);
+	if (ret < 0) {
+		talloc_free(*pcert_list);
+		*pcert_list = NULL;
+	}
+
+	return ret;
+}
+
 static int load_cert_files(main_server_st *s, struct vhost_cfg_st *vhost)
 {
 	int ret;
@@ -687,8 +760,6 @@ static int load_cert_files(main_server_st *s, struct vhost_cfg_st *vhost)
 	unsigned int pcert_list_size, i;
 	gnutls_privkey_t key;
 	gnutls_datum_t data;
-	struct key_cb_data *cdata;
-	unsigned int flags;
 
 	for (i = 0; i < vhost->static_config.key_size; i++) {
 		/* load the certificate */
@@ -710,23 +781,13 @@ static int load_cert_files(main_server_st *s, struct vhost_cfg_st *vhost)
 				return -1;
 			}
 
-			pcert_list_size = 8;
-			pcert_list = talloc_array(vhost->pool, gnutls_pcert_st,
-						  pcert_list_size);
-			if (pcert_list == NULL) {
+			ret = tls_import_cert_chain(vhost->pool, &data,
+						    &pcert_list,
+						    &pcert_list_size);
+			if (ret == GNUTLS_E_MEMORY_ERROR) {
 				oc_syslog(LOG_ERR, "error allocating memory");
 				return -1;
 			}
-
-			flags = GNUTLS_X509_CRT_LIST_FAIL_IF_UNSORTED |
-				GNUTLS_X509_CRT_LIST_IMPORT_FAIL_IF_EXCEED;
-#if GNUTLS_VERSION_NUMBER > 0x030409
-			flags |= GNUTLS_X509_CRT_LIST_SORT;
-#endif
-
-			ret = gnutls_pcert_list_import_x509_raw(
-				pcert_list, &pcert_list_size, &data,
-				GNUTLS_X509_FMT_PEM, flags);
 			GNUTLS_FATAL_ERR(ret);
 
 			gnutls_free(data.data);
@@ -735,46 +796,17 @@ static int load_cert_files(main_server_st *s, struct vhost_cfg_st *vhost)
 		/* sanity checks on the loaded certificate and key */
 		certificate_check(s, vhost->name, &pcert_list[0]);
 
-		ret = gnutls_privkey_init(&key);
-		GNUTLS_FATAL_ERR(ret);
-
 		/* use the vhost/config pool rather than main, to allow usage of the credentials
-		 * after freeing s.
+		 * after freeing s. When called here configuration may not be
+		 * populated, so avoid using it.
 		 */
-		cdata = talloc_zero(vhost->pool, struct key_cb_data);
-		if (cdata == NULL) {
+		ret = tls_secmod_privkey_init(
+			vhost->pool, vhost->name, i, pcert_list[0].pubkey,
+			secmod_socket_file_name(&vhost->static_config), &key);
+		if (ret == GNUTLS_E_MEMORY_ERROR) {
 			oc_syslog(LOG_ERR, "error allocating memory");
 			return -1;
 		}
-
-		cdata->idx = i;
-		cdata->vhost = vhost->name;
-
-		/* when called here configuration may not be populated, so avoid using it */
-		cdata->sa.sun_family = AF_UNIX;
-		strlcpy(cdata->sa.sun_path,
-			secmod_socket_file_name(&vhost->static_config),
-			sizeof(cdata->sa.sun_path));
-		cdata->sa_len = SUN_LEN(&cdata->sa);
-
-		/* load the private key */
-
-#if GNUTLS_VERSION_NUMBER >= 0x030600
-		cdata->pk = gnutls_pubkey_get_pk_algorithm(pcert_list[0].pubkey,
-							   &cdata->bits);
-		ret = gnutls_privkey_import_ext4(
-			key, cdata, key_cb_sign_data_func,
-			key_cb_sign_hash_func, key_cb_decrypt_func,
-			key_cb_deinit_func, key_cb_info_func,
-			GNUTLS_PRIVKEY_IMPORT_AUTO_RELEASE);
-#else
-		ret = gnutls_privkey_import_ext2(
-			key,
-			gnutls_pubkey_get_pk_algorithm(pcert_list[0].pubkey,
-						       NULL),
-			cdata, key_cb_sign_func, key_cb_decrypt_func,
-			key_cb_deinit_func, GNUTLS_PRIVKEY_IMPORT_AUTO_RELEASE);
-#endif
 		GNUTLS_FATAL_ERR(ret);
 
 		ret = gnutls_certificate_set_key(vhost->creds.xcred, NULL, 0,
@@ -1016,6 +1048,7 @@ void tls_reload_crl(main_server_st *s, struct vhost_cfg_st *vhost,
 		oc_syslog(LOG_INFO, "loaded CRL: %s", vhost->config->crl);
 	}
 }
+
 #endif /* UNDER_TEST */
 
 void tls_cork(gnutls_session_t session)
