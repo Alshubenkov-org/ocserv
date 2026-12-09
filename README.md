@@ -162,6 +162,7 @@ Common options:
 | Option                     | Default    | Description                              |
 |----------------------------|------------|------------------------------------------|
 | `-Doidc-auth=enabled`      | disabled   | OpenID Connect authentication            |
+| `-Dacme=disabled`          | auto       | ACME client for the server certificate   |
 | `-Dlatency-stats=enabled`  | disabled   | Latency statistics gathering             |
 | `-Dpam=disabled`           | auto       | PAM authentication                       |
 | `-Dradius=disabled`        | auto       | RADIUS authentication/accounting         |
