@@ -1,0 +1,408 @@
+#!/bin/bash
+#
+# Copyright (C) 2026 ocserv contributors
+#
+# This file is part of ocserv.
+#
+# ocserv is free software; you can redistribute it and/or modify it
+# under the terms of the GNU General Public License as published by the
+# Free Software Foundation; either version 2 of the License, or (at
+# your option) any later version.
+#
+# ocserv is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <http://www.gnu.org/licenses/>.
+#
+
+# Tests the ACME client (REQ-MAIN-SEC-009 to -011, REQ-MAIN-CFG-002 and
+# -003, REQ-WORKER-NET-013, REQ-CONFIG-CFG-014, REQ-CONFIG-ERR-002) against
+# tests/acme-mock-ca.py, which validates with tls-alpn-01 on the server's
+# own port and checks every request the way an authority does.
+
+SERV="${SERV:-../src/ocserv}"
+srcdir=${srcdir:-.}
+NO_NEED_ROOT=1
+PIDFILE=ocserv-pid.$$.tmp
+ACMEDIR=acme-$$.tmp
+DOMAIN=vpn.example.com
+
+. `dirname $0`/common.sh
+. `dirname $0`/random-vpnnet.sh
+
+if ! test -x "$(command -v python3)"; then
+	echo "python3 is needed to run this test"
+	exit 77
+fi
+
+eval "${GETPORT}"
+MOCKPORT=${PORT}
+eval "${GETPORT}"
+DEADPORT=${PORT}
+eval "${GETPORT}"
+
+MOCKADDRESS=127.0.0.3
+MOCKNAME=acme-ca.example.net
+CA="${srcdir}/certs/ca.pem"
+CAKEY="${srcdir}/certs/ca-key.pem"
+SERVER_CERT="${PWD}/${ACMEDIR}/server-cert.pem"
+SERVER_KEY="${PWD}/${ACMEDIR}/server-key.pem"
+# the directories above the state directory do not exist either
+STATE="${PWD}/${ACMEDIR}/lib/ocserv/state"
+EVENTS="${PWD}/${ACMEDIR}/events"
+
+echo "Testing the ACME client... "
+
+cleanup_all() {
+	test -n "${MOCKPID}" && kill ${MOCKPID} 2>/dev/null
+	test -n "${PID}" && kill ${PID} 2>/dev/null
+	rm -rf ${ACMEDIR} ${PIDFILE} ${CONFIG}
+	test -n "${SOCKDIR}" && rm -rf ${SOCKDIR}
+}
+trap cleanup_all EXIT
+
+die() {
+	echo "FAIL: $1"
+	echo "--- events seen by the authority:"
+	cat ${EVENTS} 2>/dev/null
+	exit 1
+}
+
+mkdir -p ${ACMEDIR}/mock
+
+# The authority is reached by name where nss_wrapper can provide one: the
+# helper then has to look the name up after it has dropped its privileges.
+MOCKHOST=${MOCKADDRESS}
+NSS_PRELOAD=""
+echo "${MOCKADDRESS} ${MOCKNAME}" >${ACMEDIR}/hosts
+if NSS_WRAPPER_HOSTS="${PWD}/${ACMEDIR}/hosts" LD_PRELOAD=libnss_wrapper.so \
+	getent hosts ${MOCKNAME} 2>/dev/null | grep -q "^${MOCKADDRESS} "; then
+	MOCKHOST=${MOCKNAME}
+	NSS_PRELOAD=":libnss_wrapper.so"
+	export NSS_WRAPPER_HOSTS="${PWD}/${ACMEDIR}/hosts"
+fi
+cp "${srcdir}/certs/server-key.pem" "${SERVER_KEY}"
+
+# The certificate the authority serves HTTPS with; ocserv is told to trust
+# its issuer with acme-ca-file.
+cat >${ACMEDIR}/mock.tmpl <<_EOF_
+cn = "ACME test authority"
+ip_address = "${MOCKADDRESS}"
+dns_name = "${MOCKNAME}"
+expiration_days = 10
+tls_www_server
+signing_key
+encryption_key
+_EOF_
+certtool --generate-privkey --key-type ecdsa \
+	--outfile ${ACMEDIR}/mock-key.pem >/dev/null 2>&1 &&
+certtool --generate-certificate --load-privkey ${ACMEDIR}/mock-key.pem \
+	--load-ca-certificate "${CA}" --load-ca-privkey "${CAKEY}" \
+	--template ${ACMEDIR}/mock.tmpl \
+	--outfile ${ACMEDIR}/mock-cert.pem >/dev/null 2>&1 ||
+	die "could not generate the authority's HTTPS certificate"
+
+# self_signed: the certificate a server is started with before its first
+# ACME certificate
+self_signed() {
+	cat >${ACMEDIR}/self.tmpl <<_EOF_
+cn = "${DOMAIN}"
+dns_name = "${DOMAIN}"
+expiration_days = 300
+tls_www_server
+signing_key
+encryption_key
+_EOF_
+	certtool --generate-self-signed --load-privkey "${SERVER_KEY}" \
+		--template ${ACMEDIR}/self.tmpl \
+		--outfile "${SERVER_CERT}" >/dev/null 2>&1 ||
+		die "could not generate the self-signed certificate"
+}
+
+# ca_signed FROM UNTIL: a certificate of the authority for the server's key
+# and name, valid between the two dates
+ca_signed() {
+	cat >${ACMEDIR}/aged.tmpl <<_EOF_
+cn = "${DOMAIN}"
+dns_name = "${DOMAIN}"
+activation_date = "$(date -u -d "$1" '+%Y-%m-%d %H:%M:%S') UTC"
+expiration_date = "$(date -u -d "$2" '+%Y-%m-%d %H:%M:%S') UTC"
+tls_www_server
+signing_key
+encryption_key
+_EOF_
+	certtool --generate-certificate --load-privkey "${SERVER_KEY}" \
+		--load-ca-certificate "${CA}" --load-ca-privkey "${CAKEY}" \
+		--template ${ACMEDIR}/aged.tmpl \
+		--outfile "${SERVER_CERT}" >/dev/null 2>&1 ||
+		die "could not generate a certificate valid from $1 until $2"
+}
+
+# start_mock TARGET_PORT [OPTIONS]: starts the authority, which will connect
+# to ocserv's address at TARGET_PORT to validate
+start_mock() {
+	target_port=$1
+	shift
+	: >${EVENTS}
+	SOCKET_WRAPPER_DEFAULT_IFACE=3 LD_PRELOAD=libsocket_wrapper.so \
+		python3 ${srcdir}/acme-mock-ca.py serve \
+		--address ${MOCKADDRESS} --port ${MOCKPORT} \
+		--cert ${ACMEDIR}/mock-cert.pem --key ${ACMEDIR}/mock-key.pem \
+		--ca-cert "${CA}" --ca-key "${CAKEY}" \
+		--target ${ADDRESS} --target-port ${target_port} \
+		--workdir ${ACMEDIR}/mock --events ${EVENTS} "$@" &
+	MOCKPID=$!
+	wait_file_contents ${EVENTS} '^listening$' 30
+}
+
+stop_mock() {
+	kill ${MOCKPID} 2>/dev/null
+	wait ${MOCKPID} 2>/dev/null
+	MOCKPID=""
+}
+
+# acme_config [LINE...]: a server configuration with the given lines in
+# place of the default ACME settings
+acme_config() {
+	update_config test-acme.config
+	echo "server-cert = ${SERVER_CERT}" >>${CONFIG}
+	echo "server-key = ${SERVER_KEY}" >>${CONFIG}
+	if test $# = 0; then
+		set -- "acme-url = https://${MOCKHOST}:${MOCKPORT}/dir" \
+			"acme-terms-agreed = true" \
+			"acme-requested-domain = ${DOMAIN}" \
+			"acme-contact = mailto:admin@example.com" \
+			"acme-ca-file = ${CA}" \
+			"acme-state-dir = ${STATE}"
+	fi
+	for line in "$@"; do
+		echo "${line}" >>${CONFIG}
+	done
+}
+
+# as launch_simple_sr_server, with the names of NSS_WRAPPER_HOSTS
+launch_server() {
+	preload="libsocket_wrapper.so:libuid_wrapper.so${NSS_PRELOAD}$(_syslog_shim_ld_preload)"
+	if test -n "${VERBOSE}" && test "${VERBOSE}" -ge 1; then
+		LD_PRELOAD=${preload} UID_WRAPPER=1 UID_WRAPPER_ROOT=1 \
+			${SERV} -d 3 -p ${PIDFILE} -f -c ${CONFIG} &
+	else
+		LD_PRELOAD=${preload} UID_WRAPPER=1 UID_WRAPPER_ROOT=1 \
+			${SERV} -d 1 -p ${PIDFILE} -f -c ${CONFIG} >/dev/null 2>&1 &
+	fi
+	PID=$!
+	wait_server $PID
+}
+
+start_server() {
+	acme_config
+	launch_server
+}
+
+stop_server() {
+	kill ${PID} 2>/dev/null
+	wait ${PID} 2>/dev/null
+	PID=""
+	rm -f ${CONFIG} ${PIDFILE}
+}
+
+count_events() {
+	grep -c "^$1\$" ${EVENTS}
+}
+
+# issuer_is_ca FILE: whether the first certificate in FILE is the authority's
+issuer_is_ca() {
+	certtool --verify --load-ca-certificate "${CA}" --infile "$1" \
+		>/dev/null 2>&1
+}
+
+# served_by_ca: whether the server presents, to a client asking for DOMAIN,
+# a certificate of the authority for that name
+served_by_ca() {
+	LD_PRELOAD=libsocket_wrapper.so gnutls-cli --x509cafile "${CA}" \
+		--verify-hostname ${DOMAIN} --sni-hostname ${DOMAIN} \
+		--port ${PORT} ${ADDRESS} </dev/null >/dev/null 2>&1
+}
+
+probe() {
+	LD_PRELOAD=libsocket_wrapper.so python3 ${srcdir}/acme-mock-ca.py \
+		probe --address ${ADDRESS} --port ${PORT} --name ${DOMAIN}
+}
+
+echo "Checking that a self-signed certificate is replaced... "
+self_signed
+start_mock ${PORT} --bad-nonce
+start_server
+wait_file_contents ${EVENTS} '^issued$' 90
+for i in $(seq 1 30); do
+	issuer_is_ca "${SERVER_CERT}" && break
+	sleep 1
+done
+issuer_is_ca "${SERVER_CERT}" ||
+	die "expected ${SERVER_CERT} to hold a certificate of the authority, it still holds the self-signed one"
+# the server reloads once the certificate is in place
+for i in $(seq 1 30); do
+	served_by_ca && break
+	sleep 1
+done
+served_by_ca ||
+	die "expected new connections to be served the authority's certificate for ${DOMAIN}"
+test "$(count_events bad-nonce-sent)" = 1 ||
+	die "expected the request refused with badNonce to be repeated"
+test "$(count_events validation-ok)" = 1 ||
+	die "expected one successful tls-alpn-01 validation, got $(count_events validation-ok)"
+grep -q '^contact=mailto:admin@example.com$' ${EVENTS} ||
+	die "expected acme-contact to reach the authority"
+test "$(stat -c %a ${STATE} 2>/dev/null)" = 700 ||
+	die "expected ${STATE} to be created with mode 700, got '$(stat -c %a ${STATE} 2>/dev/null)'"
+test "$(stat -c %a ${STATE}/account.key 2>/dev/null)" = 600 ||
+	die "expected ${STATE}/account.key with mode 600, got '$(stat -c %a ${STATE}/account.key 2>/dev/null)'"
+test -z "$(ls ${STATE} | grep -v '^account.key$')" ||
+	die "expected only the account key to remain in ${STATE}, got: $(ls ${STATE})"
+
+echo "Checking that acme-tls/1 is not answered without a challenge... "
+out=$(probe)
+echo "${out}" | grep -q '^alpn=None$' ||
+	die "expected no protocol to be selected without a pending challenge, got: ${out}"
+echo "${out}" | grep -q '^acme-identifier=no$' ||
+	die "expected the server's own certificate without a pending challenge, got: ${out}"
+stop_server
+
+echo "Checking that a certificate that is not due is left alone... "
+orders=$(count_events order)
+cp "${SERVER_CERT}" ${ACMEDIR}/current.pem
+start_server
+sleep 8
+test "$(count_events order)" = "${orders}" ||
+	die "expected no order for a certificate that is not due, got $(($(count_events order) - orders))"
+cmp -s "${SERVER_CERT}" ${ACMEDIR}/current.pem ||
+	die "expected ${SERVER_CERT} to be left unchanged"
+stop_server
+
+echo "Checking that a certificate late in its lifetime is renewed... "
+ca_signed "60 days ago" "10 days"
+cp "${SERVER_CERT}" ${ACMEDIR}/aged.pem
+start_server
+wait_file_contents ${EVENTS} '^account-found$' 90
+for i in $(seq 1 60); do
+	cmp -s "${SERVER_CERT}" ${ACMEDIR}/aged.pem || break
+	sleep 1
+done
+cmp -s "${SERVER_CERT}" ${ACMEDIR}/aged.pem &&
+	die "expected the certificate with 10 of 70 days left to be renewed"
+issuer_is_ca "${SERVER_CERT}" ||
+	die "expected the renewed ${SERVER_CERT} to verify against the authority"
+test "$(count_events account-created)" = 1 ||
+	die "expected the account key to be reused, got $(count_events account-created) accounts"
+stop_server
+stop_mock
+
+echo "Checking that a certificate for another key is not installed... "
+self_signed
+cp "${SERVER_CERT}" ${ACMEDIR}/self.pem
+start_mock ${PORT} --wrong-key
+start_server
+wait_file_contents ${EVENTS} '^issued$' 90
+sleep 8
+cmp -s "${SERVER_CERT}" ${ACMEDIR}/self.pem ||
+	die "expected ${SERVER_CERT} to be kept when the authority issues for another key"
+out=$(probe)
+echo "${out}" | grep -q '^handshake=ok$' ||
+	die "expected the server to keep answering after a refused certificate, got: ${out}"
+stop_server
+stop_mock
+
+echo "Checking that a certificate for another name is not installed... "
+start_mock ${PORT} --wrong-name
+start_server
+wait_file_contents ${EVENTS} '^issued$' 90
+sleep 8
+cmp -s "${SERVER_CERT}" ${ACMEDIR}/self.pem ||
+	die "expected ${SERVER_CERT} to be kept when the authority issues for another name"
+test -z "$(ls ${STATE} | grep -v '^account.key$')" ||
+	die "expected no challenge certificate to remain in ${STATE}, got: $(ls ${STATE})"
+stop_server
+stop_mock
+
+echo "Checking that a failed validation leaves the certificate alone... "
+start_mock ${DEADPORT}
+start_server
+wait_file_contents ${EVENTS} '^validation-failed$' 90
+sleep 8
+cmp -s "${SERVER_CERT}" ${ACMEDIR}/self.pem ||
+	die "expected ${SERVER_CERT} to be kept when the validation fails"
+test "$(count_events issued)" = 0 ||
+	die "expected no certificate after a failed validation"
+test "$(count_events order)" = 1 ||
+	die "expected the failed order not to be repeated at once, got $(count_events order) orders"
+stop_server
+stop_mock
+
+echo "Checking that a virtual host obtains its certificate... "
+# The name in acme-requested-domain selects the default virtual host, which has a
+# certificate of its own and no ACME settings.
+start_mock ${PORT}
+cp "${srcdir}/certs/server-cert.pem" ${ACMEDIR}/default-cert.pem
+update_config test-acme.config
+cat >>${CONFIG} <<_EOF_
+server-cert = ${PWD}/${ACMEDIR}/default-cert.pem
+server-key = ${SERVER_KEY}
+acme-state-dir = ${STATE}
+
+[vhost:other.example.com]
+server-cert = ${SERVER_CERT}
+server-key = ${SERVER_KEY}
+acme-url = https://${MOCKADDRESS}:${MOCKPORT}/dir
+acme-terms-agreed = true
+acme-requested-domain = ${DOMAIN}
+acme-ca-file = ${CA}
+_EOF_
+launch_server
+wait_file_contents ${EVENTS} '^issued$' 90
+for i in $(seq 1 30); do
+	issuer_is_ca "${SERVER_CERT}" && break
+	sleep 1
+done
+issuer_is_ca "${SERVER_CERT}" ||
+	die "expected the virtual host's ${SERVER_CERT} to hold a certificate of the authority"
+cmp -s "${srcdir}/certs/server-cert.pem" ${ACMEDIR}/default-cert.pem ||
+	die "expected the certificate of the default virtual host to be left alone"
+stop_server
+stop_mock
+
+echo "Checking that incomplete ACME settings are refused... "
+URL="acme-url = https://${MOCKADDRESS}:${MOCKPORT}/dir"
+refused() {
+	what=$1
+	shift
+	acme_config "$@"
+	timeout 10 ${SERV} -d 1 -p ${PIDFILE} -f -c ${CONFIG} >/dev/null 2>&1
+	ret=$?
+	rm -f ${CONFIG} ${PIDFILE}
+	if test ${ret} = 0 || test ${ret} = 124; then
+		die "expected the server to refuse to start ${what}, it exited with ${ret}"
+	fi
+}
+refused "without acme-terms-agreed" "${URL}" \
+	"acme-requested-domain = ${DOMAIN}" "acme-state-dir = ${STATE}"
+refused "with acme-terms-agreed = false" "${URL}" \
+	"acme-terms-agreed = false" \
+	"acme-requested-domain = ${DOMAIN}" "acme-state-dir = ${STATE}"
+refused "with an http:// acme-url" \
+	"acme-url = http://${MOCKADDRESS}:${MOCKPORT}/dir" \
+	"acme-terms-agreed = true" \
+	"acme-requested-domain = ${DOMAIN}" "acme-state-dir = ${STATE}"
+refused "without acme-requested-domain" "${URL}" \
+	"acme-terms-agreed = true" "acme-state-dir = ${STATE}"
+refused "without acme-state-dir" "${URL}" \
+	"acme-terms-agreed = true" "acme-requested-domain = ${DOMAIN}"
+refused "with acme-requested-domain but no acme-url" \
+	"acme-requested-domain = ${DOMAIN}" "acme-state-dir = ${STATE}"
+refused "with an acme-requested-domain that is not a host name" "${URL}" \
+	"acme-terms-agreed = true" \
+	"acme-requested-domain = ../${DOMAIN}" "acme-state-dir = ${STATE}"
+
+exit 0
