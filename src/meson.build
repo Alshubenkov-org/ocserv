@@ -160,6 +160,7 @@ core_sources = files(
   'sup-config/file.c',
   'sup-config/radius.c',
   'tlslib.c',
+  'tlslib-key.c',
   'valid-hostname.c',
   'vasprintf.c',
   'worker-log.c',
