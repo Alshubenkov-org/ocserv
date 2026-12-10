@@ -13,6 +13,7 @@ sources:
   - src/main-user.c
   - src/main-acme.c
   - src/acme-mod.c
+  - src/acme-privs.c
   - src/ocserv-fw-nftables
   - src/ocserv-fw-iptables
   - src/ip-lease.c
@@ -31,7 +32,8 @@ delegates authentication and credential handling to sec-mod entirely (see
 `internal/ipc.md` and `internal/sec-mod.md`). This document covers main's
 own state: listener setup, the fork/worker-spawn sequence, IP lease
 allocation, the ban-score database (`src/main-ban.c`), and the ACME client
-that renews the server certificate (`src/main-acme.c`, `src/acme-mod.c`).
+that renews the server certificate (`src/main-acme.c`, and the program
+`ocserv-acme` that main runs for it: `src/acme-mod.c`, `src/acme-privs.c`).
 
 ## INIT
 
@@ -687,78 +689,95 @@ route validation)
 
 ---
 
-### REQ-MAIN-SEC-009 — The ACME helper is a one-shot child of main that gives up main's descriptors, keys and privileges before it uses the network
+### REQ-MAIN-SEC-009 — The ACME helper is a separate program that main runs once per request, and that gives up main's privileges before it uses the network
 
 **Requirement:** When ocserv is built with ACME support (`SUPPORT_ACME`)
-and a certificate is due (REQ-MAIN-CFG-002), main MUST obtain it in a
-forked child (`acme_spawn()`), never in its own event loop, so that a slow
-or hostile certificate authority cannot stall the server. The child is
-given one end of a socket pair to main (REQ-IPC-100). Before it contacts
-the authority the child MUST: reset its signal mask to `sig_default_set`;
-call `clear_lists(s)`; zero `s->hmac_key` and `s->sso_key` with
-`safe_memset()`; close every descriptor other than standard error and
-the socket to main, and open `/dev/null` as its standard input and output,
-which main closes at start and may have reused (`acme_close_fds()`), so
-that it keeps no listener, sec-mod or worker descriptor of main; read the
-files it needs (REQ-MAIN-SEC-010); and then drop to `run-as-group` and
-`run-as-user` as a worker does, set `RLIMIT_NPROC` to zero, make itself
-undumpable unless the server was started with `--traceable`, and confine
-its system calls (REQ-MAIN-SEC-013) (`acme_drop_privileges()`). A failure
-to change the group or the user MUST end the child. Since the child cannot create a thread after that, it
-MUST look up the addresses of the authority's hosts itself and hand them
-to libcurl (`acme_resolve()`). The child MUST terminate with its parent
-(`kill_on_parent_kill(SIGTERM)`) and after at most `ACME_HELPER_TIMEOUT`
-seconds (`alarm()`); main MUST kill a child that is still running
-`ACME_KILL_DELAY` seconds after it was started.
+and a certificate is due (REQ-MAIN-CFG-002), main MUST obtain it by
+running the program `ocserv-acme` in a child (`acme_spawn()`: `fork()`,
+then `execv()` of the file next to ocserv's own, as for `ocserv-worker`),
+never in its own event loop, so that a slow or hostile certificate
+authority cannot stall the server and the code that talks to it — libcurl
+and jansson included — is not part of main. The helper MUST NOT read the
+server's configuration or any file main keeps: what it needs it is told
+in one message (REQ-IPC-103). Before the `execv()` the child MUST reset
+its signal mask to `sig_default_set` and close what main keeps open
+across an exec for its workers — `clear_lists(s)`, `top_fd`, the sec-mod
+descriptors and the configuration snapshot (`snapshot_terminate()`) — and
+MUST leave the helper only the socket to main as its standard input,
+`/dev/null` as its standard output (main closes both at start and may
+have reused the numbers) and main's standard error
+(`acme_exec_helper()`). The helper MUST refuse to run when its standard
+input is not a socket. Before it contacts the authority the helper MUST
+drop to `run-as-group` and `run-as-user` as a worker does, set
+`RLIMIT_NPROC` to zero, make itself undumpable unless the server was
+started with `--traceable`, and confine its system calls
+(REQ-MAIN-SEC-013) (`acme_drop_privileges()`); it does so before it uses
+the keys main sent it. A failure to change the group or the user MUST end
+the helper. Since the helper cannot
+create a thread after that, it MUST look up the addresses of the
+authority's hosts itself and hand them to libcurl (`acme_resolve()`). The
+helper MUST terminate with its parent (`kill_on_parent_kill(SIGTERM)`)
+and after at most `ACME_HELPER_TIMEOUT` seconds (`alarm()`); main MUST
+kill a helper that is still running `ACME_KILL_DELAY` seconds after it
+was started.
 **Strength:** MUST
 **Status:** DERIVED
-**Source:** src/main-acme.c `acme_spawn()`, `acme_kill_watcher_cb()`;
-src/acme-mod.c `acme_mod_run()`, `acme_close_fds()`,
-`acme_drop_privileges()`, `acme_resolve()`
+**Source:** src/main-acme.c `acme_spawn()`, `acme_exec_helper()`,
+`acme_kill_watcher_cb()`; src/acme-mod.c `main()`, `acme_run()`,
+`acme_drop_privileges()`, `acme_resolve()`; src/meson.build
+(`ocserv-acme`)
 **Acceptance:** tests/test-acme — positive, local: the server keeps
 accepting TLS connections while the helper runs (the authority validates
 on the server's own port during the order); where nss_wrapper is
 available the authority is reached by a host name, which the helper
 resolves after `RLIMIT_NPROC` is zero (libcurl's own lookup fails there).
+Negative, local: `ocserv-acme` started by hand, without a socket as its
+standard input, exits with failure and says that it is part of ocserv.
 [SEC] negative, local — `[OPEN]`: inspect `/proc/<helper pid>/status` and
 `/proc/<helper pid>/fd` of a server started as root for the uid, the gid
-and the open descriptors; not automated, as the tests run without root.
-**Links:** REQ-MAIN-INIT-001, REQ-MAIN-INIT-002, REQ-MAIN-SEC-001,
-REQ-MAIN-SEC-010, REQ-MAIN-SEC-012, REQ-MAIN-SEC-013, REQ-IPC-100
+and the open descriptors, none of which may be one main holds; not
+automated, as the tests run without root.
+**Links:** REQ-MAIN-INIT-001, REQ-MAIN-SEC-010, REQ-MAIN-SEC-012,
+REQ-MAIN-SEC-013, REQ-IPC-100, REQ-IPC-103, REQ-OCCTL-SEC-004
 
 ### REQ-MAIN-SEC-010 — The server's private key signs for ACME inside sec-mod; the helper holds only the account key
 
-**Requirement:** The ACME helper MUST NOT load the vhost's `server-key`.
-The signatures that need it — on the certificate request sent to the
-authority (`acme_csr()`) and on the tls-alpn-01 challenge certificate
-(`acme_set_challenge()`) — MUST be made through sec-mod's signing socket
-with the proxy key of `tls_secmod_privkey_init()`, the same path a worker
-uses for its TLS handshakes (REQ-WORKER-SEC-001), so that keys held in
-PKCS #11 or a TPM work unchanged and a compromised helper gains no key
-material of the server. Sec-mod is given nothing that comes from the
-authority other than these requests to sign. The only private key the
-helper holds is the ACME account key, `<acme-state-dir>/account.key`,
-which it MUST create with mode 0600 when missing and reuse afterwards, so
-that the server keeps one account with the authority; it reads or creates
-that key, and reads the vhost's `server-cert`, before it drops its
-privileges (REQ-MAIN-SEC-009). When `acme-state-dir` is missing main MUST
-create it with mode 0700 before it starts the helper, together with any
-missing directory above it (`acme_make_state_dir()`). The helper MUST
-verify the self-signature of the request before it sends it
+**Requirement:** The ACME helper MUST NOT be given the vhost's
+`server-key`. The signatures that need it — on the certificate request
+sent to the authority (`acme_csr()`) and on the tls-alpn-01 challenge
+certificate (`acme_set_challenge()`) — MUST be made through sec-mod's
+signing socket with the proxy key of `tls_secmod_privkey_init()`, the
+same path a worker uses for its TLS handshakes (REQ-WORKER-SEC-001), so
+that keys held in PKCS #11 or a TPM work unchanged and a compromised
+helper gains no key material of the server. Sec-mod is given nothing that
+comes from the authority other than these requests to sign. The only
+private key the helper holds is the ACME account key,
+`<acme-state-dir>/account.key`. Main MUST read that key, or create it
+with mode 0600 when it is missing, so that the server keeps one account
+with the authority (`acme_load_account_key()`), and MUST send it to the
+helper together with the public key of the certificate the vhost has now
+(`acme_server_pubkey()`), since the helper reads no file of the server
+(REQ-IPC-103). When `acme-state-dir` is missing main MUST create it with
+mode 0700 before it starts the helper, together with any missing
+directory above it (`acme_make_state_dir()`). The helper MUST verify the
+self-signature of the request before it sends it
 (`gnutls_x509_crq_verify()`), which also detects a `server-key` that does
 not belong to `server-cert`.
 **Strength:** MUST
 **Status:** DERIVED
-**Source:** src/main-acme.c `acme_make_state_dir()`; src/acme-mod.c
-`acme_load_account_key()`, `acme_load_server_key()`, `acme_csr()`,
-`acme_set_challenge()`; src/tlslib.c `tls_secmod_privkey_init()`
+**Source:** src/main-acme.c `acme_make_state_dir()`,
+`acme_load_account_key()`, `acme_server_pubkey()`,
+`acme_send_startup()`; src/acme-mod.c `acme_import_account_key()`,
+`acme_import_server_key()`, `acme_csr()`, `acme_set_challenge()`;
+src/tlslib-key.c `tls_secmod_privkey_init()`
 **Acceptance:** tests/test-acme — positive, local: the authority verifies
 the request's self-signature and the challenge certificate, both made
 with the server's key, before it issues; the state directory, configured
 two levels below an existing directory, is created with mode 700;
 `account.key` has mode 600 and a renewal reports `account-found`, with a
 single `account-created` over the run.
-**Links:** REQ-WORKER-SEC-001, REQ-IPC-050, REQ-IPC-051, REQ-MAIN-SEC-009
+**Links:** REQ-WORKER-SEC-001, REQ-IPC-050, REQ-IPC-051, REQ-IPC-103,
+REQ-MAIN-SEC-009
 
 ### REQ-MAIN-SEC-011 — An issued certificate is installed by main, only if it is usable for the vhost, and replaces `server-cert` atomically
 
@@ -821,8 +840,9 @@ key; not automated, as it needs a modified helper.
 
 **Requirement:** When `isolate-workers` is set and ocserv is built with
 libseccomp, the ACME helper MUST load a seccomp filter after it has
-dropped its privileges and before it contacts the authority
-(`acme_disable_system_calls()`), as a worker does (REQ-GEN-SEC-002).
+dropped its privileges and before it contacts the authority or parses
+the keys main sent it (`acme_disable_system_calls()`), as a worker does
+(REQ-GEN-SEC-002).
 The filter MUST allow what the helper does from then on — resolving
 names, HTTPS to the authority, the messages to main and sec-mod, logging
 — and MUST NOT allow it to start or signal a process, to trace one, to

@@ -16,6 +16,7 @@ sources:
   - src/worker-oidc.c
   - src/main-acme.c
   - src/acme-mod.c
+  - src/tlslib-key.c
   - src/auth/openidconnect.c
   - src/tlslib.c
   - doc/design.md#ipc-communication
@@ -435,7 +436,7 @@ to sec-mod and return its response — they MUST NOT hold or derive key
 material locally.
 **Strength:** MUST NOT
 **Status:** DERIVED
-**Source:** src/tlslib.c:793-832 (`key_cb_*_func` -> `key_cb_common_func` ->
+**Source:** src/tlslib-key.c (`key_cb_*_func` -> `key_cb_common_func` ->
 `CMD_SEC_*`); src/sec-mod.c:219-338 (sec-mod performs
 `gnutls_privkey_sign_data`/`sign_hash`/`decrypt_data2` using
 `vhost->key[i]`)
@@ -761,13 +762,13 @@ REQ-MAIN-INIT-006
 
 ---
 
-## ACME_CHALLENGE / ACME_CERT (ACME helper <-> main)
+## ACME_STARTUP / ACME_CHALLENGE / ACME_CERT (ACME helper <-> main)
 
-The ACME helper (REQ-MAIN-SEC-009) is a child of main that talks to the
-certificate authority without privileges. It reaches main over a socket
-pair of its own, on which only these messages travel. Main does not trust
-what arrives there: the helper may be under the control of the authority
-it talked to.
+The ACME helper (REQ-MAIN-SEC-009) is a program that main runs and that
+talks to the certificate authority without privileges. It reaches main
+over a socket pair of its own, its standard input, on which only these
+messages travel. Main does not trust what arrives there: the helper may
+be under the control of the authority it talked to.
 
 ### REQ-IPC-100 — Each ACME request always elicits ACME_REPLY
 
@@ -820,6 +821,33 @@ its socket closed, so that it can hold up main's event loop at most once.
 **Acceptance:** `[OPEN]` — negative, local: needs a modified helper; not
 automated.
 **Links:** REQ-IPC-001, REQ-IPC-002, REQ-MAIN-SEC-009
+
+### REQ-IPC-103 — The helper is told what to obtain in one ACME_STARTUP, and reads nothing else of the server
+
+**Requirement:** Main MUST send exactly one `ACME_STARTUP` to a helper,
+before the helper runs (`acme_send_startup()`), and nothing else but
+`ACME_REPLY`. The message carries what the helper needs and cannot, or
+may not, find out for itself: the `acme-url`, `acme-requested-domain`,
+`acme-contact` and `acme-ca-file` of the vhost and its name; the account
+key and the public key of the vhost's certificate (REQ-MAIN-SEC-010);
+the path of sec-mod's socket; `run-as-user` and `run-as-group`;
+whether workers are isolated and whether the server is traceable
+(REQ-MAIN-SEC-009, REQ-MAIN-SEC-013); and where the server logs, at
+which level. It MUST NOT carry the server's private key or any secret of
+main other than the account key. The helper MUST exit with failure when
+no `ACME_STARTUP` arrives within `ACME_MAIN_TIMEOUT` seconds, and MUST
+NOT read the configuration file, its snapshot, `server-cert` or
+`acme-state-dir`.
+**Strength:** MUST
+**Status:** DERIVED
+**Source:** src/ipc.proto (`acme_startup_msg`); src/main-acme.c
+(`acme_send_startup`); src/acme-mod.c (`main`)
+**Acceptance:** tests/test-acme — positive, local: every scenario that
+obtains a certificate does so from what the message carries, as the
+helper is given no argument and reads no configuration. Negative, local:
+`ocserv-acme` started without a socket as its standard input exits with
+failure.
+**Links:** REQ-IPC-001, REQ-MAIN-SEC-009, REQ-MAIN-SEC-010
 
 ---
 

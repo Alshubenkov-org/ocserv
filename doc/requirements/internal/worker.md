@@ -12,6 +12,7 @@ sources:
   - src/worker-misc.c
   - src/isolate.c
   - src/tlslib.c
+  - src/tlslib-key.c
   - src/acme-challenge.c
   - src/worker.h
   - doc/design.md#the-worker-processes
@@ -374,7 +375,9 @@ worker's TLS credentials holds no exploitable key material, only `cdata`
 (vhost name, key index, socket address).
 **Strength:** MUST
 **Status:** DERIVED
-**Source:** src/tlslib.c:793-836, src/tlslib.c:893-930; REQ-IPC-050
+**Source:** src/tlslib-key.c (`key_cb_*_func`,
+`tls_secmod_privkey_init()`), src/tlslib.c (`load_cert_files()`);
+REQ-IPC-050
 **Acceptance:** [SEC] negative, local — after worker startup (post
 `drop_privileges`+seccomp), search the worker's heap/memory for the PEM
 private key's byte pattern (e.g. via a debug build that logs the key,

@@ -42,7 +42,7 @@ the file.
 | `internal/config.md` | `REQ-CONFIG-` | all (cross-process) | `src/config.c`, `src/config-ports.c`, `src/config-kkdcp.c`, `src/subconfig.c`, `src/sup-config/file.c`, `src/cfg.proto`, `src/vpn.h`, `src/vhost.h`, `doc/sample.config`, `tests/check-config-scope.py`, `tests/config-inherit.c` |
 | `internal/sec-mod.md` | `REQ-SECMOD-` | sec-mod | `src/sec-mod*.c`, `src/sec-mod-auth.h`, `src/auth/*`, `src/acct/*` |
 | `internal/authentication.md` | `REQ-AUTH-` | sec-mod (primary), worker, main | `src/sec-mod-auth.{c,h}`, `src/auth/*`, `src/acct/*`, `src/config.c`, `src/subconfig.c`, `src/worker-auth.c`, `doc/sample.config` |
-| `internal/main.md` | `REQ-MAIN-` | main | `src/main.c`, `src/main-*.c`, `src/acme-mod.c`, `src/acme-privs.c` |
+| `internal/main.md` | `REQ-MAIN-` | main | `src/main.c`, `src/main-*.c`, `src/acme-mod.c`, `src/acme-privs.c` (the `ocserv-acme` program main runs) |
 | `internal/worker.md` | `REQ-WORKER-` | worker | `src/worker.c`, `src/worker-*.c` |
 | `internal/occtl.md` | `REQ-OCCTL-` | occtl, main (ctl socket) | `src/occtl/*`, `src/main-ctl-unix.c`, `src/ctl.proto`, `doc/occtl.8.md` |
 | `contrib/run-test-suite.md` | `REQ-VNG-` | n/a (developer tooling) | `contrib/run-test-suite-vng.sh`, `tests/meson.build`, `tests/kerberos` |
