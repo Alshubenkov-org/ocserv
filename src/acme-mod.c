@@ -1000,9 +1000,9 @@ static int acme_order(acme_st *ctx, const char *csr)
 
 	ids = json_array();
 	for (i = 0; ids != NULL && i < ctx->cfg->n_domain; i++)
-		json_array_append_new(ids, json_pack("{s:s, s:s}", "type",
-						     "dns", "value",
-						     ctx->cfg->domain[i]));
+		json_array_append_new(ids,
+				      json_pack("{s:s, s:s}", "type", "dns",
+						"value", ctx->cfg->domain[i]));
 	req = json_pack("{s:o}", "identifiers", ids);
 	payload = acme_json_dump(ctx, req);
 	if (payload == NULL)
