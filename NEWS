@@ -1,4 +1,7 @@
 * Version 1.6.2 (unreleased)
+- Added a 64-byte-aligned 16-slot DTLS RX/TX batching ring backed by Linux
+  recvmmsg()/sendmmsg() with portable recv()/send() fallbacks, reducing
+  per-packet syscall overhead on active DTLS tunnels.
 - LZS compression no longer clears a 128KiB table for every packet, which
   took longer than compressing a small packet. Its output is unchanged.
 

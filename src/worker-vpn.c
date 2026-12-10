@@ -67,6 +67,7 @@ static inline void worker_exit(int status)
 #include <math.h>
 #include <ev.h>
 #include "worker-tun.h"
+#include "worker-dtls-batch.h"
 
 #if defined(__linux__) && !defined(IPV6_PATHMTU)
 #define IPV6_PATHMTU 61
@@ -192,7 +193,7 @@ inline static ssize_t dtls_pull_buffer_non_empty(gnutls_transport_ptr_t ptr)
 {
 	dtls_transport_ptr *p = ptr;
 
-	if (p->msg)
+	if (p->msg || dtls_rx_batch_pending(p->batch) > 0)
 		return 1;
 	return 0;
 }
@@ -214,6 +215,8 @@ static ssize_t dtls_pull(gnutls_transport_ptr_t ptr, void *data, size_t size)
 		p->msg = NULL;
 		return need;
 	}
+	if (p->batch != NULL)
+		return dtls_rx_batch_pop(p->batch, p->fd, data, size);
 	return recv(p->fd, data, size, 0);
 }
 #endif
@@ -245,6 +248,8 @@ static ssize_t dtls_push(gnutls_transport_ptr_t ptr, const void *data,
 {
 	dtls_transport_ptr *p = ptr;
 
+	if (p->batch != NULL)
+		return dtls_tx_batch_enqueue(p->batch, p->fd, data, size);
 	return send(p->fd, data, size, 0);
 }
 
@@ -467,6 +472,14 @@ static int setup_dtls_connection(struct worker_st *ws, struct dtls_st *dtls)
 
 	if (dtls->dtls_session != NULL) {
 		gnutls_deinit(dtls->dtls_session);
+	}
+
+	if (dtls->dtls_tptr.batch == NULL) {
+		dtls->dtls_tptr.batch = talloc_zero(ws, struct dtls_batch_st);
+		if (dtls->dtls_tptr.batch != NULL)
+			dtls_batch_init(dtls->dtls_tptr.batch);
+	} else {
+		dtls_batch_reset(dtls->dtls_tptr.batch);
 	}
 
 	dtls->dtls_session = session;
@@ -1679,6 +1692,7 @@ static void dtls_stop(struct dtls_st *dtls)
 		udp_fd_msg__free_unpacked(dtls->dtls_tptr.msg, NULL);
 		dtls->dtls_tptr.msg = NULL;
 	}
+	dtls_batch_reset(dtls->dtls_tptr.batch);
 }
 
 /* Main forwards a new socket for an established session when the client's
@@ -3215,6 +3229,7 @@ static void tun_watcher_cb(EV_P_ ev_io *w, int revents)
 {
 	struct timespec tnow;
 	struct worker_st *ws = ev_userdata(loop);
+	struct dtls_st *dtls_tx = NULL;
 	int ret, i;
 
 	gettime(&tnow);
@@ -3222,6 +3237,8 @@ static void tun_watcher_cb(EV_P_ ev_io *w, int revents)
 	for (i = 0; i < READ_BURST_MAX; i++) {
 		ret = tun_mainloop(ws, &tnow);
 		if (ret < 0) {
+			if (dtls_tx != NULL)
+				dtls_batch_reset(dtls_tx->dtls_tptr.batch);
 			oclog(ws, LOG_DEBUG, "tun_mainloop failed %d", ret);
 			terminate_reason = REASON_ERROR;
 			cstp_send_terminate(ws);
@@ -3229,6 +3246,27 @@ static void tun_watcher_cb(EV_P_ ev_io *w, int revents)
 		} else if (ret == 0) {
 			break;
 		}
+
+		/* Send the first packet immediately so single-packet traffic
+		 * incurs zero batching delay and preserves immediate CSTP
+		 * fallback on DTLS send error (REQ-WORKER-NET-009). Batch
+		 * remaining packets of a multi-packet TUN burst via sendmmsg. */
+		if (i == 0 && DTLS_ACTIVE(ws)->udp_state == UP_ACTIVE &&
+		    DTLS_ACTIVE(ws)->dtls_tptr.batch != NULL) {
+			dtls_tx = DTLS_ACTIVE(ws);
+			dtls_tx_batch_begin(dtls_tx->dtls_tptr.batch);
+		}
+	}
+
+	if (dtls_tx != NULL && dtls_tx->udp_state == UP_ACTIVE &&
+	    dtls_tx->dtls_tptr.fd != -1) {
+		if (dtls_tx_batch_flush(dtls_tx->dtls_tptr.batch,
+					dtls_tx->dtls_tptr.fd) < 0 &&
+		    errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+			dtls_fail(ws, dtls_tx, "send", GNUTLS_E_PUSH_ERROR);
+		}
+	} else if (dtls_tx != NULL) {
+		dtls_batch_reset(dtls_tx->dtls_tptr.batch);
 	}
 }
 
@@ -3263,6 +3301,10 @@ static void dtls_watcher_cb(EV_P_ ev_io *w, int revents)
 		if (ret == 0 || ws->tun_pending != NULL)
 			break;
 	}
+
+	if (ws->tun_pending == NULL && dtls->udp_state > UP_WAIT_FD &&
+	    dtls_rx_batch_pending(dtls->dtls_tptr.batch) > 0)
+		ev_feed_event(loop, &dtls->io, EV_READ);
 }
 
 static void tun_write_watcher_cb(EV_P_ ev_io *w, int revents)
@@ -3295,8 +3337,15 @@ static void tun_write_watcher_cb(EV_P_ ev_io *w, int revents)
 	ws->tun_pending_len = 0;
 
 	ev_io_start(EV_A_ & tls_watcher);
-	if (DTLS_ACTIVE(ws)->udp_state > UP_WAIT_FD)
+	if (DTLS_ACTIVE(ws)->udp_state > UP_WAIT_FD) {
 		ev_io_start(EV_A_ & DTLS_ACTIVE(ws)->io);
+		if (DTLS_ACTIVE(ws)->dtls_session != NULL &&
+		    (gnutls_record_check_pending(
+			     DTLS_ACTIVE(ws)->dtls_session) ||
+		     dtls_rx_batch_pending(DTLS_ACTIVE(ws)->dtls_tptr.batch) >
+			     0))
+			ev_feed_event(EV_A_ & DTLS_ACTIVE(ws)->io, EV_READ);
+	}
 	ev_io_stop(EV_A_ w);
 }
 
@@ -3310,7 +3359,8 @@ static void term_sig_watcher_cb(struct ev_loop *loop, ev_signal *w, int revents)
 static void invoke_dtls_if_needed(struct dtls_st *dtls)
 {
 	if ((dtls->udp_state > UP_WAIT_FD) && (dtls->dtls_session != NULL) &&
-	    (gnutls_record_check_pending(dtls->dtls_session))) {
+	    (gnutls_record_check_pending(dtls->dtls_session) ||
+	     dtls_rx_batch_pending(dtls->dtls_tptr.batch) > 0)) {
 		ev_invoke(worker_loop, &dtls->io, EV_READ);
 	}
 }

@@ -275,6 +275,7 @@ worker_sources = core_sources + [http_heads_c] + files(
   'worker-proxyproto.c',
   'worker-resume.c',
   'worker-vpn.c',
+  'worker-dtls-batch.c',
   'worker-svc.c',
   'worker-tun.c',
   'isolate.c',

@@ -52,6 +52,7 @@ unit_tests = {
   'sec-mod-instance': {'src': ['sec-mod-instance.c'], 'args': [], 'timeout': 30},
   'lzs-diff':       {'src': ['lzs-diff.c', 'lzs-ref.c', '../src/lzs.c'], 'args': [], 'timeout': 300},
   'lzs-order':      {'src': ['lzs-order.c', '../src/lzs.c'], 'args': [], 'timeout': 30},
+  'dtls-batch':     {'src': ['dtls-batch.c', '../src/worker-dtls-batch.c'], 'args': [], 'timeout': 30},
 }
 
 foreach name, cfg : unit_tests

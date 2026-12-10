@@ -197,10 +197,13 @@ struct http_req_st {
 	unsigned int authorization_size;
 };
 
+struct dtls_batch_st;
+
 typedef struct dtls_transport_ptr {
 	int fd;
 	UdpFdMsg *msg; /* holds the data of the first client hello */
 	int consumed;
+	struct dtls_batch_st *batch;
 #if defined(CAPTURE_LATENCY_SUPPORT)
 	struct timespec rx_time;
 #endif
