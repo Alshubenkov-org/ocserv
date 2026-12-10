@@ -7,7 +7,8 @@
   certificate, e.g., from Let's Encrypt, answering the tls-alpn-01
   challenge (RFC 8737) on the server's own TLS port. The server key is
   kept and stays in the security module; see the acme-* options in the
-  configuration file.
+  configuration file. The client is a separate program, ocserv-acme,
+  that is installed next to ocserv and run by it.
 
 
 * Version 1.6.1 (released 2026-12-05)

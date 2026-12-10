@@ -184,12 +184,13 @@ The names are validated with the tls-alpn-01 challenge (RFC 8737), which ocserv
 answers itself: the certificate authority connects to port 443 of every
 `acme-requested-domain`, and that port has to reach the `tcp-port` of ocserv.
 No other port, web server or DNS access is needed. The request is made by a
-short-lived process started by the main server. That process runs as
+separate program, `ocserv-acme`, which is installed next to `ocserv` and run by
+the main server for the time of a request. That program runs as
 `run-as-user`, with `isolate-workers` under a system call filter of its own,
-and stores nothing: it hands the certificate to the main server,
-which checks that it is for the server key and the requested names before it
-replaces `server-cert`. The server key signs the certificate request within the
-security module and is not available to that process.
+reads no file of the server and stores nothing: it hands the certificate to the
+main server, which checks that it is for the server key and the requested names
+before it replaces `server-cert`. The server key signs the certificate request
+within the security module and is not available to that program.
 
 ## AUTHENTICATION
 Users can be authenticated in multiple ways, which are explained in the following

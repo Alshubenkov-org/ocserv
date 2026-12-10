@@ -18,17 +18,18 @@
  */
 
 /* The part of the ACME client that runs in the main process. It decides
- * when the certificate of a vhost is due, starts the helper for it (see
- * acme-mod.c) and stores what the helper obtains. The helper talks to the
- * certificate authority without privileges; main trusts neither the
- * authority nor, once it has talked to it, the helper, so what the helper
- * sends is checked here before it is written.
+ * when the certificate of a vhost is due, runs the helper for it (the
+ * program ocserv-acme, see acme-mod.c) and stores what the helper obtains.
+ * The helper talks to the certificate authority without privileges; main
+ * trusts neither the authority nor, once it has talked to it, the helper,
+ * so what the helper sends is checked here before it is written.
  */
 
 #include <config.h>
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -46,12 +47,13 @@
 #include <gnutls/x509.h>
 
 #include "acme.h"
+#include "ccan/htable/htable.h"
 #include "common/common.h"
+#include "common/snapshot.h"
 #include "common/system.h"
 #include "gnulib/cloexec.h"
 #include "ipc.pb-c.h"
 #include "main.h"
-#include "setproctitle.h"
 #include "tlslib.h"
 #include "vhost.h"
 #include "vpn.h"
@@ -78,6 +80,8 @@ typedef struct acme_vhost_st {
 	unsigned int failures;
 } acme_vhost_st;
 
+extern struct snapshot_t *config_snapshot;
+
 static struct list_head acme_vhosts;
 static struct ev_loop *acme_loop;
 static ev_timer acme_start_watcher;
@@ -95,8 +99,12 @@ static ev_timer acme_kill_watcher;
 #define acme_mlog(s, vhost, prio, fmt, ...) \
 	mslog(s, NULL, prio, "%sacme: " fmt, PREFIX_VHOST(vhost), ##__VA_ARGS__)
 
-int acme_write_file(const char *file, const void *data, size_t size,
-		    mode_t mode, const struct stat *like)
+/* Replaces file with data through a temporary file, so that a reader sees
+ * either the old or the new contents. When like is set the new file takes
+ * its mode and owner. Returns -1, with errno set, on failure.
+ */
+static int acme_write_file(const char *file, const void *data, size_t size,
+			   mode_t mode, const struct stat *like)
 {
 	int fd = -1, ret = -1, e;
 	char *tmp;
@@ -588,9 +596,229 @@ static void acme_child_watcher_cb(struct ev_loop *loop, ev_child *w,
 	acme_check(s);
 }
 
+/* The account key is an ECDSA P-256 key kept in acme-state-dir, and is
+ * created on first use. The helper is sent it in PEM.
+ */
+static int acme_load_account_key(main_server_st *s, vhost_cfg_st *vhost,
+				 gnutls_datum_t *pem)
+{
+	gnutls_datum_t data = { NULL, 0 };
+	gnutls_x509_privkey_t xkey = NULL;
+	bool created = false;
+	int ret = -1, gret;
+	char *file;
+
+	file = talloc_asprintf(s, "%s/account.key",
+			       vhost->static_config.acme_state_dir);
+	if (file == NULL)
+		return -1;
+
+	gret = gnutls_x509_privkey_init(&xkey);
+	if (gret >= 0 && access(file, F_OK) == 0) {
+		gret = gnutls_load_file(file, &data);
+		if (gret >= 0)
+			gret = gnutls_x509_privkey_import2(
+				xkey, &data, GNUTLS_X509_FMT_PEM, NULL, 0);
+	} else if (gret >= 0) {
+		gret = gnutls_x509_privkey_generate(
+			xkey, GNUTLS_PK_ECDSA,
+			GNUTLS_CURVE_TO_BITS(GNUTLS_ECC_CURVE_SECP256R1), 0);
+		created = true;
+	}
+	if (gret >= 0)
+		gret = gnutls_x509_privkey_export2_pkcs8(
+			xkey, GNUTLS_X509_FMT_PEM, NULL, GNUTLS_PKCS_PLAIN,
+			pem);
+	if (gret < 0) {
+		acme_mlog(s, vhost, LOG_ERR,
+			  "cannot use the account key %s: %s", file,
+			  gnutls_strerror(gret));
+		goto cleanup;
+	}
+
+	if (created &&
+	    acme_write_file(file, pem->data, pem->size, 0600, NULL) < 0) {
+		acme_mlog(s, vhost, LOG_ERR, "cannot write %s: %s", file,
+			  strerror(errno));
+		goto cleanup;
+	}
+	ret = 0;
+
+cleanup:
+	if (xkey != NULL)
+		gnutls_x509_privkey_deinit(xkey);
+	gnutls_free(data.data);
+	talloc_free(file);
+	return ret;
+}
+
+/* The public key, in DER, of the certificate the vhost has now. The new
+ * certificate is for the same key, which only sec-mod holds.
+ */
+static int acme_server_pubkey(main_server_st *s, vhost_cfg_st *vhost,
+			      gnutls_datum_t *der)
+{
+	const char *file = vhost->static_config.cert[0];
+	uint8_t id[ACME_KEY_ID_SIZE];
+	size_t id_size = sizeof(id);
+	gnutls_datum_t data = { NULL, 0 };
+	gnutls_x509_crt_t crt = NULL;
+	gnutls_pubkey_t pubkey = NULL;
+	int ret;
+
+	ret = gnutls_load_file(file, &data);
+	if (ret >= 0)
+		ret = acme_import(s, &data, &crt, id, &id_size);
+	gnutls_free(data.data);
+	if (ret >= 0)
+		ret = gnutls_pubkey_init(&pubkey);
+	if (ret >= 0)
+		ret = gnutls_pubkey_import_x509(pubkey, crt, 0);
+	if (ret >= 0)
+		ret = gnutls_pubkey_export2(pubkey, GNUTLS_X509_FMT_DER, der);
+	if (ret < 0)
+		acme_mlog(s, vhost, LOG_ERR,
+			  "cannot use the certificate in %s: %s", file,
+			  gnutls_strerror(ret));
+
+	if (pubkey != NULL)
+		gnutls_pubkey_deinit(pubkey);
+	if (crt != NULL)
+		gnutls_x509_crt_deinit(crt);
+	return ret;
+}
+
+/* Tells the helper what to obtain. The helper reads no configuration and
+ * no file of the server: what needs main's privileges is read here.
+ */
+static int acme_send_startup(main_server_st *s, vhost_cfg_st *vhost, int fd)
+{
+	struct static_cfg_st *sc = &vhost->static_config;
+	struct static_cfg_st *gc = GETSCONFIG(s);
+	AcmeStartupMsg msg = ACME_STARTUP_MSG__INIT;
+	gnutls_datum_t key = { NULL, 0 }, pubkey = { NULL, 0 };
+	int ret = -1;
+
+	if (acme_load_account_key(s, vhost, &key) < 0 ||
+	    acme_server_pubkey(s, vhost, &pubkey) < 0)
+		goto cleanup;
+
+	msg.url = sc->acme_url;
+	msg.n_domain = sc->acme_domain_size;
+	msg.domain = sc->acme_domain;
+	msg.contact = sc->acme_contact;
+	msg.ca_file = sc->acme_ca_file;
+	msg.vhost = vhost->name;
+	msg.account_key.data = key.data;
+	msg.account_key.len = key.size;
+	msg.server_pubkey.data = pubkey.data;
+	msg.server_pubkey.len = pubkey.size;
+	msg.secmod_socket = s->sec_mod_instances[0].full_socket_file;
+	if (gc->uid != (uid_t)-1) {
+		msg.has_uid = 1;
+		msg.uid = gc->uid;
+	}
+	if (gc->gid != (gid_t)-1) {
+		msg.has_gid = 1;
+		msg.gid = gc->gid;
+	}
+	if (GETRCONFIG(s)->isolate != 0)
+		msg.isolate = 1;
+	if (gc->pr_dumpable == 1)
+		msg.traceable = 1;
+	msg.log_level = gc->log_level;
+	if (gc->syslog)
+		msg.syslog = 1;
+	if (gc->log_stderr)
+		msg.log_stderr = 1;
+	msg.syslog_facility = gc->syslog_facility;
+
+	ret = send_msg(s, fd, CMD_ACME_STARTUP, &msg,
+		       (pack_size_func)acme_startup_msg__get_packed_size,
+		       (pack_func)acme_startup_msg__pack);
+	if (ret < 0)
+		acme_mlog(s, vhost, LOG_ERR,
+			  "cannot send the startup message to the helper");
+
+cleanup:
+	gnutls_free(key.data);
+	gnutls_free(pubkey.data);
+	return ret;
+}
+
+/* The file ocserv runs from; the helper is installed next to it, as
+ * ocserv-worker is.
+ */
+#if defined(PROC_FS_SUPPORTED)
+static int acme_self_path(char *exe, size_t size)
+{
+	ssize_t len = readlink("/proc/self/exe", exe, size - 1);
+
+	if (len == -1)
+		return -1;
+	exe[len] = 0;
+	return 0;
+}
+#else
+static int acme_self_path(char *exe, size_t size)
+{
+	if (strlcpy(exe, worker_argv[0], size) >= size) {
+		errno = ENAMETOOLONG;
+		return -1;
+	}
+	return 0;
+}
+#endif /* PROC_FS_SUPPORTED */
+
+/* In the child: becomes the helper, which is left the socket to main as
+ * its standard input and nothing else of main. Does not return.
+ */
+static void acme_exec_helper(main_server_st *s, vhost_cfg_st *vhost, int fd)
+{
+	char exe[_POSIX_PATH_MAX], path[_POSIX_PATH_MAX] = PACKAGE "-acme";
+	char *argv[] = { path, NULL };
+	int i, sock;
+
+	/* what main keeps open across an exec, for its workers */
+	clear_lists(s);
+	if (s->top_fd != -1)
+		close(s->top_fd);
+	for (i = 0; i < s->sec_mod_instance_count; i++) {
+		close(s->sec_mod_instances[i].sec_mod_fd);
+		close(s->sec_mod_instances[i].sec_mod_fd_sync);
+	}
+	snapshot_terminate(config_snapshot);
+	kill_on_parent_kill(SIGTERM);
+
+	/* main closes its standard input and output at start, so these
+	 * numbers may be anything it opened since */
+	sock = fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+	if (sock == -1 || dup2(sock, STDIN_FILENO) == -1)
+		goto fail;
+	if (fd != STDIN_FILENO)
+		close(fd);
+	close(STDOUT_FILENO);
+	/* the lowest free number is now that of the standard output */
+	if (open("/dev/null", O_RDWR) != STDOUT_FILENO)
+		goto fail;
+
+	if (acme_self_path(exe, sizeof(exe)) < 0)
+		goto fail;
+	errno = ENAMETOOLONG;
+	if (snprintf(path, sizeof(path), "%s-acme", exe) >= (int)sizeof(path))
+		goto fail;
+
+	execv(path, argv);
+
+fail:
+	acme_mlog(s, vhost, LOG_ERR, "cannot run the helper %s: %s", path,
+		  strerror(errno));
+	exit(EXIT_FAILURE);
+}
+
 static void acme_spawn(main_server_st *s, acme_vhost_st *av)
 {
-	int fds[2], i, ret;
+	int fds[2];
 	pid_t pid;
 
 	if (acme_make_state_dir(s, av->vhost) < 0) {
@@ -602,6 +830,14 @@ static void acme_spawn(main_server_st *s, acme_vhost_st *av)
 	if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == -1) {
 		acme_mlog(s, av->vhost, LOG_ERR, "socketpair failed: %s",
 			  strerror(errno));
+		return;
+	}
+
+	/* the message waits in the socket for the helper to read it */
+	if (acme_send_startup(s, av->vhost, fds[0]) < 0) {
+		close(fds[0]);
+		close(fds[1]);
+		acme_attempt_failed(s, av);
 		return;
 	}
 
@@ -617,24 +853,7 @@ static void acme_spawn(main_server_st *s, acme_vhost_st *av)
 	if (pid == 0) { /* child */
 		sigprocmask(SIG_SETMASK, &sig_default_set, NULL);
 		close(fds[0]);
-		for (i = 0; i < s->sec_mod_instance_count; i++) {
-			close(s->sec_mod_instances[i].sec_mod_fd);
-			close(s->sec_mod_instances[i].sec_mod_fd_sync);
-		}
-		clear_lists(s);
-		if (s->top_fd != -1)
-			close(s->top_fd);
-		/* the helper talks to the network and needs no key of main */
-		safe_memset((uint8_t *)s->hmac_key, 0, sizeof(s->hmac_key));
-		safe_memset((uint8_t *)s->sso_key, 0, sizeof(s->sso_key));
-		kill_on_parent_kill(SIGTERM);
-		setproctitle(PACKAGE "-acme");
-		alarm(ACME_HELPER_TIMEOUT);
-
-		ret = acme_mod_run(s, av->vhost, fds[1]);
-		if (ret != 0)
-			exit(EXIT_FAILURE);
-		exit(EXIT_SUCCESS);
+		acme_exec_helper(s, av->vhost, fds[1]);
 	}
 
 	close(fds[1]);

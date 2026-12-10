@@ -255,14 +255,12 @@ ocserv_sources = core_sources + auth_sources + acct_sources + files(
   'main-limits.c',
 )
 
-ocserv_deps = core_deps
 if acme_enabled
-  ocserv_sources += files('acme-mod.c', 'acme-privs.c', 'main-acme.c')
-  ocserv_deps += [curl_dep, jansson_dep]
+  ocserv_sources += files('main-acme.c')
 endif
 
 executable('ocserv', ocserv_sources,
-  dependencies: ocserv_deps,
+  dependencies: core_deps,
   include_directories: all_inc,
   install: true,
   install_dir: get_option('sbindir'),
@@ -304,6 +302,23 @@ executable('ocserv-worker', worker_sources,
   install: true,
   install_dir: get_option('sbindir'),
 )
+
+# --------------------------------------------------------------------------
+# ocserv-acme
+# --------------------------------------------------------------------------
+
+if acme_enabled
+  executable('ocserv-acme',
+    files('acme-mod.c', 'acme-privs.c', 'tlslib-key.c'),
+    dependencies: [
+      common_dep, ipc_dep, protobuf_dep, gnutls_dep, talloc_dep,
+      seccomp_dep, curl_dep, jansson_dep,
+    ],
+    include_directories: all_inc,
+    install: true,
+    install_dir: get_option('sbindir'),
+  )
+endif
 
 # --------------------------------------------------------------------------
 # ocserv-fw script

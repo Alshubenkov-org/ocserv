@@ -17,30 +17,31 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-/* The helper of the ACME (RFC 8555) client for the server certificate of
- * a vhost.
+/* ocserv-acme: the helper of the ACME (RFC 8555) client for the server
+ * certificate of a vhost.
  *
- * The main process decides when a certificate is due and forks this helper
+ * The main process decides when a certificate is due and runs this program
  * for it (see main-acme.c); the helper talks to the certificate authority
- * and exits. It does so without privileges, and stores nothing: what it
- * obtains is handed to main, which checks and writes it. The helper never
- * holds the server's private key either: the certificate request and the
- * tls-alpn-01 (RFC 8737) challenge certificate are signed by sec-mod, the
- * way a worker has its TLS handshake signed. The challenge is answered by
- * the workers, from the certificate main leaves for them (see
- * acme-challenge.c).
+ * and exits. It is told what to obtain in a message from main, reads no
+ * configuration, and stores nothing: what it obtains is handed to main,
+ * which checks and writes it. Before it uses the network it gives up the
+ * privileges it was started with. The helper never holds the server's
+ * private key either: the certificate request and the tls-alpn-01
+ * (RFC 8737) challenge certificate are signed by sec-mod, the way a worker
+ * has its TLS handshake signed. The challenge is answered by the workers,
+ * from the certificate main leaves for them (see acme-challenge.c).
  */
 
 #include <config.h>
 
 #include <ctype.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <grp.h>
 #include <netdb.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
@@ -63,12 +64,10 @@
 #include "common/common.h"
 #include "common/system.h"
 #include "ipc.pb-c.h"
-#include "main.h"
+#include "log.h"
 #include "tlslib.h"
-#include "vhost.h"
-#include "vpn.h"
 
-/* the helper is forked before sec-mod is known to accept connections */
+/* the helper may be started before sec-mod accepts connections */
 #define ACME_SECMOD_WAIT 30
 /* main answers at once; it is not waited for longer */
 #define ACME_MAIN_TIMEOUT 30
@@ -81,9 +80,10 @@
 #define ACME_BAD_NONCE "urn:ietf:params:acme:error:badNonce"
 
 typedef struct acme_st {
-	main_server_st *s;
-	vhost_cfg_st *vhost;
-	struct static_cfg_st *sc;
+	/* what main asked for */
+	AcmeStartupMsg *cfg;
+	/* names the vhost in the log */
+	const char *tag;
 	/* to main */
 	int fd;
 	CURL *curl;
@@ -95,7 +95,7 @@ typedef struct acme_st {
 	char *thumbprint;
 	char *kid;
 
-	/* the public half comes from the current certificate; the private
+	/* the public half is that of the current certificate; the private
 	 * half stays in sec-mod */
 	gnutls_pubkey_t server_pubkey;
 	gnutls_privkey_t server_key;
@@ -112,9 +112,8 @@ typedef struct acme_st {
 	char *location;
 } acme_st;
 
-#define acme_log(ctx, prio, fmt, ...)               \
-	mslog((ctx)->s, NULL, prio, "%sacme: " fmt, \
-	      PREFIX_VHOST((ctx)->vhost), ##__VA_ARGS__)
+#define acme_log(ctx, prio, fmt, ...) \
+	oc_syslog(prio, "acme%s: " fmt, (ctx)->tag, ##__VA_ARGS__)
 
 static char *acme_b64url(void *pool, const void *data, size_t size)
 {
@@ -190,7 +189,7 @@ static int acme_ask_main(acme_st *ctx, uint8_t cmd, const void *msg,
 }
 
 /* libcurl looks names up in a thread, which this process cannot create
- * once its privileges are dropped. The addresses of the host in url are
+ * once it has confined itself. The addresses of the host in url are
  * looked up here instead, and given to libcurl.
  */
 static int acme_resolve(acme_st *ctx, const char *url)
@@ -369,9 +368,8 @@ static int acme_http(acme_st *ctx, const char *url, const char *post, bool head)
 		res = curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, acme_write_cb);
 	if (res == CURLE_OK)
 		res = curl_easy_setopt(c, CURLOPT_WRITEDATA, ctx);
-	if (res == CURLE_OK && ctx->sc->acme_ca_file != NULL)
-		res = curl_easy_setopt(c, CURLOPT_CAINFO,
-				       ctx->sc->acme_ca_file);
+	if (res == CURLE_OK && ctx->cfg->ca_file != NULL)
+		res = curl_easy_setopt(c, CURLOPT_CAINFO, ctx->cfg->ca_file);
 	if (res == CURLE_OK && ctx->resolve != NULL)
 		res = curl_easy_setopt(c, CURLOPT_RESOLVE, ctx->resolve);
 	if (res == CURLE_OK && post == NULL && head)
@@ -615,49 +613,33 @@ static json_t *acme_wait_status(acme_st *ctx, const char *url,
 	return NULL;
 }
 
-/* The account key is an ECDSA P-256 key kept in acme-state-dir, and is
- * created on first use. Its JWK and RFC 7638 thumbprint are derived here.
+/* The account key is an ECDSA P-256 key that main keeps, and sends in PEM.
+ * Its JWK and RFC 7638 thumbprint are derived here.
  */
-static int acme_load_account_key(acme_st *ctx)
+static int acme_import_account_key(acme_st *ctx)
 {
-	gnutls_datum_t data = { NULL, 0 };
+	gnutls_datum_t pem = { NULL, 0 };
 	gnutls_datum_t x = { NULL, 0 }, y = { NULL, 0 };
 	uint8_t raw[ACME_P256_SIZE], digest[32];
 	gnutls_x509_privkey_t xkey = NULL;
 	gnutls_pubkey_t pubkey = NULL;
 	gnutls_ecc_curve_t curve;
 	const char *reason = "error";
-	char *file, *x64, *y64;
+	char *x64, *y64;
 	int ret = -1, gret;
 
-	file = talloc_asprintf(ctx, "%s/account.key", ctx->sc->acme_state_dir);
-	if (file == NULL)
+	/* the parser is given a terminated string, as with a file */
+	pem.size = ctx->cfg->account_key.len;
+	pem.data = talloc_zero_size(ctx, pem.size + 1);
+	if (pem.data == NULL)
 		return -1;
+	memcpy(pem.data, ctx->cfg->account_key.data, pem.size);
 
 	gret = gnutls_x509_privkey_init(&xkey);
 	if (gret < 0)
 		goto cleanup;
-
-	if (access(file, F_OK) == 0) {
-		gret = gnutls_load_file(file, &data);
-		if (gret >= 0)
-			gret = gnutls_x509_privkey_import2(
-				xkey, &data, GNUTLS_X509_FMT_PEM, NULL, 0);
-	} else {
-		gret = gnutls_x509_privkey_generate(
-			xkey, GNUTLS_PK_ECDSA,
-			GNUTLS_CURVE_TO_BITS(GNUTLS_ECC_CURVE_SECP256R1), 0);
-		if (gret >= 0)
-			gret = gnutls_x509_privkey_export2_pkcs8(
-				xkey, GNUTLS_X509_FMT_PEM, NULL,
-				GNUTLS_PKCS_PLAIN, &data);
-		if (gret >= 0 && acme_write_file(file, data.data, data.size,
-						 0600, NULL) < 0) {
-			acme_log(ctx, LOG_ERR, "cannot write %s: %s", file,
-				 strerror(errno));
-			goto cleanup;
-		}
-	}
+	gret = gnutls_x509_privkey_import2(xkey, &pem, GNUTLS_X509_FMT_PEM,
+					   NULL, 0);
 	if (gret < 0)
 		goto cleanup;
 
@@ -715,45 +697,50 @@ cleanup:
 	if (gret < 0)
 		reason = gnutls_strerror(gret);
 	if (ret < 0)
-		acme_log(ctx, LOG_ERR, "cannot use the account key %s: %s",
-			 file, reason);
+		acme_log(ctx, LOG_ERR, "the account key cannot be used: %s",
+			 reason);
 	if (xkey != NULL)
 		gnutls_x509_privkey_deinit(xkey);
 	if (pubkey != NULL)
 		gnutls_pubkey_deinit(pubkey);
-	gnutls_free(data.data);
 	gnutls_free(x.data);
 	gnutls_free(y.data);
-	talloc_free(file);
+	talloc_free(pem.data);
 	return ret;
 }
 
-/* The new certificate is for the key of the current one: its public half
- * is taken from the certificate file, and signing is done by sec-mod.
+/* The new certificate is for the key of the current one: main sends its
+ * public half, and signing is done by sec-mod.
  */
-static int acme_load_server_key(acme_st *ctx)
+static int acme_import_server_key(acme_st *ctx)
 {
-	gnutls_datum_t data = { NULL, 0 };
-	gnutls_pcert_st *pcert;
-	unsigned int pcert_size;
+	const AcmeStartupMsg *cfg = ctx->cfg;
+	gnutls_pubkey_t pubkey = NULL;
+	gnutls_datum_t der;
 	int ret;
 
-	ret = gnutls_load_file(ctx->sc->cert[0], &data);
-	if (ret >= 0) {
-		ret = tls_import_cert_chain(ctx, &data, &pcert, &pcert_size);
-		gnutls_free(data.data);
-	}
-	if (ret >= 0) {
-		ctx->server_pubkey = pcert[0].pubkey;
-		ret = tls_secmod_privkey_init(
-			ctx, ctx->vhost->name, 0, ctx->server_pubkey,
-			ctx->s->sec_mod_instances[0].full_socket_file,
-			&ctx->server_key);
-	}
-	if (ret < 0)
-		acme_log(ctx, LOG_ERR, "cannot use the certificate in %s: %s",
-			 ctx->sc->cert[0], gnutls_strerror(ret));
+	der.data = cfg->server_pubkey.data;
+	der.size = cfg->server_pubkey.len;
 
+	ret = gnutls_pubkey_init(&pubkey);
+	if (ret < 0)
+		goto fail;
+	ctx->server_pubkey = pubkey;
+
+	ret = gnutls_pubkey_import(pubkey, &der, GNUTLS_X509_FMT_DER);
+	if (ret < 0)
+		goto fail;
+
+	ret = tls_secmod_privkey_init(ctx, cfg->vhost, 0, pubkey,
+				      cfg->secmod_socket, &ctx->server_key);
+	if (ret < 0)
+		goto fail;
+
+	return 0;
+
+fail:
+	acme_log(ctx, LOG_ERR, "the server's key cannot be used: %s",
+		 gnutls_strerror(ret));
 	return ret;
 }
 
@@ -772,10 +759,10 @@ static char *acme_csr(acme_st *ctx)
 	ret = gnutls_x509_crq_init(&crq);
 	if (ret >= 0)
 		ret = gnutls_x509_crq_set_version(crq, 1);
-	for (i = 0; ret >= 0 && i < ctx->sc->acme_domain_size; i++)
+	for (i = 0; ret >= 0 && i < ctx->cfg->n_domain; i++)
 		ret = gnutls_x509_crq_set_subject_alt_name(
-			crq, GNUTLS_SAN_DNSNAME, ctx->sc->acme_domain[i],
-			strlen(ctx->sc->acme_domain[i]), GNUTLS_FSAN_APPEND);
+			crq, GNUTLS_SAN_DNSNAME, ctx->cfg->domain[i],
+			strlen(ctx->cfg->domain[i]), GNUTLS_FSAN_APPEND);
 	if (ret >= 0)
 		ret = gnutls_x509_crq_set_pubkey(crq, ctx->server_pubkey);
 	if (ret >= 0)
@@ -947,10 +934,10 @@ static int acme_authorize(acme_st *ctx, const char *url)
 	}
 
 	/* only names we asked for get a challenge certificate */
-	for (i = 0; i < ctx->sc->acme_domain_size; i++) {
+	for (i = 0; i < ctx->cfg->n_domain; i++) {
 		if (strcmp(type, "dns") == 0 &&
-		    strcasecmp(value, ctx->sc->acme_domain[i]) == 0)
-			domain = ctx->sc->acme_domain[i];
+		    strcasecmp(value, ctx->cfg->domain[i]) == 0)
+			domain = ctx->cfg->domain[i];
 	}
 	if (domain == NULL || strcmp(status, "pending") != 0) {
 		acme_log(ctx, LOG_ERR, "unusable authorization (%s) for %s",
@@ -1012,10 +999,10 @@ static int acme_order(acme_st *ctx, const char *csr)
 	int ret = -1;
 
 	ids = json_array();
-	for (i = 0; ids != NULL && i < ctx->sc->acme_domain_size; i++)
+	for (i = 0; ids != NULL && i < ctx->cfg->n_domain; i++)
 		json_array_append_new(ids, json_pack("{s:s, s:s}", "type",
 						     "dns", "value",
-						     ctx->sc->acme_domain[i]));
+						     ctx->cfg->domain[i]));
 	req = json_pack("{s:o}", "identifiers", ids);
 	payload = acme_json_dump(ctx, req);
 	if (payload == NULL)
@@ -1109,10 +1096,10 @@ static int acme_register(acme_st *ctx)
 	char *payload = NULL;
 	int ret = -1;
 
-	if (acme_http(ctx, ctx->sc->acme_url, NULL, false) < 0)
+	if (acme_http(ctx, ctx->cfg->url, NULL, false) < 0)
 		return -1;
 	if (ctx->status != 200) {
-		acme_log(ctx, LOG_ERR, "%s: HTTP status %ld", ctx->sc->acme_url,
+		acme_log(ctx, LOG_ERR, "%s: HTTP status %ld", ctx->cfg->url,
 			 ctx->status);
 		return -1;
 	}
@@ -1123,7 +1110,7 @@ static int acme_register(acme_st *ctx)
 	if (json_unpack(dir, "{s:s, s:s, s:s}", "newNonce", &nonce,
 			"newAccount", &account, "newOrder", &order) < 0) {
 		acme_log(ctx, LOG_ERR, "%s is not an ACME directory",
-			 ctx->sc->acme_url);
+			 ctx->cfg->url);
 		goto cleanup;
 	}
 	ctx->new_nonce = talloc_strdup(ctx, nonce);
@@ -1134,9 +1121,9 @@ static int acme_register(acme_st *ctx)
 		goto cleanup;
 
 	/* answers with the existing account when the key has one */
-	if (ctx->sc->acme_contact != NULL)
+	if (ctx->cfg->contact != NULL)
 		req = json_pack("{s:b, s:[s]}", "termsOfServiceAgreed", 1,
-				"contact", ctx->sc->acme_contact);
+				"contact", ctx->cfg->contact);
 	else
 		req = json_pack("{s:b}", "termsOfServiceAgreed", 1);
 	payload = acme_json_dump(ctx, req);
@@ -1163,7 +1150,7 @@ cleanup:
  */
 static int acme_check_ca(acme_st *ctx)
 {
-	const char *file = ctx->sc->acme_ca_file;
+	const char *file = ctx->cfg->ca_file;
 
 	if (file == NULL || access(file, R_OK) == 0)
 		return 0;
@@ -1174,74 +1161,28 @@ static int acme_check_ca(acme_st *ctx)
 	return -1;
 }
 
-/* The helper is a copy of the main process, and must not keep what main
- * had open: after its privileges are dropped it could not have opened it.
- * Main closes its standard input and output, so these numbers may be
- * anything it opened since; here they become /dev/null.
- */
-static int acme_close_fds(acme_st *ctx)
-{
-	struct static_cfg_st *gc = GETSCONFIG(ctx->s);
-	struct rlimit rl;
-	int flags = LOG_PID;
-	int fd, max = 1024;
-
-	if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur < (1 << 20))
-		max = rl.rlim_cur;
-
-	if (ctx->fd <= STDERR_FILENO) {
-		fd = fcntl(ctx->fd, F_DUPFD, STDERR_FILENO + 1);
-		if (fd < 0)
-			return -1;
-		ctx->fd = fd;
-	}
-
-	closelog();
-	for (fd = 0; fd < max; fd++) {
-		if (fd != STDERR_FILENO && fd != ctx->fd)
-			close(fd);
-	}
-
-	if (gc->syslog) {
-#ifdef LOG_PERROR
-		if (gc->log_stderr)
-			flags |= LOG_PERROR;
-#endif
-		openlog("ocserv", flags, gc->syslog_facility);
-	}
-
-	/* the lowest free number is that of the standard input */
-	if (open("/dev/null", O_RDWR) != STDIN_FILENO ||
-	    dup2(STDIN_FILENO, STDOUT_FILENO) < 0) {
-		acme_log(ctx, LOG_ERR, "cannot open /dev/null: %s",
-			 strerror(errno));
-		return -1;
-	}
-
-	return 0;
-}
-
 /* From here on the process talks to the certificate authority, and holds
  * no privilege it could be made to misuse: it runs as the workers do, and
  * can neither start a process nor be traced by one.
  */
 static int acme_drop_privileges(acme_st *ctx)
 {
-	struct static_cfg_st *gc = GETSCONFIG(ctx->s);
+	const AcmeStartupMsg *cfg = ctx->cfg;
 	struct rlimit rl = { 0, 0 };
+	gid_t gid = cfg->gid;
 
-	if (gc->gid != (gid_t)-1 && (getgid() == 0 || getegid() == 0)) {
-		if (setgid(gc->gid) == -1 || setgroups(1, &gc->gid) == -1) {
+	if (cfg->has_gid && (getgid() == 0 || getegid() == 0)) {
+		if (setgid(gid) == -1 || setgroups(1, &gid) == -1) {
 			acme_log(ctx, LOG_ERR, "cannot set gid to %d: %s",
-				 (int)gc->gid, strerror(errno));
+				 (int)gid, strerror(errno));
 			return -1;
 		}
 	}
 
-	if (gc->uid != (uid_t)-1 && (getuid() == 0 || geteuid() == 0)) {
-		if (setuid(gc->uid) == -1) {
+	if (cfg->has_uid && (getuid() == 0 || geteuid() == 0)) {
+		if (setuid(cfg->uid) == -1) {
 			acme_log(ctx, LOG_ERR, "cannot set uid to %d: %s",
-				 (int)gc->uid, strerror(errno));
+				 (int)cfg->uid, strerror(errno));
 			return -1;
 		}
 	}
@@ -1249,46 +1190,35 @@ static int acme_drop_privileges(acme_st *ctx)
 	if (setrlimit(RLIMIT_NPROC, &rl) == -1)
 		acme_log(ctx, LOG_ERR, "cannot enforce NPROC limit: %s",
 			 strerror(errno));
-	if (gc->pr_dumpable != 1)
+	if (!cfg->traceable)
 		pr_set_undumpable("acme");
-	/* a change of the user clears what main-acme.c asked for */
+	/* a change of the user clears what main asked for */
 	kill_on_parent_kill(SIGTERM);
 
-	if (GETRCONFIG(ctx->s)->isolate != 0 &&
-	    acme_disable_system_calls(ctx->s) < 0) {
+	if (cfg->isolate && acme_disable_system_calls() < 0)
 		acme_log(ctx, LOG_INFO, "could not load the seccomp filter");
-	}
 
 	return 0;
 }
 
-/* The helper: obtains a certificate for the vhost and hands it to main
- * over fd. Returns zero if main installed it.
+/* Obtains the certificate main asked for and hands it to main. Returns
+ * zero if main installed it.
  */
-int acme_mod_run(main_server_st *s, vhost_cfg_st *vhost, int fd)
+static int acme_run(acme_st *ctx)
 {
-	acme_st *ctx;
 	char *csr = NULL;
 	unsigned int i;
 	int ret = -1;
 
-	ctx = talloc_zero(s, acme_st);
-	if (ctx == NULL)
-		return -1;
-	ctx->s = s;
-	ctx->vhost = vhost;
-	ctx->sc = &vhost->static_config;
-	ctx->fd = fd;
-
-	if (acme_close_fds(ctx) < 0 ||
-	    curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK)
+	if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK)
 		goto cleanup;
 
-	/* the files are read, and the account key is created, with the
-	 * privileges of main; nothing is asked of the network before they
-	 * are given up */
-	if (acme_load_account_key(ctx) < 0 || acme_load_server_key(ctx) < 0 ||
-	    acme_drop_privileges(ctx) < 0 || acme_check_ca(ctx) < 0)
+	/* nothing is asked of the network, and nothing that came from it is
+	 * read, before the privileges are given up */
+	if (acme_drop_privileges(ctx) < 0)
+		goto cleanup;
+	if (acme_import_account_key(ctx) < 0 ||
+	    acme_import_server_key(ctx) < 0 || acme_check_ca(ctx) < 0)
 		goto cleanup;
 
 	ctx->curl = curl_easy_init();
@@ -1303,8 +1233,7 @@ int acme_mod_run(main_server_st *s, vhost_cfg_st *vhost, int fd)
 	}
 	if (csr == NULL) {
 		acme_log(ctx, LOG_ERR,
-			 "cannot sign a request with the key of %s",
-			 ctx->sc->cert[0]);
+			 "cannot sign a request with the server's key");
 		goto cleanup;
 	}
 
@@ -1322,6 +1251,69 @@ cleanup:
 		gnutls_privkey_deinit(ctx->account_key);
 	if (ctx->server_key != NULL)
 		gnutls_privkey_deinit(ctx->server_key);
-	talloc_free(ctx);
+	if (ctx->server_pubkey != NULL)
+		gnutls_pubkey_deinit(ctx->server_pubkey);
 	return ret;
+}
+
+/* The log goes where that of the server goes */
+static void acme_open_log(const AcmeStartupMsg *cfg)
+{
+	int flags = LOG_PID | LOG_NDELAY;
+
+	global_log_prio = cfg->log_level;
+	if (!cfg->syslog)
+		return;
+
+#ifdef LOG_PERROR
+	if (cfg->log_stderr)
+		flags |= LOG_PERROR;
+#endif /* LOG_PERROR */
+	openlog("ocserv", flags, cfg->syslog_facility);
+	syslog_open = 1;
+}
+
+int main(int argc, char **argv)
+{
+	AcmeStartupMsg *cfg = NULL;
+	struct stat st;
+	acme_st *ctx;
+	int ret;
+
+	/* main gives the socket to it as the standard input */
+	if (fstat(STDIN_FILENO, &st) == -1 || !S_ISSOCK(st.st_mode)) {
+		fprintf(stderr,
+			"This application is part of ocserv and should not be run in isolation\n");
+		exit(EXIT_FAILURE);
+	}
+
+	alarm(ACME_HELPER_TIMEOUT);
+	ocsignal(SIGPIPE, SIG_IGN);
+
+	ctx = talloc_zero(NULL, acme_st);
+	if (ctx == NULL)
+		exit(EXIT_FAILURE);
+	ctx->fd = STDIN_FILENO;
+	ctx->tag = "";
+
+	ret = recv_msg(ctx, ctx->fd, CMD_ACME_STARTUP, (void *)&cfg,
+		       (unpack_func)acme_startup_msg__unpack,
+		       ACME_MAIN_TIMEOUT);
+	if (ret < 0 || cfg == NULL) {
+		fprintf(stderr, "ocserv-acme: no message from main\n");
+		exit(EXIT_FAILURE);
+	}
+	ctx->cfg = cfg;
+	acme_open_log(cfg);
+
+	if (cfg->vhost != NULL)
+		ctx->tag = talloc_asprintf(ctx, "[vhost:%s]", cfg->vhost);
+	if (ctx->tag == NULL)
+		ctx->tag = "";
+
+	ret = acme_run(ctx);
+	talloc_free(ctx);
+	if (ret != 0)
+		exit(EXIT_FAILURE);
+	exit(EXIT_SUCCESS);
 }

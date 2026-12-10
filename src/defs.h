@@ -78,7 +78,8 @@ typedef enum {
 	CMD_LATENCY_STATS_DELTA = 18,
 
 	/* from the ACME helper to main and vice versa */
-	CMD_ACME_CHALLENGE = 100, /* sync: reply is CMD_ACME_REPLY */
+	CMD_ACME_STARTUP = 100, /* async: from main, once */
+	CMD_ACME_CHALLENGE, /* sync: reply is CMD_ACME_REPLY */
 	CMD_ACME_CERT, /* sync: reply is CMD_ACME_REPLY */
 	CMD_ACME_REPLY,
 

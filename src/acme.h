@@ -23,10 +23,8 @@
 #include <ev.h>
 #include <gnutls/gnutls.h>
 #include <stdbool.h>
-#include <sys/stat.h>
-#include <sys/types.h>
 
-/* the helper ends itself after this many seconds */
+/* the helper, ocserv-acme, ends itself after this many seconds */
 #define ACME_HELPER_TIMEOUT 600
 /* the largest certificate chain, in PEM, that is installed */
 #define ACME_MAX_CHAIN (60 * 1024)
@@ -45,19 +43,9 @@ void acme_init(struct main_server_st *s, struct ev_loop *loop);
  * unless one is running */
 void acme_check(struct main_server_st *s);
 
-/* The helper process: obtains a certificate for vhost, handing what it
- * obtains to main over fd. Returns zero if main installed a certificate */
-int acme_mod_run(struct main_server_st *s, struct vhost_cfg_st *vhost, int fd);
-
 /* helper: confines the process to the system calls it needs, where the
  * server was built with seccomp. Returns zero when it is confined */
-int acme_disable_system_calls(struct main_server_st *s);
-
-/* Replaces file with data through a temporary file, so that a reader sees
- * either the old or the new contents. When like is set the new file takes
- * its mode and owner. Returns -1, with errno set, on failure */
-int acme_write_file(const char *file, const void *data, size_t size,
-		    mode_t mode, const struct stat *like);
+int acme_disable_system_calls(void);
 
 /* The file, allocated on pool, that holds the certificate answering the
  * tls-alpn-01 validation of domain while that validation is in progress */

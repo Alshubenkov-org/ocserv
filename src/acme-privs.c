@@ -33,7 +33,6 @@
 
 #include "acme.h"
 #include "log.h"
-#include "main.h"
 
 #ifdef HAVE_LIBSECCOMP
 
@@ -76,7 +75,7 @@ static int acme_set_sigsys_handler(void)
 }
 #endif
 
-int acme_disable_system_calls(main_server_st *s)
+int acme_disable_system_calls(void)
 {
 	scmp_filter_ctx ctx;
 	int ret;
@@ -86,7 +85,7 @@ int acme_disable_system_calls(main_server_st *s)
 
 	ctx = seccomp_init(ACME_SECCOMP_ERR);
 	if (ctx == NULL) {
-		mslog(s, NULL, LOG_DEBUG, "acme: could not initialize seccomp");
+		oc_syslog(LOG_DEBUG, "acme: could not initialize seccomp");
 		return -1;
 	}
 
@@ -96,9 +95,8 @@ int acme_disable_system_calls(main_server_st *s)
 				       __VA_ARGS__);                           \
 		/* libseccomp returns EDOM for pseudo-syscalls due to a bug */ \
 		if (ret < 0 && ret != -EDOM) {                                 \
-			mslog(s, NULL, LOG_DEBUG,                              \
-			      "could not add " #name " to seccomp filter: %s", \
-			      strerror(-ret));                                 \
+			oc_syslog(LOG_DEBUG, "acme: seccomp: " #name ": %s",   \
+				  strerror(-ret));                             \
 			ret = -1;                                              \
 			goto fail;                                             \
 		}                                                              \
@@ -232,7 +230,7 @@ int acme_disable_system_calls(main_server_st *s)
 
 	ret = seccomp_load(ctx);
 	if (ret < 0) {
-		mslog(s, NULL, LOG_DEBUG, "acme: cannot load seccomp filter");
+		oc_syslog(LOG_DEBUG, "acme: cannot load seccomp filter");
 		ret = -1;
 		goto fail;
 	}
@@ -244,7 +242,7 @@ fail:
 	return ret;
 }
 #else
-int acme_disable_system_calls(main_server_st *s)
+int acme_disable_system_calls(void)
 {
 	return 0;
 }

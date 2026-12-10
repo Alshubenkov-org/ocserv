@@ -331,6 +331,9 @@ typedef struct main_server_st {
 
 void clear_lists(main_server_st *s);
 
+/* the arguments ocserv was started with */
+extern char **worker_argv;
+
 int handle_worker_commands(main_server_st *s, struct proc_st *cur);
 int handle_sec_mod_commands(sec_mod_instance_st *sec_mod_instances);
 

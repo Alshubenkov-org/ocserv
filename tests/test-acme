@@ -18,10 +18,11 @@
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #
 
-# Tests the ACME client (REQ-MAIN-SEC-009 to -011, REQ-MAIN-CFG-002 and
-# -003, REQ-WORKER-NET-013, REQ-CONFIG-CFG-014, REQ-CONFIG-ERR-002) against
-# tests/acme-mock-ca.py, which validates with tls-alpn-01 on the server's
-# own port and checks every request the way an authority does.
+# Tests the ACME client (REQ-MAIN-SEC-009 to -013, REQ-MAIN-CFG-002 and
+# -003, REQ-IPC-100 and -103, REQ-WORKER-NET-013, REQ-CONFIG-CFG-014,
+# REQ-CONFIG-ERR-002) against tests/acme-mock-ca.py, which validates with
+# tls-alpn-01 on the server's own port and checks every request the way
+# an authority does.
 
 SERV="${SERV:-../src/ocserv}"
 srcdir=${srcdir:-.}
@@ -404,5 +405,12 @@ refused "with acme-requested-domain but no acme-url" \
 refused "with an acme-requested-domain that is not a host name" "${URL}" \
 	"acme-terms-agreed = true" \
 	"acme-requested-domain = ../${DOMAIN}" "acme-state-dir = ${STATE}"
+
+echo "Checking that the helper does not run on its own... "
+out=$(${SERV}-acme </dev/null 2>&1)
+ret=$?
+if test ${ret} = 0 || ! echo "${out}" | grep -q "is part of ocserv"; then
+	die "expected ${SERV}-acme to refuse to run without ocserv, it exited with ${ret} and said: ${out}"
+fi
 
 exit 0
