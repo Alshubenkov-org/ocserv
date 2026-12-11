@@ -724,6 +724,29 @@ unchanged; a later DTLS record may reactivate DTLS. Framing validation does
 not imply successful decompression or IP-payload validation.
 **Links:** REQ-WORKER-NET-009, REQ-WORKER-NET-010, REQ-WORKER-NET-011
 
+### REQ-WORKER-NET-013: DTLS batched RX/TX ring via `recvmmsg()`/`sendmmsg()` with portable fallbacks
+
+**Requirement:** `src/worker-dtls-batch.{h,c}` MUST provide a 16-slot DTLS
+RX/TX ring (cache-line-strided slot size 16896 B, strictly larger than the
+maximum DTLS 1.2/1.3 record) backed by Linux `recvmmsg()`/`sendmmsg()` with portable
+`recv()`/`send()` fallbacks on non-Linux platforms or `ENOSYS`. Buffered RX
+datagrams MUST NOT stall libev (`dtls_pull_buffer_non_empty()`,
+`dtls_watcher_cb()`, `tun_write_watcher_cb()`, and `invoke_dtls_if_needed()`).
+Burst-scoped TX batching MUST flush active DTLS TUN bursts in a single
+`sendmmsg()` call while transmitting handshake, DPD, and control frames
+immediately. `dtls_stop()` and `setup_dtls_connection()` MUST reset batch
+state so stale datagrams never leak across DTLS sessions. On Linux with
+seccomp enabled, `src/worker-privs.c` MUST allow `recvmmsg`,
+`recvmmsg_time64` (when defined), and `sendmmsg` alongside `recvmsg`/`sendmsg`.
+**Strength:** MUST
+**Status:** DERIVED
+**Source:** `src/worker-dtls-batch.h`, `src/worker-dtls-batch.c`,
+`src/worker-vpn.c`, `src/worker-privs.c`, `src/worker.h`
+**Acceptance:** unit, local — `tests/dtls-batch.c` verifies RX/TX batching,
+partial flush, overflow/oversized rejection, session reset, and portable
+fallback over `AF_UNIX`/`SOCK_DGRAM` socketpairs.
+**Links:** REQ-WORKER-NET-004, REQ-WORKER-NET-007
+
 ## Completeness notes
 
 - **`worker-vpn.c` main loops** (`tls_mainloop`, `dtls_mainloop`,

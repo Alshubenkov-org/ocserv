@@ -157,6 +157,15 @@ int disable_system_calls(struct worker_st *ws)
 #endif
 	ADD_SYSCALL(recvmsg, 0);
 	ADD_SYSCALL(sendmsg, 0);
+#if defined(SYS_recvmmsg) || defined(__NR_recvmmsg)
+	ADD_SYSCALL(recvmmsg, 0);
+#endif /* recvmmsg */
+#if defined(SYS_recvmmsg_time64) || defined(__NR_recvmmsg_time64)
+	ADD_SYSCALL(recvmmsg_time64, 0);
+#endif /* recvmmsg_time64 */
+#if defined(SYS_sendmmsg) || defined(__NR_sendmmsg)
+	ADD_SYSCALL(sendmmsg, 0);
+#endif /* sendmmsg */
 
 	ADD_SYSCALL(read, 0);
 
