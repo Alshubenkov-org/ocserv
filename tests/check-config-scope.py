@@ -405,8 +405,16 @@ def main():
     # Exceptions — fields that legitimately cannot use "inherit if not set":
     #   sup_config_type: cfg_alloc_vhost pre-sets it to SUP_CONFIG_FILE (non-zero),
     #     so there is no reliable zero-sentinel to detect "not explicitly set".
+    #   acme_*: a certificate is requested for the names of one vhost; a vhost
+    #     that inherited them would request the certificate of another.
     STATIC_VHOST_INHERIT_EXCEPTIONS = {
         "sup_config_type",
+        "acme_url",
+        "acme_domain",
+        "acme_domain_size",
+        "acme_contact",
+        "acme_terms_agreed",
+        "acme_ca_file",
     }
 
     inherit_fields = extract_static_inherit_fields(config_c_text)

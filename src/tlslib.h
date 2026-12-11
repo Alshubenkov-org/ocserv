@@ -23,6 +23,7 @@
 #define OC_TLSLIB_H
 
 #include <gnutls/gnutls.h>
+#include <gnutls/abstract.h>
 #include <gnutls/pkcs11.h>
 #include "vpn.h"
 #include "ccan/htable/htable.h"
@@ -48,6 +49,9 @@ typedef struct tls_st {
 	gnutls_priority_t cprio;
 	gnutls_dh_params_t dh_params;
 	gnutls_datum_t ocsp_response;
+	/* worker only: answers the tls-alpn-01 validation of acme_domain */
+	gnutls_certificate_credentials_t acme_xcred;
+	const char *acme_domain;
 } tls_st;
 
 struct vhost_cfg_st;
@@ -60,6 +64,15 @@ void tls_vhost_deinit(struct vhost_cfg_st *vhost);
 void tls_load_files(struct main_server_st *s, struct vhost_cfg_st *vhost,
 		    unsigned int silent);
 void tls_load_prio(struct main_server_st *s, struct vhost_cfg_st *vhost);
+
+/* A private key whose operations are run by the sec-mod listening at
+ * socket_file, on its key number idx of the vhost */
+int tls_secmod_privkey_init(void *pool, const char *vhostname, unsigned int idx,
+			    gnutls_pubkey_t pubkey, const char *socket_file,
+			    gnutls_privkey_t *key);
+int tls_import_cert_chain(void *pool, const gnutls_datum_t *data,
+			  gnutls_pcert_st **pcert_list,
+			  unsigned int *pcert_list_size);
 
 size_t tls_get_overhead(gnutls_protocol_t, gnutls_cipher_algorithm_t,
 			gnutls_mac_algorithm_t);

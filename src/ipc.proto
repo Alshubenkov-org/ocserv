@@ -460,6 +460,55 @@ message secm_terminate_session_reply_msg
 /* same as: ban_ip_msg */
 
 
+/* ACME_STARTUP: sent from main to the ACME helper it started, before the
+ * helper does anything: what it is to obtain, and what it needs for that. */
+message acme_startup_msg
+{
+	required string url = 1;
+	repeated string domain = 2;
+	optional string contact = 3;
+	optional string ca_file = 4;
+	/* the vhost the certificate is for; absent for the default one */
+	optional string vhost = 5;
+	/* the ACME account key, in PEM */
+	required bytes account_key = 6;
+	/* the public key of the vhost's certificate, in DER; sec-mod signs
+	 * for it at secmod_socket */
+	required bytes server_pubkey = 7;
+	required string secmod_socket = 8;
+	/* the helper becomes this user and group, where they are set */
+	optional uint32 uid = 9;
+	optional uint32 gid = 10;
+	required bool isolate = 11;
+	required bool traceable = 12;
+	required uint32 log_level = 13;
+	required bool syslog = 14;
+	required bool log_stderr = 15;
+	required int32 syslog_facility = 16;
+}
+
+/* ACME_CHALLENGE: sent from the ACME helper to main. With cert, main makes
+ * the tls-alpn-01 challenge certificate of domain available to the workers;
+ * without it, main withdraws that certificate. */
+message acme_challenge_msg
+{
+	required string domain = 1;
+	optional bytes cert = 2;
+}
+
+/* ACME_CERT: sent from the ACME helper to main; the certificate chain the
+ * authority issued, in PEM. */
+message acme_cert_msg
+{
+	required bytes chain = 1;
+}
+
+/* ACME_REPLY: main's reply to both ACME commands */
+message acme_reply_msg
+{
+	required bool accepted = 1 [default = false];
+}
+
 /* snapshot_state */
 message snapshot_state_msg
 {

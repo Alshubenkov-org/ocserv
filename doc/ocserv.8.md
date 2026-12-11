@@ -166,6 +166,32 @@ The name may be up to 253 characters long, the maximum length of a domain
 name. A longer name is rejected as a configuration error rather than shortened,
 since a shortened name would never match the domain a client requests.
 
+## AUTOMATIC CERTIFICATE RENEWAL
+When built with ACME support, ocserv can obtain and renew its server
+certificate from a certificate authority that implements the ACME protocol (RFC
+8555), such as Let's Encrypt. It is enabled for the top-level configuration, or
+for a virtual host, with the `acme-url` option, together with
+`acme-requested-domain`, `acme-terms-agreed` and the global `acme-state-dir`.
+
+The server keeps its key: `server-key` and a certificate for it in
+`server-cert`, which may be self-signed, must exist before ocserv is started.
+The certificate is replaced when it is self-signed, does not cover every
+`acme-requested-domain`, or has less than a third of its lifetime left, and the
+configuration is then reloaded as on a SIGHUP signal. A failed attempt is
+logged and repeated after an hour, then at intervals that double up to one day.
+
+The names are validated with the tls-alpn-01 challenge (RFC 8737), which ocserv
+answers itself: the certificate authority connects to port 443 of every
+`acme-requested-domain`, and that port has to reach the `tcp-port` of ocserv.
+No other port, web server or DNS access is needed. The request is made by a
+separate program, `ocserv-acme`, which is installed next to `ocserv` and run by
+the main server for the time of a request. That program runs as
+`run-as-user`, with `isolate-workers` under a system call filter of its own,
+reads no file of the server and stores nothing: it hands the certificate to the
+main server, which checks that it is for the server key and the requested names
+before it replaces `server-cert`. The server key signs the certificate request
+within the security module and is not available to that program.
+
 ## AUTHENTICATION
 Users can be authenticated in multiple ways, which are explained in the following
 paragraphs. Connected users can be managed using the _occtl_ tool.

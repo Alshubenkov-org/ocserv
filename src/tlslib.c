@@ -524,160 +524,32 @@ static void set_dh_params(main_server_st *s, struct vhost_cfg_st *vhost)
 	}
 }
 
-struct key_cb_data {
-	unsigned int pk;
-	unsigned int bits;
-	unsigned int idx; /* the index of the key */
-	struct sockaddr_un sa;
-	unsigned int sa_len;
-	const char *vhost;
-};
-
-static int key_cb_common_func(gnutls_privkey_t key, void *userdata,
-			      const gnutls_datum_t *raw_data,
-			      gnutls_datum_t *output, unsigned int sigalgo,
-			      unsigned int type)
+int tls_import_cert_chain(void *pool, const gnutls_datum_t *data,
+			  gnutls_pcert_st **pcert_list,
+			  unsigned int *pcert_list_size)
 {
-	struct key_cb_data *cdata = userdata;
-	int sd = -1, ret, e;
-	SecOpMsg msg = SEC_OP_MSG__INIT;
-	SecOpMsg *reply = NULL;
+	unsigned int flags;
+	int ret;
 
-	PROTOBUF_ALLOCATOR(pa, userdata);
+	*pcert_list_size = 8;
+	*pcert_list = talloc_array(pool, gnutls_pcert_st, *pcert_list_size);
+	if (*pcert_list == NULL)
+		return GNUTLS_E_MEMORY_ERROR;
 
-	output->data = NULL;
+	flags = GNUTLS_X509_CRT_LIST_FAIL_IF_UNSORTED |
+		GNUTLS_X509_CRT_LIST_IMPORT_FAIL_IF_EXCEED;
+#if GNUTLS_VERSION_NUMBER > 0x030409
+	flags |= GNUTLS_X509_CRT_LIST_SORT;
+#endif /* GNUTLS_VERSION_NUMBER > 0x030409 */
 
-	sd = socket(AF_UNIX, SOCK_STREAM, 0);
-	if (sd == -1) {
-		e = errno;
-		oc_syslog(LOG_ERR, "error opening socket: %s", strerror(e));
-		return GNUTLS_E_INTERNAL_ERROR;
-	}
-
-	/* This can be called early during server load when sec-mod is not
-	 * yet available. Thus it is only a debug message. */
-	ret = connect(sd, (struct sockaddr *)&cdata->sa, cdata->sa_len);
-	if (ret == -1) {
-		e = errno;
-		oc_syslog(LOG_DEBUG,
-			  "error connecting to sec-mod socket '%s': %s",
-			  cdata->sa.sun_path, strerror(e));
-		goto error;
-	}
-
-	msg.has_key_idx = 1;
-	msg.key_idx = cdata->idx;
-	msg.sig = sigalgo;
-	msg.data.data = raw_data->data;
-	msg.data.len = raw_data->size;
-	msg.vhost = (char *)cdata->vhost;
-
-	ret = send_msg(userdata, sd, type, &msg,
-		       (pack_size_func)sec_op_msg__get_packed_size,
-		       (pack_func)sec_op_msg__pack);
+	ret = gnutls_pcert_list_import_x509_raw(
+		*pcert_list, pcert_list_size, data, GNUTLS_X509_FMT_PEM, flags);
 	if (ret < 0) {
-		goto error;
+		talloc_free(*pcert_list);
+		*pcert_list = NULL;
 	}
 
-	ret = recv_msg(userdata, sd, type, (void *)&reply,
-		       (unpack_func)sec_op_msg__unpack, DEFAULT_SOCKET_TIMEOUT);
-	if (ret < 0) {
-		e = errno;
-		oc_syslog(LOG_ERR, "error receiving sec-mod reply: %s",
-			  strerror(e));
-		goto error;
-	}
-	close(sd);
-	sd = -1;
-
-	output->size = reply->data.len;
-	output->data = gnutls_malloc(reply->data.len);
-	if (output->data == NULL) {
-		oc_syslog(LOG_ERR, "error allocating memory");
-		goto error;
-	}
-
-	memcpy(output->data, reply->data.data, reply->data.len);
-
-	sec_op_msg__free_unpacked(reply, &pa);
-	return 0;
-
-error:
-	if (sd != -1)
-		close(sd);
-	gnutls_free(output->data);
-	if (reply != NULL)
-		sec_op_msg__free_unpacked(reply, &pa);
-	return GNUTLS_E_INTERNAL_ERROR;
-}
-
-#if GNUTLS_VERSION_NUMBER >= 0x030600
-static int key_cb_info_func(gnutls_privkey_t key, unsigned int flags,
-			    void *userdata)
-{
-	struct key_cb_data *p = userdata;
-
-	if (flags & GNUTLS_PRIVKEY_INFO_PK_ALGO) {
-		return p->pk;
-#if GNUTLS_VERSION_NUMBER >= 0x030603
-	} else if (flags & GNUTLS_PRIVKEY_INFO_PK_ALGO_BITS) {
-		return p->bits;
-#endif
-	} else if (flags & GNUTLS_PRIVKEY_INFO_HAVE_SIGN_ALGO) {
-		unsigned int sig = GNUTLS_FLAGS_TO_SIGN_ALGO(flags);
-
-		if (gnutls_sign_supports_pk_algorithm(sig, p->pk))
-			return 1;
-
-		return 0;
-	}
-
-	return -1;
-}
-
-static int key_cb_sign_data_func(gnutls_privkey_t key,
-				 gnutls_sign_algorithm_t sig, void *userdata,
-				 unsigned int flags, const gnutls_datum_t *data,
-				 gnutls_datum_t *signature)
-{
-	return key_cb_common_func(key, userdata, data, signature, sig,
-				  CMD_SEC_SIGN_DATA);
-}
-
-static int key_cb_sign_hash_func(gnutls_privkey_t key,
-				 gnutls_sign_algorithm_t sig, void *userdata,
-				 unsigned int flags, const gnutls_datum_t *data,
-				 gnutls_datum_t *signature)
-{
-	if (sig == GNUTLS_SIGN_RSA_RAW)
-		return key_cb_common_func(key, userdata, data, signature, 0,
-					  CMD_SEC_SIGN);
-
-	return key_cb_common_func(key, userdata, data, signature, sig,
-				  CMD_SEC_SIGN_HASH);
-}
-
-#else
-static int key_cb_sign_func(gnutls_privkey_t key, void *userdata,
-			    const gnutls_datum_t *raw_data,
-			    gnutls_datum_t *signature)
-{
-	return key_cb_common_func(key, userdata, raw_data, signature, 0,
-				  CMD_SEC_SIGN);
-}
-#endif
-
-static int key_cb_decrypt_func(gnutls_privkey_t key, void *userdata,
-			       const gnutls_datum_t *ciphertext,
-			       gnutls_datum_t *plaintext)
-{
-	return key_cb_common_func(key, userdata, ciphertext, plaintext, 0,
-				  CMD_SEC_DECRYPT);
-}
-
-static void key_cb_deinit_func(gnutls_privkey_t key, void *userdata)
-{
-	talloc_free(userdata);
+	return ret;
 }
 
 static int load_cert_files(main_server_st *s, struct vhost_cfg_st *vhost)
@@ -687,8 +559,6 @@ static int load_cert_files(main_server_st *s, struct vhost_cfg_st *vhost)
 	unsigned int pcert_list_size, i;
 	gnutls_privkey_t key;
 	gnutls_datum_t data;
-	struct key_cb_data *cdata;
-	unsigned int flags;
 
 	for (i = 0; i < vhost->static_config.key_size; i++) {
 		/* load the certificate */
@@ -710,23 +580,13 @@ static int load_cert_files(main_server_st *s, struct vhost_cfg_st *vhost)
 				return -1;
 			}
 
-			pcert_list_size = 8;
-			pcert_list = talloc_array(vhost->pool, gnutls_pcert_st,
-						  pcert_list_size);
-			if (pcert_list == NULL) {
+			ret = tls_import_cert_chain(vhost->pool, &data,
+						    &pcert_list,
+						    &pcert_list_size);
+			if (ret == GNUTLS_E_MEMORY_ERROR) {
 				oc_syslog(LOG_ERR, "error allocating memory");
 				return -1;
 			}
-
-			flags = GNUTLS_X509_CRT_LIST_FAIL_IF_UNSORTED |
-				GNUTLS_X509_CRT_LIST_IMPORT_FAIL_IF_EXCEED;
-#if GNUTLS_VERSION_NUMBER > 0x030409
-			flags |= GNUTLS_X509_CRT_LIST_SORT;
-#endif
-
-			ret = gnutls_pcert_list_import_x509_raw(
-				pcert_list, &pcert_list_size, &data,
-				GNUTLS_X509_FMT_PEM, flags);
 			GNUTLS_FATAL_ERR(ret);
 
 			gnutls_free(data.data);
@@ -735,46 +595,17 @@ static int load_cert_files(main_server_st *s, struct vhost_cfg_st *vhost)
 		/* sanity checks on the loaded certificate and key */
 		certificate_check(s, vhost->name, &pcert_list[0]);
 
-		ret = gnutls_privkey_init(&key);
-		GNUTLS_FATAL_ERR(ret);
-
 		/* use the vhost/config pool rather than main, to allow usage of the credentials
-		 * after freeing s.
+		 * after freeing s. When called here configuration may not be
+		 * populated, so avoid using it.
 		 */
-		cdata = talloc_zero(vhost->pool, struct key_cb_data);
-		if (cdata == NULL) {
+		ret = tls_secmod_privkey_init(
+			vhost->pool, vhost->name, i, pcert_list[0].pubkey,
+			secmod_socket_file_name(&vhost->static_config), &key);
+		if (ret == GNUTLS_E_MEMORY_ERROR) {
 			oc_syslog(LOG_ERR, "error allocating memory");
 			return -1;
 		}
-
-		cdata->idx = i;
-		cdata->vhost = vhost->name;
-
-		/* when called here configuration may not be populated, so avoid using it */
-		cdata->sa.sun_family = AF_UNIX;
-		strlcpy(cdata->sa.sun_path,
-			secmod_socket_file_name(&vhost->static_config),
-			sizeof(cdata->sa.sun_path));
-		cdata->sa_len = SUN_LEN(&cdata->sa);
-
-		/* load the private key */
-
-#if GNUTLS_VERSION_NUMBER >= 0x030600
-		cdata->pk = gnutls_pubkey_get_pk_algorithm(pcert_list[0].pubkey,
-							   &cdata->bits);
-		ret = gnutls_privkey_import_ext4(
-			key, cdata, key_cb_sign_data_func,
-			key_cb_sign_hash_func, key_cb_decrypt_func,
-			key_cb_deinit_func, key_cb_info_func,
-			GNUTLS_PRIVKEY_IMPORT_AUTO_RELEASE);
-#else
-		ret = gnutls_privkey_import_ext2(
-			key,
-			gnutls_pubkey_get_pk_algorithm(pcert_list[0].pubkey,
-						       NULL),
-			cdata, key_cb_sign_func, key_cb_decrypt_func,
-			key_cb_deinit_func, GNUTLS_PRIVKEY_IMPORT_AUTO_RELEASE);
-#endif
 		GNUTLS_FATAL_ERR(ret);
 
 		ret = gnutls_certificate_set_key(vhost->creds.xcred, NULL, 0,
@@ -1016,6 +847,7 @@ void tls_reload_crl(main_server_st *s, struct vhost_cfg_st *vhost,
 		oc_syslog(LOG_INFO, "loaded CRL: %s", vhost->config->crl);
 	}
 }
+
 #endif /* UNDER_TEST */
 
 void tls_cork(gnutls_session_t session)

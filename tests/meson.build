@@ -295,6 +295,15 @@ if gnutls_new_certs
   endforeach
 endif
 
+# ACME test; the server and the mock authority run under socket_wrapper
+if acme_enabled and have_cwrap
+  test('test-acme', find_program('test-acme'),
+    env:     test_env,
+    timeout: 300,
+    workdir: test_workdir,
+  )
+endif
+
 # OIDC test
 if oidc_enabled
   # gen_oidc_test_data must run before test-oidc to generate data/oidc.json and

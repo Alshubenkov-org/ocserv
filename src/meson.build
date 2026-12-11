@@ -160,6 +160,7 @@ core_sources = files(
   'sup-config/file.c',
   'sup-config/radius.c',
   'tlslib.c',
+  'tlslib-key.c',
   'valid-hostname.c',
   'vasprintf.c',
   'worker-log.c',
@@ -172,6 +173,10 @@ endif
 
 if gssapi_dep.found()
   core_sources += [kkdcp_asn1]
+endif
+
+if acme_enabled
+  core_sources += files('acme-challenge.c')
 endif
 
 # Authentication sources
@@ -250,6 +255,10 @@ ocserv_sources = core_sources + auth_sources + acct_sources + files(
   'main-limits.c',
 )
 
+if acme_enabled
+  ocserv_sources += files('main-acme.c')
+endif
+
 executable('ocserv', ocserv_sources,
   dependencies: core_deps,
   include_directories: all_inc,
@@ -293,6 +302,23 @@ executable('ocserv-worker', worker_sources,
   install: true,
   install_dir: get_option('sbindir'),
 )
+
+# --------------------------------------------------------------------------
+# ocserv-acme
+# --------------------------------------------------------------------------
+
+if acme_enabled
+  executable('ocserv-acme',
+    files('acme-mod.c', 'acme-privs.c', 'tlslib-key.c'),
+    dependencies: [
+      common_dep, ipc_dep, protobuf_dep, gnutls_dep, talloc_dep,
+      seccomp_dep, curl_dep, jansson_dep,
+    ],
+    include_directories: all_inc,
+    install: true,
+    install_dir: get_option('sbindir'),
+  )
+endif
 
 # --------------------------------------------------------------------------
 # ocserv-fw script

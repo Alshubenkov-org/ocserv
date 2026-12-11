@@ -135,6 +135,7 @@ meson test -C build test-pass
 | Option | Default | Description |
 |--------|---------|-------------|
 | `-Doidc-auth=enabled` | disabled | OpenID Connect authentication |
+| `-Dacme=disabled` | auto | Built-in ACME client for the server certificate (libcurl, jansson) |
 | `-Dpam=disabled` | auto | PAM authentication |
 | `-Dradius=disabled` | auto | RADIUS authentication/accounting |
 | `-Dseccomp=disabled` | auto | seccomp worker isolation |

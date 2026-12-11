@@ -1,6 +1,14 @@
 * Version 1.6.2 (unreleased)
 - LZS compression no longer clears a 128KiB table for every packet, which
   took longer than compressing a small packet. Its output is unchanged.
+- Added a built-in ACME client (RFC 8555), built when libcurl and jansson
+  are available (-Dacme=disabled leaves it out) and enabled for a virtual
+  host with the acme-url option. It obtains and renews the server
+  certificate, e.g., from Let's Encrypt, answering the tls-alpn-01
+  challenge (RFC 8737) on the server's own TLS port. The server key is
+  kept and stays in the security module; see the acme-* options in the
+  configuration file. The client is a separate program, ocserv-acme,
+  that is installed next to ocserv and run by it.
 
 
 * Version 1.6.1 (released 2026-12-05)

@@ -162,6 +162,7 @@ Common options:
 | Option                     | Default    | Description                              |
 |----------------------------|------------|------------------------------------------|
 | `-Doidc-auth=enabled`      | disabled   | OpenID Connect authentication            |
+| `-Dacme=disabled`          | auto       | ACME client for the server certificate   |
 | `-Dlatency-stats=enabled`  | disabled   | Latency statistics gathering             |
 | `-Dpam=disabled`           | auto       | PAM authentication                       |
 | `-Dradius=disabled`        | auto       | RADIUS authentication/accounting         |
@@ -214,11 +215,12 @@ After building, install as root:
 
 The prefix defaults to `/usr/local`; set another one at configure time with
 `meson setup build --prefix=/usr`. With the default prefix this installs
-`ocserv` and `ocserv-worker` in `/usr/local/sbin`, `occtl` and `ocpasswd` in
+`ocserv` and `ocserv-worker` (and `ocserv-acme`, when the ACME client is built)
+in `/usr/local/sbin`, `occtl` and `ocpasswd` in
 `/usr/local/bin`, the `ocserv-fw` script in `/usr/local/libexec` and the
-manual pages. `ocserv` executes `ocserv-worker` from its own directory, so the
-two must be kept together; on systems without `/proc` (e.g., BSD) start
-`ocserv` by its absolute path. Use `ninja -C build uninstall` to remove the
+manual pages. `ocserv` executes `ocserv-worker` and `ocserv-acme` from its own
+directory, so they must be kept together; on systems without `/proc` (e.g., BSD)
+start `ocserv` by its absolute path. Use `ninja -C build uninstall` to remove the
 installed files.
 
 ## Configuring the server

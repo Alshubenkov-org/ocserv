@@ -158,6 +158,14 @@ const char *cmd_request_to_str(unsigned int _cmd)
 		return "ban IP reply";
 	case CMD_LATENCY_STATS_DELTA:
 		return "latency stats delta";
+	case CMD_ACME_STARTUP:
+		return "acme: startup";
+	case CMD_ACME_CHALLENGE:
+		return "acme: challenge";
+	case CMD_ACME_CERT:
+		return "acme: certificate";
+	case CMD_ACME_REPLY:
+		return "acme: reply";
 	case CMD_SEC_CLI_STATS:
 		return "sm: worker cli stats";
 	case CMD_SEC_OIDC_START:

@@ -21,6 +21,7 @@ variables:
     -Dlibwrap=disabled -Dseccomp=disabled -Dsystemd=disabled
     -Dlz4=disabled -Dgssapi=disabled
     -Danyconnect-compat=disabled -Dcompression=disabled
+    -Dacme=disabled
     -Droot-tests=false
   JOBS: 6
 
@@ -58,7 +59,7 @@ Debian:
   script:
   - chmod -R o-w tests/data/raddb
   - git submodule update --init
-  - meson setup build -Doidc-auth=enabled
+  - meson setup build -Dacme=enabled -Doidc-auth=enabled
   - ninja -C build -j$JOBS
   - export OCSERV_ALLOW_BROKEN_CLIENTS=1
   - meson test -C build --num-processes $JOBS --no-rebuild
@@ -99,7 +100,7 @@ Ubuntu26.04:
   image: $CI_REGISTRY/$BUILD_IMAGES_PROJECT:$UBUNTU26_BUILD
   script:
   - git submodule update --init
-  - meson setup build -Doidc-auth=enabled -Dlatency-stats=enabled
+  - meson setup build -Dacme=enabled -Doidc-auth=enabled -Dlatency-stats=enabled
   - ninja -C build -j$JOBS
   - export MALLOC_CHECK_=3
   - meson test -C build --num-processes $JOBS --no-rebuild
@@ -257,7 +258,7 @@ Fedora:
   - umask 000
   - chmod -R o-w tests/data/raddb
   - git submodule update --init
-  - CFLAGS="-g -O0" meson setup build -Db_coverage=true -Dkerberos-tests=true -Doidc-auth=enabled
+  - CFLAGS="-g -O0" meson setup build -Dacme=enabled -Db_coverage=true -Dkerberos-tests=true -Doidc-auth=enabled
   - ninja -C build -j$JOBS
   - COVERAGE=1 VERBOSE=1 meson test -C build --num-processes $JOBS --no-rebuild
   - ninja -C build coverage
@@ -326,7 +327,7 @@ clang/Fedora:
   script:
   - chmod -R o-w tests/data/raddb
   - git submodule update --init
-  - CC=clang meson setup build -Dwith-werror=true
+  - CC=clang meson setup build -Dacme=enabled -Dwith-werror=true
   - ninja -C build -j$JOBS
   - meson test -C build --num-processes $JOBS --no-rebuild
   tags:
@@ -348,7 +349,7 @@ seccomp/Fedora:
   script:
   - chmod -R o-w tests/data/raddb
   - git submodule update --init
-  - meson setup build -Dkerberos-tests=true -Doidc-auth=enabled -Dseccomp-trap=true
+  - meson setup build -Dacme=enabled -Dkerberos-tests=true -Doidc-auth=enabled -Dseccomp-trap=true
   - ninja -C build -j$JOBS
   - meson test -C build --num-processes $JOBS --no-rebuild
   tags:
@@ -487,7 +488,7 @@ asan/clang/Fedora:
   script:
   - chmod -R o-w tests/data/raddb
   - git submodule update --init
-  - CC=clang CFLAGS="-fsanitize=address -fno-optimize-sibling-calls -fno-omit-frame-pointer -g -O1" meson setup build -Dpam=disabled -Db_lundef=false -Dserial-heavy-tests=true
+  - CC=clang CFLAGS="-fsanitize=address -fno-optimize-sibling-calls -fno-omit-frame-pointer -g -O1" meson setup build -Dacme=enabled -Dpam=disabled -Db_lundef=false -Dserial-heavy-tests=true
   - ninja -C build -j$JOBS
   - DISABLE_ASAN_BROKEN_TESTS=1 meson test -C build --num-processes $JOBS --no-rebuild
   tags:
@@ -508,7 +509,7 @@ ubsan/Fedora:
   - chmod -R o-w tests/data/raddb
   - git submodule update --init
   - export UBCFLAGS="-Wall -Wextra -fsanitize=undefined -fsanitize=bool -fsanitize=alignment -fsanitize=null -fsanitize=bounds-strict -fsanitize=enum -fno-sanitize-recover -g -O2 -Werror -Wno-unused-function -Wno-unused-parameter"
-  - CFLAGS="$UBCFLAGS" meson setup build
+  - CFLAGS="$UBCFLAGS" meson setup build -Dacme=enabled
   - ninja -C build -j$JOBS
   - meson test -C build --num-processes $JOBS --no-rebuild
   tags:
@@ -526,7 +527,7 @@ static-analyzer/Fedora:
   stage: preliminaries
   image: $CI_REGISTRY/$BUILD_IMAGES_PROJECT:$FEDORA_BUILD
   script:
-  - meson setup build -Doidc-auth=enabled -Dlatency-stats=enabled -Dlocal-protobuf=true
+  - meson setup build -Dacme=enabled -Doidc-auth=enabled -Dlatency-stats=enabled -Dlocal-protobuf=true
   - scan-build --status-bugs -o scan-build-src ninja -C build -j$JOBS
   tags:
   - saas-linux-medium-amd64

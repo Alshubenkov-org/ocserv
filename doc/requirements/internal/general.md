@@ -225,12 +225,13 @@ and any other TLS/crypto library MUST NOT be introduced as a dependency.
 Code in `src/worker-*.c` and `src/main-*.c` MUST NOT call GnuTLS API functions
 directly — all GnuTLS interaction from those files MUST go through the wrapper
 functions in `src/tlslib.c` and `src/tlslib.h`. Direct GnuTLS calls are
-permitted only within `src/tlslib.c` itself and in `src/sec-mod-*.c` for
-private-key operations that are inherently sec-mod's responsibility.
+permitted only within `src/tlslib.c` itself, in `src/tlslib-key.c` (the
+part of it that the ACME helper links as well) and in `src/sec-mod-*.c`
+for private-key operations that are inherently sec-mod's responsibility.
 **Strength:** MUST / MUST NOT
 **Status:** DERIVED
 **Source:** AGENTS.md (Canonical Technology Choices — Cryptography);
-`src/tlslib.c`, `src/tlslib.h`
+`src/tlslib.c`, `src/tlslib-key.c`, `src/tlslib.h`
 **Acceptance:** negative, code-review — `grep -rn 'SSL_\|EVP_\|openssl\|OPENSSL' src/` (excluding vendored subtrees); any hit is a violation. `grep -rn 'gnutls_' src/worker-*.c src/main-*.c`; any hit that is not a call to a `tlslib.h`-declared wrapper is a violation.
 **Links:** REQ-GEN-TECH-001
 

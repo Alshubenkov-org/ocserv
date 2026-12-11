@@ -66,6 +66,7 @@
 #include "main-limits.h"
 #include "common/sockdiag.h"
 #include "namespace.h"
+#include "acme.h"
 
 #ifdef HAVE_GSSAPI
 #include <libtasn1.h>
@@ -1473,6 +1474,8 @@ static void perform_maintenance(main_server_st *s)
 	{
 		tls_reload_crl(s, vhost, 0);
 	}
+
+	acme_check(s);
 }
 
 static void maintenance_watcher_cb(EV_P_ ev_timer *w, int revents)
@@ -1861,6 +1864,8 @@ int main(int argc, char *argv[])
 		     LATENCY_AGGREGATION_TIME);
 	ev_timer_start(main_loop, &latency_watcher);
 #endif
+
+	acme_init(s, main_loop);
 
 	/* allow forcing maintenance with SIGUSR2 */
 	ev_init(&maintenance_sig_watcher, maintenance_sig_watcher_cb);

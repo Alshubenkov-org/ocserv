@@ -69,6 +69,7 @@ opt_lz4     = get_option('lz4')
 opt_seccomp = get_option('seccomp')
 opt_systemd = get_option('systemd')
 opt_oidc    = get_option('oidc-auth')
+opt_acme    = get_option('acme')
 opt_utmp    = get_option('utmp')
 opt_wrap    = get_option('libwrap')
 
@@ -205,6 +206,30 @@ if not opt_oidc.disabled()
   jansson_dep = dependency('jansson',  required: opt_oidc)
   oidc_enabled = oidc_gnutls and curl_dep.found() and cjose_dep.found() and \
                  jansson_dep.found()
+endif
+
+# ACME client
+acme_enabled = false
+if not opt_acme.disabled()
+  # the account key and the JWS signatures need the raw ECDSA API of
+  # GnuTLS 3.6.0
+  acme_gnutls = gnutls_dep.version().version_compare('>= 3.6.0')
+  if opt_acme.enabled() and not acme_gnutls
+    error('The ACME client needs GnuTLS 3.6.0 or later')
+  endif
+  if not curl_dep.found()
+    curl_dep    = dependency('libcurl', required: opt_acme)
+  endif
+  if not jansson_dep.found()
+    jansson_dep = dependency('jansson', required: opt_acme)
+  endif
+  # json_dumpb() was added in jansson 2.10
+  acme_jansson = jansson_dep.found() and \
+                 jansson_dep.version().version_compare('>= 2.10')
+  if opt_acme.enabled() and not acme_jansson
+    error('The ACME client needs jansson 2.10 or later')
+  endif
+  acme_enabled = acme_gnutls and curl_dep.found() and acme_jansson
 endif
 
 # libwrap (TCP wrappers)
@@ -348,6 +373,7 @@ cdata.set('HAVE_RADIUS',                      radcli_dep.found())
 cdata.set('LINUX_NAMESPACES',                 get_option('namespaces').enabled())
 cdata.set('NETTLE_OLD_BASE64_API',            old_base64)
 cdata.set('PROC_FS_SUPPORTED',                proc_fs)
+cdata.set('SUPPORT_ACME',                     acme_enabled)
 cdata.set('SUPPORT_OIDC_AUTH',                oidc_enabled)
 cdata.set('TRY_SHA2_CRYPT',                   try_sha2_crypt)
 cdata.set('USE_SECCOMP_TRAP',                 get_option('seccomp-trap'))
