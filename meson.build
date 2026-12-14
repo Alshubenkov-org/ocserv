@@ -69,6 +69,7 @@ opt_lz4     = get_option('lz4')
 opt_seccomp = get_option('seccomp')
 opt_systemd = get_option('systemd')
 opt_oidc    = get_option('oidc-auth')
+opt_saml    = get_option('saml-auth')
 opt_utmp    = get_option('utmp')
 opt_wrap    = get_option('libwrap')
 
@@ -207,8 +208,26 @@ if not opt_oidc.disabled()
                  jansson_dep.found()
 endif
 
+# SAML. No library: assertions are validated, and the requests to the
+# provider built, by a separate ocserv-samld reached over a unix socket. Like
+# the OIDC browser login, it encrypts the token for an external browser,
+# which needs GnuTLS 3.8.2 or later.
+# The login is the AnyConnect sso-v2 one, so it needs that compatibility.
+saml_enabled = false
+if not opt_saml.disabled()
+  saml_gnutls = gnutls_dep.version().version_compare('>= 3.8.2')
+  saml_compat = get_option('anyconnect-compat').enabled()
+  if opt_saml.enabled() and not saml_gnutls
+    error('SAML authentication needs GnuTLS 3.8.2 or later')
+  endif
+  if opt_saml.enabled() and not saml_compat
+    error('SAML authentication needs anyconnect-compat')
+  endif
+  saml_enabled = saml_gnutls and saml_compat
+endif
+
 # the browser login shared by the methods which offer one
-sso_enabled = oidc_enabled
+sso_enabled = oidc_enabled or saml_enabled
 
 # libwrap (TCP wrappers)
 wrap_dep = dependency('', required: false)
@@ -352,6 +371,7 @@ cdata.set('LINUX_NAMESPACES',                 get_option('namespaces').enabled()
 cdata.set('NETTLE_OLD_BASE64_API',            old_base64)
 cdata.set('PROC_FS_SUPPORTED',                proc_fs)
 cdata.set('SUPPORT_OIDC_AUTH',                oidc_enabled)
+cdata.set('SUPPORT_SAML_AUTH',                saml_enabled)
 cdata.set('SUPPORT_SSO_BROWSER',              sso_enabled)
 cdata.set('TRY_SHA2_CRYPT',                   try_sha2_crypt)
 cdata.set('USE_SECCOMP_TRAP',                 get_option('seccomp-trap'))

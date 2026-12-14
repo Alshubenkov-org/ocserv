@@ -48,7 +48,17 @@
 #define _ATTR_PACKED
 #endif
 
-#define MAX_MSG_SIZE 16 * 1024
+#ifdef SUPPORT_SAML_AUTH
+/*
+ * A SAML assertion travels from the worker to sec-mod in one message, and
+ * one carrying a directory account's group membership does not fit in 16 KiB.
+ */
+#define MAX_MSG_SIZE (128 * 1024)
+/* the room left for the rest of that message */
+#define SAML_RESPONSE_MAX (MAX_MSG_SIZE - 2048)
+#else
+#define MAX_MSG_SIZE (16 * 1024)
+#endif /* SUPPORT_SAML_AUTH */
 
 /* The largest TLS or DTLS record, which bounds the MTU a peer may claim. */
 #define MAX_TLS_RECORD_SIZE (16 * 1024)
@@ -140,15 +150,18 @@ inline static const char *proto_to_str(fw_proto_t proto)
 #define AUTH_TYPE_RADIUS (1 << 5 | AUTH_TYPE_USERNAME_PASS)
 #define AUTH_TYPE_GSSAPI (1 << 6)
 #define AUTH_TYPE_OIDC (1 << 7)
+#define AUTH_TYPE_SAML (1 << 8)
 
 #define ALL_AUTH_TYPES                                              \
 	((AUTH_TYPE_PAM | AUTH_TYPE_PLAIN | AUTH_TYPE_CERTIFICATE | \
-	  AUTH_TYPE_RADIUS | AUTH_TYPE_GSSAPI | AUTH_TYPE_OIDC) &   \
+	  AUTH_TYPE_RADIUS | AUTH_TYPE_GSSAPI | AUTH_TYPE_OIDC |    \
+	  AUTH_TYPE_SAML) &                                         \
 	 (~AUTH_TYPE_USERNAME_PASS))
 #define VIRTUAL_AUTH_TYPES (AUTH_TYPE_USERNAME_PASS)
-#define CONFIDENTIAL_USER_NAME_AUTH_TYPES (AUTH_TYPE_GSSAPI | AUTH_TYPE_OIDC)
+#define CONFIDENTIAL_USER_NAME_AUTH_TYPES \
+	(AUTH_TYPE_GSSAPI | AUTH_TYPE_OIDC | AUTH_TYPE_SAML)
 /* the methods which may offer a browser login (auth/sso.h) */
-#define SSO_AUTH_TYPES (AUTH_TYPE_OIDC)
+#define SSO_AUTH_TYPES (AUTH_TYPE_OIDC | AUTH_TYPE_SAML)
 
 #define ACCT_TYPE_PAM (1 << 1)
 #define ACCT_TYPE_RADIUS (1 << 2)

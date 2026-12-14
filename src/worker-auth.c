@@ -332,8 +332,8 @@ static char *xml_escape(void *pool, const char *str)
 /*
  * Whether to serve the login form of the browser login. It takes both the
  * administrator and the client: a browser login must be configured
- * (oidc[mode=browser]), and the client must announce
- * single-sign-on-v2. An OpenID Connect client which presents a bearer
+ * (oidc[mode=browser], or saml), and for OpenID Connect the client must
+ * announce single-sign-on-v2. An OpenID Connect client which presents a bearer
  * token, as the Intune client does, is handled as a bearer token client
  * whatever it announces, and refused unless the mode is bearer.
  */
@@ -341,6 +341,14 @@ static bool sso_wants_browser_login(worker_st *ws)
 {
 	if (!(ws->selected_auth->type & SSO_AUTH_TYPES))
 		return false;
+
+	/*
+	 * SAML has no login but the browser one, so every client is offered
+	 * it: the Cisco iOS client does not announce single-sign-on-v2, yet
+	 * runs the login it is handed.
+	 */
+	if (ws->selected_auth->type & AUTH_TYPE_SAML)
+		return true;
 
 	if ((ws->selected_auth->type & AUTH_TYPE_OIDC) &&
 	    (!oidc_browser_login_enabled(ws) ||
@@ -407,9 +415,9 @@ int get_auth_handler2(worker_st *ws, unsigned int http_ver, const char *pmsg,
 
 #ifdef SUPPORT_SSO_BROWSER
 	/*
-	 * Clients which announce the single-sign-on-v2 capability can complete
-	 * the login in a browser; hand them the authorization request to open
-	 * and the page which signals that the browser leg has finished.
+	 * Clients which complete the login in a browser (see
+	 * sso_wants_browser_login()) are handed the authorization request to
+	 * open and the page which signals that the browser leg has finished.
 	 */
 	if (sso_wants_browser_login(ws)) {
 		const char *host = ws->req.full_hostname[0] ?
@@ -1963,9 +1971,8 @@ static int sso_post_auth(worker_st *ws, unsigned int http_ver)
 	talloc_free(sso_token);
 
 	/*
-	 * Clients which announce the single-sign-on-v2 capability and present
-	 * no bearer token complete the login in a browser; serve them the
-	 * sso-v2 form.
+	 * Clients which complete the login in a browser and present no bearer
+	 * token are served the sso-v2 form.
 	 */
 	if (sso_wants_browser_login(ws))
 		return get_auth_handler(ws, http_ver);

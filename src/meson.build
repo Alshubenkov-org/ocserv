@@ -192,6 +192,10 @@ if oidc_enabled
   auth_sources += files('auth/openidconnect.c')
 endif
 
+if saml_enabled
+  auth_sources += files('auth/saml.c')
+endif
+
 # Accounting sources
 acct_sources = files(
   'acct/radius.c',

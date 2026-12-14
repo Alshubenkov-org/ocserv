@@ -18,14 +18,20 @@ sources:
   - src/auth/gssapi.h
   - src/auth/openidconnect.c
   - src/auth/openidconnect.h
+  - src/auth/saml.c
+  - src/auth/saml.h
+  - src/auth/sso.c
+  - src/auth/sso.h
   - src/acct/pam.c
   - src/acct/radius.c
   - src/config.c
   - src/subconfig.c
   - src/worker-auth.c
+  - src/worker-sso.c
   - doc/sample.config
   - doc/README-radius.md
   - doc/README-oidc.md
+  - doc/README-saml.md
   - doc/requirements/internal/sec-mod.md
   - doc/requirements/internal/worker.md
   - doc/requirements/internal/ipc.md
@@ -51,9 +57,10 @@ suboptions, and their defaults) are documented for administrators in
 `doc/sample.config` and `doc/ocserv.8.md`; this document covers the
 *behavioral* requirements those options drive.
 
-`doc/sample.config` documents six values for `auth=`/`enable-auth=`:
-`certificate`, `pam[...]`, `plain[...]`, `radius[...]`, `gssapi[...]`, and (when
-built with `SUPPORT_OIDC_AUTH`) `oidc[...]`. `acct=` accepts `radius` or `pam`.
+`doc/sample.config` documents seven values for `auth=`/`enable-auth=`:
+`certificate`, `pam[...]`, `plain[...]`, `radius[...]`, `gssapi[...]`, (when
+built with `SUPPORT_OIDC_AUTH`) `oidc[...]`, and (when built with
+`SUPPORT_SAML_AUTH`) `saml[...]`. `acct=` accepts `radius` or `pam`.
 
 ## INIT — registration and composition of authentication methods
 
@@ -64,19 +71,21 @@ built with `SUPPORT_OIDC_AUTH`) `oidc[...]`. `acct=` accepts `radius` or `pam`.
 `auth_mod_st *` (or `NULL` for `certificate`, which has no module), an
 `AUTH_TYPE_*` bitmask, and (optionally) a `get_brackets_string` callback that
 parses the method's `[...]` suboptions into a per-method config struct
-(`pam_cfg_st`, `plain_cfg_st`, `radius_cfg_st`, `gssapi_cfg_st`, oidc config
-path). Unknown suboptions inside `[...]` MUST cause `exit(EXIT_FAILURE)` with
-`unknown option '%s'`.
+(`pam_cfg_st`, `plain_cfg_st`, `radius_cfg_st`, `gssapi_cfg_st`,
+`saml_cfg_st`, oidc config path). Unknown suboptions inside `[...]` MUST
+cause `exit(EXIT_FAILURE)` with `unknown option '%s'`.
 **Strength:** MUST
 **Status:** DERIVED
-**Source:** src/config.c:246-267 (`avail_auth_types[]`); src/subconfig.c:107-150
-(gssapi), 215-286 (radius), 290-323 (pam), 326-367 (plain), 369+ (oidc)
+**Source:** src/config.c (`avail_auth_types[]`); src/subconfig.c
+(`gssapi_get_brackets_string`, `radius_get_brackets_string`,
+`pam_get_brackets_string`, `plain_get_brackets_string`,
+`saml_get_brackets_string`, `oidc_get_brackets_string`)
 **Acceptance:** unit, local — for each compiled-in method, configure
 `auth = <name>[unknown-option=1]` and confirm `ocserv` exits with "unknown
 option 'unknown-option'" before starting any listener.
 **Links:** REQ-AUTH-AUTH-010 (certificate), REQ-AUTH-AUTH-011 (plain),
 REQ-AUTH-AUTH-017 (pam), REQ-AUTH-AUTH-022 (radius), REQ-AUTH-AUTH-030 (gssapi),
-REQ-AUTH-AUTH-036 (oidc)
+REQ-AUTH-AUTH-036 (oidc), REQ-AUTH-AUTH-044 (saml)
 
 ### REQ-AUTH-INIT-002 — `auth=` (primary) composes methods with AND into a single `auth[0]` entry; at most one may own a module
 
@@ -1055,8 +1064,8 @@ fails — an unreachable OIDC provider at startup is fatal, not deferred. With
 `mode=browser`, `oidc_vhost_init()` MUST also exit if `client_id` or
 `redirect_uri` is missing from the JSON, or if the provider's metadata names
 no issuer, authorization endpoint or token endpoint. `figure_auth_funcs()`
-MUST refuse a second OIDC method on a virtual host, whether in `auth` or
-`enable-auth`: the worker falls back from one method to the next, while
+MUST refuse a second OIDC or SAML method on a virtual host, whether in `auth`
+or `enable-auth`: the worker falls back from one method to the next, while
 sec-mod looks up the method handling the browser login once, so with two of
 them the processes could act on different configurations. A named virtual
 host without an `auth` of its own MUST NOT inherit an OIDC method in
@@ -1066,7 +1075,7 @@ inherited.
 **Strength:** MUST
 **Status:** DERIVED
 **Source:** src/subconfig.c (`oidc_get_brackets_string`); src/config.c
-(`check_for_duplicate_oidc_auth`, `vhost_inherit_static_config`);
+(`check_for_duplicate_sso_auth`, `vhost_inherit_static_config`);
 src/auth/openidconnect.c:36
 (`MINIMUM_KEY_REFRESH_INTERVAL`), 57-119 (`oidc_vhost_init`)
 **Acceptance:** negative, local — an `oidc` config JSON missing
@@ -1239,9 +1248,10 @@ the login — in the clear for a cookie, or encrypted to the client's key for an
 external browser — to be claimed once through REQ-AUTH-AUTH-039. The verifier
 and the nonce MUST NOT be sent to the client. A pending request MUST expire
 after `sso_login_timeout` seconds, and a completed login after
-`SSO_CLAIM_TIMEOUT` seconds. The URLs of the browser login (`/sso/callback`
-and the final page) MUST only be served on a virtual host whose OpenID Connect
-method is configured with `mode=browser`, and answered like any unknown URL
+`SSO_CLAIM_TIMEOUT` seconds. The callback `/sso/callback` MUST only be
+served on a virtual host whose OpenID Connect method is configured with
+`mode=browser`, and the final page only on one offering a browser login (this
+or SAML, REQ-AUTH-AUTH-045); both are answered like any unknown URL
 elsewhere. As a pending request is created for every form served, before
 anything is known about the client, `oidc_sso_start()` MUST refuse one once
 `sso_max_pending` requests are pending, or `sso_max_pending_per_ip` from the
@@ -1311,6 +1321,104 @@ code exchange MUST produce exactly one token endpoint request and no login
 token, including a wrong method or client ID.
 **Links:** REQ-AUTH-AUTH-043
 
+## AUTH — SAML (`auth = saml[...]`, requires `SUPPORT_SAML_AUTH`)
+
+### REQ-AUTH-AUTH-044 — `saml[...]` names the socket of ocserv-samld and bounds the login; only one OIDC or SAML method is allowed, and it is not inherited
+
+**Requirement:** `saml_get_brackets_string()` MUST accept only the
+suboptions `socket` (an absolute path that fits a unix socket address,
+default `/run/ocserv-samld/ocserv-samld.sock`), `user` (an existing account),
+`timeout` (1 to 60 seconds,
+default 5), `login-timeout` (1 to 86400 seconds), `max-pending` and
+`max-pending-per-ip` (1 to 1000000), defaulting to those of auth/sso.h;
+anything else MUST be fatal at startup. As sec-mod acts on the daemon's
+answers, `saml_connect()` MUST refuse a connection whose peer does not run as
+`user`, root included, when `user` is set, and otherwise one to a socket whose
+directory others can write to. A second OIDC or SAML method on a
+virtual host MUST be refused (REQ-AUTH-AUTH-036), and a named virtual host without an `auth` of
+its own MUST NOT inherit a SAML method from the default one, as the assertion
+consumer URL ocserv-samld's requests name leads back to a single host. With
+SAML enabled `MAX_MSG_SIZE` MUST be large enough to carry an assertion of
+`SAML_RESPONSE_MAX` bytes from the worker to sec-mod in one message, and the
+MTU a client may claim MUST remain bounded by `MAX_TLS_RECORD_SIZE`, not by
+`MAX_MSG_SIZE`. The build MUST refuse `saml-auth` without
+`anyconnect-compat`, which the login's URLs need.
+**Strength:** MUST
+**Status:** DERIVED
+**Source:** meson.build; src/subconfig.c (`saml_get_brackets_string`, `saml_number`);
+src/config.c (`check_for_duplicate_sso_auth`, `vhost_inherit_static_config`);
+src/vpn.h (`MAX_MSG_SIZE`, `SAML_RESPONSE_MAX`, `MAX_TLS_RECORD_SIZE`);
+src/worker-http.c (`header_value_check`); src/auth/saml.c
+(`saml_peer_trusted`)
+**Acceptance:** negative, local — a relative socket, one too long for a unix
+socket address, a timeout of 0 or 61, a login-timeout of 0 or 86401, a
+non-numeric limit, a limit of 1000001, an unknown suboption, two SAML methods,
+SAML together with OIDC in browser mode, and a named virtual host which would
+inherit SAML are each refused by `ocserv -t`; positive — a named virtual host
+with a SAML method of its own is accepted; with `user` naming the daemon's
+account the login completes, with another account, or without `user` on a
+socket in a world-writable directory, it does not; see tests/test-saml-sso.
+**Links:** REQ-AUTH-AUTH-036, REQ-AUTH-AUTH-045
+
+### REQ-AUTH-AUTH-045 — SAML authenticates only through the browser login, with every SAML decision made by ocserv-samld, and fails closed
+
+**Requirement:** `saml_sso_start()` MUST create a pending login through
+auth/sso.h and ask ocserv-samld (`op: start`) for the login URL, passing the
+state as the RelayState, which therefore MUST NOT exceed 80 bytes (SAML
+bindings 3.4.3); it MUST keep the request ID returned with the pending login,
+and MUST refuse a URL that is not `https://` or contains a quote, an angle
+bracket or a space, and a request ID that is not `_` and 40 lowercase hex
+digits. The worker MUST serve the assertion consumer
+`/+CSCOE+/saml/sp/acs` only on a virtual host with a SAML method, subject to
+camouflage like any other URL, MUST remove ASCII whitespace from the
+`SAMLResponse`, as a provider may wrap it, MUST score a post whose assertion
+ocserv-samld verified and refused like a wrong password (REQ-IPC-092), MUST
+NOT score any other post that completes no login, and MUST
+refuse a post without a `SAMLResponse` and a `RelayState`, or with a
+`SAMLResponse` above `SAML_RESPONSE_MAX`. `saml_sso_finish()` MUST take the
+pending login named by the RelayState whatever the outcome, MUST refuse a
+`SAMLResponse` that is not base64, and MUST ask ocserv-samld (`op:
+validate`) to verify it as the answer to the request ID kept with that
+login; ocserv-samld verifies the signature, the conditions and the replay,
+and no SAML XML is parsed by ocserv. A login completes, through
+`sso_login_complete()`, only on a reply which is exactly one of the
+documented shapes, with `ok: true`, no error, a user name and any group held
+to `[A-Za-z0-9._@-]` without a leading `.` or `-` and without `..`. Any other
+outcome — an unreachable daemon, a timeout on `CLOCK_MONOTONIC`, a reply
+larger than `SAML_REPLY_MAX`, an unknown, missing or duplicate key, an escape,
+trailing data, `ok: false`, or `ok: true` with an error — MUST refuse the
+login. As SAML has no other login, every client MUST be offered the browser
+login, whether or not it announces `single-sign-on-v2` (the Cisco iOS client
+does not). `saml_auth_init()` MUST accept only the token of
+a completed login (REQ-AUTH-AUTH-039), and `saml_auth_pass()` MUST always
+fail. `saml_auth_group()` MUST place the session in the group the assertion
+carried and refuse any other the client asks for.
+**Strength:** MUST
+**Status:** DERIVED
+**Source:** src/auth/saml.c (`saml_sso_start`, `saml_sso_finish`,
+`saml_start`, `saml_validate`, `saml_parse_reply`, `saml_exchange`,
+`saml_auth_init`, `saml_auth_group`), src/worker-sso.c
+(`post_saml_acs_handler`, `saml_login_enabled`), src/worker-auth.c
+(`sso_wants_browser_login`, `sso_refuse`), src/worker-http.c
+**Acceptance:** positive, local — against tests/saml-mock-samld.py, a login
+through the browser and through an external browser completes, in the group
+the assertion carried, and the request ID of the login reaches the daemon.
+negative — a token or a state presented twice, the state used as a token, an
+assertion answering another login's request, a forged, missing or foreign
+RelayState, a `SAMLResponse` that is not base64, a refusal, a reply that is
+not JSON, an unsafe user name, `ok: true` with an error, no reply, an
+unreachable daemon and another group than the assertion's are all refused,
+and the server keeps serving logins; a client without `single-sign-on-v2` is
+served the sso-v2 form; each
+refused reply is one the daemon was asked for; a RelayState that was not
+issued by the instance never reaches the daemon; an assertion of 100 KB
+completes and one above `SAML_RESPONSE_MAX` is refused by the worker; pending
+logins beyond the per-address limit are refused; with camouflage the consumer
+answers 404 without the secret and the login completes with it. See
+tests/test-saml-sso.
+**Links:** REQ-AUTH-AUTH-039, REQ-AUTH-AUTH-043, REQ-AUTH-AUTH-044,
+REQ-IPC-090, REQ-IPC-091, REQ-IPC-092, REQ-IPC-093
+
 ## ACCT — accounting method selection
 
 ### REQ-AUTH-ACCT-001 — `acct=` selects exactly one of `radius`/`pam`, compatible with the configured `auth=` type
@@ -1334,10 +1442,10 @@ successfully and accounting records are written via PAM session modules.
 Negative — `acct = unknownmethod`; confirm "unknown or unsupported accounting
 method". `[NOTE: the auth/acct type-compatibility branch (config.c:482-489) is
 confirmed unreachable with the current `avail_acct_types[]`/`avail_auth_types[]`
-and is not separately tested. `ALL_AUTH_TYPES` (src/vpn.h:140-143) is
+and is not separately tested. `ALL_AUTH_TYPES` (src/vpn.h) is
 `(AUTH_TYPE_PAM | AUTH_TYPE_PLAIN | AUTH_TYPE_CERTIFICATE | AUTH_TYPE_RADIUS |
-AUTH_TYPE_GSSAPI | AUTH_TYPE_OIDC) & ~AUTH_TYPE_USERNAME_PASS` — i.e. every bit
-used by any `avail_auth_types[]` entry except `AUTH_TYPE_USERNAME_PASS`
+AUTH_TYPE_GSSAPI | AUTH_TYPE_OIDC | AUTH_TYPE_SAML) &
+~AUTH_TYPE_USERNAME_PASS` — i.e. every bit used by any `avail_auth_types[]` entry except `AUTH_TYPE_USERNAME_PASS`
 (src/vpn.h:132) itself, which never appears alone in any entry's `.type`
 (`AUTH_TYPE_PAM`/`PLAIN`/`RADIUS` all OR it together with a bit that IS in
 `ALL_AUTH_TYPES`). Consequently `config->auth[0].type` — built by ORing

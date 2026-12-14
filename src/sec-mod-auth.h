@@ -59,7 +59,8 @@ typedef struct auth_mod_st {
 	/* optional: exchange the code returned by the provider and remember
 	 * the identity under a fresh token, which is returned in the clear
 	 * for an embedded browser, or only encrypted when the client asked
-	 * for an external one */
+	 * for an external one; ERR_AUTH_FAIL when the provider's daemon
+	 * refused the answer, -1 for any other failure */
 	int (*sso_finish)(void *vctx, void *pool, const sso_key_data_st *kd,
 			  const char *code, const char *state, char **token,
 			  char **sso_token);

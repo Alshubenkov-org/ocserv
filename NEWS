@@ -24,6 +24,9 @@
 - The client profile (user-profile) is advertised by its file name rather
   than by its path on the server. Clients store the profile under the name
   advertised, so the name they show changes.
+- Added the 'saml' authentication method, SAML 2.0 single sign-on through
+  the browser login. A separate daemon, ocserv-samld, builds the requests
+  and verifies the assertions (doc/README-saml.md).
 
 
 * Version 1.6.1 (released 2026-12-05)

@@ -390,6 +390,7 @@ int get_auth_handler(worker_st *server, unsigned int http_ver);
 int post_auth_handler(worker_st *server, unsigned int http_ver);
 #ifdef SUPPORT_SSO_BROWSER
 bool oidc_browser_login_enabled(worker_st *server);
+bool saml_login_enabled(worker_st *server);
 bool sso_browser_login_enabled(worker_st *server);
 bool sso_value_sec_mod_instance_index(const char *value,
 				      unsigned int *sec_mod_instance_index);
@@ -401,6 +402,9 @@ int get_sso_final_handler(worker_st *server, unsigned int http_ver);
 #ifdef SUPPORT_OIDC_AUTH
 int get_oidc_callback_handler(worker_st *server, unsigned int http_ver);
 #endif /* SUPPORT_OIDC_AUTH */
+#ifdef SUPPORT_SAML_AUTH
+int post_saml_acs_handler(worker_st *server, unsigned int http_ver);
+#endif /* SUPPORT_SAML_AUTH */
 int post_kkdcp_handler(worker_st *server, unsigned int http_ver);
 int get_svc_handler(worker_st *ws, unsigned int http_ver);
 int post_svc_handler(worker_st *ws, unsigned int http_ver);

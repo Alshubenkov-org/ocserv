@@ -331,6 +331,9 @@ message sec_sso_finish_reply_msg
 	 * for the cookie of an embedded browser */
 	optional string sso_token = 2;
 	optional string token = 3;
+	/* when not ok: the provider's daemon checked the answer and refused it,
+	 * rather than the login being unknown or the daemon unreachable */
+	optional bool refused = 4;
 }
 
 /* SEC_SIGN/DECRYPT */

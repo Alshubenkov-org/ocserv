@@ -58,7 +58,7 @@ Debian:
   script:
   - chmod -R o-w tests/data/raddb
   - git submodule update --init
-  - meson setup build -Doidc-auth=enabled
+  - meson setup build -Doidc-auth=enabled -Dsaml-auth=enabled
   - ninja -C build -j$JOBS
   - export OCSERV_ALLOW_BROKEN_CLIENTS=1
   - meson test -C build --num-processes $JOBS --no-rebuild
@@ -99,7 +99,7 @@ Ubuntu26.04:
   image: $CI_REGISTRY/$BUILD_IMAGES_PROJECT:$UBUNTU26_BUILD
   script:
   - git submodule update --init
-  - meson setup build -Doidc-auth=enabled -Dlatency-stats=enabled
+  - meson setup build -Doidc-auth=enabled -Dsaml-auth=enabled -Dlatency-stats=enabled
   - ninja -C build -j$JOBS
   - export MALLOC_CHECK_=3
   - meson test -C build --num-processes $JOBS --no-rebuild
@@ -260,7 +260,7 @@ Fedora:
   # Fedora's default (hardened) flags, as the Fedora package uses; without
   # redhat-rpm-config rpm's generic flags would silently be used instead
   - rpm -q redhat-rpm-config
-  - CFLAGS="$(rpm --eval '%{build_cflags}')" LDFLAGS="$(rpm --eval '%{build_ldflags}')" meson setup build --buildtype=plain -Db_coverage=true -Dkerberos-tests=true -Doidc-auth=enabled
+  - CFLAGS="$(rpm --eval '%{build_cflags}')" LDFLAGS="$(rpm --eval '%{build_ldflags}')" meson setup build --buildtype=plain -Db_coverage=true -Dkerberos-tests=true -Doidc-auth=enabled -Dsaml-auth=enabled
   - ninja -C build -j$JOBS
   - COVERAGE=1 VERBOSE=1 meson test -C build --num-processes $JOBS --no-rebuild
   - ninja -C build coverage
@@ -351,7 +351,7 @@ seccomp/Fedora:
   script:
   - chmod -R o-w tests/data/raddb
   - git submodule update --init
-  - meson setup build -Dkerberos-tests=true -Doidc-auth=enabled -Dseccomp-trap=true
+  - meson setup build -Dkerberos-tests=true -Doidc-auth=enabled -Dsaml-auth=enabled -Dseccomp-trap=true
   - ninja -C build -j$JOBS
   - meson test -C build --num-processes $JOBS --no-rebuild
   tags:
@@ -529,7 +529,7 @@ static-analyzer/Fedora:
   stage: preliminaries
   image: $CI_REGISTRY/$BUILD_IMAGES_PROJECT:$FEDORA_BUILD
   script:
-  - meson setup build -Doidc-auth=enabled -Dlatency-stats=enabled -Dlocal-protobuf=true
+  - meson setup build -Doidc-auth=enabled -Dsaml-auth=enabled -Dlatency-stats=enabled -Dlocal-protobuf=true
   - scan-build --status-bugs -o scan-build-src ninja -C build -j$JOBS
   tags:
   - saas-linux-medium-amd64

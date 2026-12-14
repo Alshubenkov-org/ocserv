@@ -16,6 +16,7 @@ sources:
   - src/worker-sso.c
   - src/auth/sso.c
   - src/auth/openidconnect.c
+  - src/auth/saml.c
   - src/tlslib.c
   - doc/design.md#ipc-communication
   - doc/design.md#ipc-communication-for-sid-assignment
@@ -645,10 +646,11 @@ rejected like any malformed message (REQ-IPC-002).
 **Status:** DERIVED
 **Source:** src/sec-mod.c (`process_worker_packet`), src/sec-mod-auth.c
 (`handle_sec_sso_start`, `handle_sec_sso_finish`), src/worker-sso.c
-(`sso_get_login_url`, `get_oidc_callback_handler`)
-**Acceptance:** negative, local — present a callback a second time; confirm
-the worker receives a reply with `ok = false` and the browser is given no
-token. See tests/test-oidc-code-flow.
+(`sso_get_login_url`, `sso_finish_handler`)
+**Acceptance:** negative, local — present a callback, or an assertion, a
+second time; confirm the worker receives a reply with `ok = false` and the
+browser is given no token. See tests/test-oidc-code-flow and
+tests/test-saml-sso.
 **Links:** REQ-IPC-002, REQ-AUTH-AUTH-043
 
 ### REQ-IPC-091 — The values carried are checked by sec-mod, not trusted
@@ -657,37 +659,52 @@ token. See tests/test-oidc-code-flow.
 the following. `vhost` is resolved with `find_vhost()`, and only the
 browser-login functions of a method enabled on it are called. `state` is only
 looked up among pending requests, and `token` only among completed logins;
-an unknown value is refused. `code` is only percent-encoded into the request
-to the configured token endpoint. `strap_dh_pubkey` is only used to encrypt
-the token for that client. `remote_ip` is only used to count pending requests
-per address (REQ-IPC-092).
+an unknown value is refused. For OpenID Connect, `code` is only
+percent-encoded into the request to the configured token endpoint; for SAML
+it carries the `SAMLResponse`, which is only passed to ocserv-samld after it
+is checked to be base64 of at most `SAML_RESPONSE_MAX` bytes.
+`strap_dh_pubkey` is only used to encrypt the token for that client.
+`remote_ip` is only used to count pending requests per address (REQ-IPC-092),
+and SAML passes it to ocserv-samld only held to hex digits, `.` and `:`, as a
+numeric address, or as `unknown` when it is not one.
 **Strength:** MUST
 **Status:** DERIVED
 **Source:** src/auth/openidconnect.c (`oidc_sso_start`, `oidc_sso_finish`,
-`oidc_token_exchange`, `oidc_auth_init`)
+`oidc_token_exchange`, `oidc_auth_init`), src/auth/saml.c (`saml_sso_start`,
+`saml_sso_finish`, `saml_auth_init`), src/auth/sso.c
 **Acceptance:** negative, local — an unknown token, and the state of a
 completed login presented as a token; confirm each is refused. See
-tests/test-oidc-code-flow.
+tests/test-oidc-code-flow and tests/test-saml-sso.
 **Links:** REQ-AUTH-AUTH-039, REQ-AUTH-AUTH-043
 
 ### REQ-IPC-092 — The state these messages create, and the requests they lead to, are bounded
 
 **Requirement:** `SEC_SSO_START` creates a pending request; sec-mod MUST
-refuse it once `sso_max_pending` requests are pending overall, or
-`sso_max_pending_per_ip` from the client's address, and a pending request
-MUST expire after `sso_login_timeout` seconds. `SEC_SSO_FINISH` MUST take
-the request whatever the outcome, so that each `SEC_SSO_START` leads to at
-most one request to the token endpoint, which is bounded by
-`OIDC_CONNECT_TIMEOUT` and `OIDC_REQUEST_TIMEOUT` (5 and 10 seconds). As
-sec-mod is single threaded it is blocked for that time; the limits above
-bound how often that can happen. A completed login MUST expire after
+refuse it once the method's limit of pending requests is reached overall, or
+from the client's address (for OpenID Connect `sso_max_pending` and
+`sso_max_pending_per_ip`, for SAML `max-pending` and `max-pending-per-ip`),
+and a pending request MUST expire after the method's login timeout.
+`SEC_SSO_FINISH` MUST take the request whatever the outcome, so that each
+`SEC_SSO_START` leads to at most one request to the token endpoint, bounded
+by `OIDC_CONNECT_TIMEOUT` and `OIDC_REQUEST_TIMEOUT` (5 and 10 seconds). For
+SAML each `SEC_SSO_START` makes one call to ocserv-samld and leads to at most
+one more, each bounded by the configured `timeout`. As sec-mod is single
+threaded it is blocked for that time. The limits above bound how many logins
+are pending, not how often they are started, so for SAML the worker MUST also
+score a post to the assertion consumer whose assertion ocserv-samld verified
+and refused like a wrong password (`ban-points-wrong-password`), bounding how
+often one address can make sec-mod verify an assertion; `SEC_SSO_FINISH_REPLY`
+says so (`refused`). A post whose RelayState names no pending login costs
+sec-mod an HMAC and is not scored, as a browser may post the provider's answer
+twice. A completed login MUST expire after
 `SSO_CLAIM_TIMEOUT` seconds if not claimed. Expired entries MUST be dropped
 without visiting the others. Each sec-mod instance keeps its own requests
 (REQ-IPC-093), so the limits apply per instance.
 **Strength:** MUST
 **Status:** DERIVED
 **Source:** src/auth/sso.c (`sso_pending_add`, `sso_expire`,
-`sso_login_take`), src/auth/openidconnect.c (`oidc_token_exchange`)
+`sso_login_take`), src/auth/openidconnect.c (`oidc_token_exchange`),
+src/auth/saml.c (`saml_exchange`)
 **Acceptance:** negative, local — forms beyond either limit are refused, and
 served again once the pending requests expire; a callback presented twice
 leads to a single request at the provider. See tests/test-oidc-code-flow.

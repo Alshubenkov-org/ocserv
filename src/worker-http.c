@@ -84,6 +84,10 @@ static const struct known_urls_st known_urls[] = {
 	LL_IF("/sso/callback", get_oidc_callback_handler, NULL,
 	      oidc_browser_login_enabled),
 #endif /* SUPPORT_OIDC_AUTH */
+#ifdef SUPPORT_SAML_AUTH
+	LL_IF("/+CSCOE+/saml/sp/acs", NULL, post_saml_acs_handler,
+	      saml_login_enabled),
+#endif /* SUPPORT_SAML_AUTH */
 #ifdef SUPPORT_SSO_BROWSER
 	LL_IF("/+CSCOE+/saml_ac_login.html", get_sso_final_handler, NULL,
 	      sso_browser_login_enabled),

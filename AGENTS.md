@@ -135,6 +135,7 @@ meson test -C build test-pass
 | Option | Default | Description |
 |--------|---------|-------------|
 | `-Doidc-auth=enabled` | disabled | OpenID Connect authentication |
+| `-Dsaml-auth=enabled` | disabled | SAML authentication, via ocserv-samld |
 | `-Dpam=disabled` | auto | PAM authentication |
 | `-Dradius=disabled` | auto | RADIUS authentication/accounting |
 | `-Dseccomp=disabled` | auto | seccomp worker isolation |
@@ -276,7 +277,7 @@ VERBOSE=1 contrib/run-test-suite-vng.sh --no-install --tests kerberos
 - **Main server**: `main.c`, `main-*.c`
 - **Security module**: `sec-mod.c`, `sec-mod-*.c`
 - **Worker**: `worker.c`, `worker-*.c`
-- **Auth modules**: `auth/` — PAM, GSSAPI, RADIUS, OIDC, plain password; `auth/sso.c` holds the browser login
+- **Auth modules**: `auth/` — PAM, GSSAPI, RADIUS, OIDC, SAML, plain password; `auth/sso.c` holds the browser login shared by OIDC and SAML
 - **Accounting modules**: `acct/` — PAM, RADIUS
 - **Configuration**: `config.c` (global options), `subconfig.c` (per-module bracketed options)
 - **TLS**: `tlslib.c` — GnuTLS wrapper
@@ -480,6 +481,7 @@ Before working on a subsystem, read the relevant doc:
 | IPC / process communication | `doc/design.md` |
 | RADIUS auth or accounting | `doc/README-radius.md` |
 | OpenID Connect auth | `doc/README-oidc.md` |
+| SAML auth | `doc/README-saml.md` |
 | Cisco SVC / AnyConnect compatibility | `doc/README-cisco-svc.md` |
 
 ---

@@ -26,26 +26,13 @@
 #include "common/hmac.h"
 
 /*
- * The browser login of the authentication methods which offer one (OIDC
- * with mode=browser): the requests waiting for the browser to come
- * back, and the completed logins waiting for the client to claim them.
- *
- * A login is created when the client is handed the login URL. It is named
- * by its state, which travels through the browser and the identity provider,
- * and waits in the pending table until the provider's answer takes it. Once
- * the method has established the identity, the login moves to the claim
- * table under a fresh token, handed only to the browser which completed it,
- * which the client presents once to open its session.
- *
- * The state and the token are the index of the sec-mod instance which holds
- * the login, a random value and a tag, hex encoded. The browser and the
- * client may reach the server from different addresses, and so be served by
- * workers talking to different instances, which use the index to reach the
- * right one. The value comes back through a worker, which is not trusted, so
- * the tag authenticates it with a key only main and the sec-mod instances
- * have (REQ-GEN-SEC-003): it is the HMAC of the label of the kind of value,
- * the index and the random value, truncated to the method's tag size. The
- * label keeps a state from being presented as a token.
+ * The browser login shared by OIDC (mode=browser) and SAML: pending logins,
+ * named by their state, wait for the provider's answer, and completed ones
+ * for the client to claim them with a token. A state or token holds the
+ * index of the sec-mod instance that has the login, as the browser and the
+ * client may reach different instances, and is authenticated by an HMAC
+ * under the key main and sec-mod share (REQ-GEN-SEC-003), which covers the
+ * kind of value so that a state cannot be presented as a token.
  */
 
 /* The defaults of a method which does not set its own. */

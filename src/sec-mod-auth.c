@@ -953,11 +953,18 @@ int handle_sec_sso_finish(int cfd, sec_mod_st *sec, const SecSsoFinishMsg *req)
 	if (amod == NULL) {
 		seclog(sec, LOG_NOTICE,
 		       "no authentication method supports a browser login");
-	} else if (amod->sso_finish(auth_ctx, lpool, &sec->sso_key, req->code,
-				    req->state, &token, &sso_token) == 0) {
-		rep.ok = 1;
-		rep.token = token;
-		rep.sso_token = sso_token;
+	} else {
+		ret = amod->sso_finish(auth_ctx, lpool, &sec->sso_key,
+				       req->code, req->state, &token,
+				       &sso_token);
+		if (ret == 0) {
+			rep.ok = 1;
+			rep.token = token;
+			rep.sso_token = sso_token;
+		} else if (ret == ERR_AUTH_FAIL) {
+			rep.has_refused = 1;
+			rep.refused = 1;
+		}
 	}
 
 	ret = send_msg(

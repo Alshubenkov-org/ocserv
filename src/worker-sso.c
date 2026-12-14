@@ -43,7 +43,7 @@
 /*
  * Whether the OpenID Connect browser login is offered on this virtual host,
  * that is, whether its OpenID Connect method is configured with
- * mode=browser. There is at most one OpenID Connect method. The
+ * mode=browser. There is at most one OpenID Connect or SAML method. The
  * configured methods are checked rather than the enabled ones, as the
  * worker disables a method once it fails over to the next one.
  */
@@ -62,10 +62,25 @@ bool oidc_browser_login_enabled(worker_st *ws)
 	return false;
 }
 
+/* Whether a SAML method, whose only login is the browser one, is configured. */
+bool saml_login_enabled(worker_st *ws)
+{
+	unsigned int i;
+
+	for (i = 0; i < WSSCONFIG(ws)->auth_methods; i++) {
+		if (WSSCONFIG(ws)->auth[i].type & AUTH_TYPE_SAML)
+			return true;
+	}
+
+	return false;
+}
+
 /* Whether any browser login is offered on this virtual host. */
 bool sso_browser_login_enabled(worker_st *ws)
 {
-	return oidc_browser_login_enabled(ws);
+	if (oidc_browser_login_enabled(ws))
+		return true;
+	return saml_login_enabled(ws);
 }
 
 /*
@@ -221,9 +236,13 @@ int get_sso_final_handler(worker_st *ws, unsigned int http_ver)
  * sec-mod, which establishes the identity and returns a fresh token; the
  * token is handed only to this browser.
  */
+/* what sso_finish_handler() returns for a login the provider's daemon refused */
+#define SSO_REFUSED (-3)
+
 static int sso_finish_handler(worker_st *ws, unsigned int http_ver, char *code,
 			      char *state)
 {
+	int failure = -1;
 	SecSsoFinishMsg req = SEC_SSO_FINISH_MSG__INIT;
 	SecSsoFinishReplyMsg *rep = NULL;
 	const char *secret = "";
@@ -272,6 +291,8 @@ static int sso_finish_handler(worker_st *ws, unsigned int http_ver, char *code,
 
 	if (!rep->ok || (rep->token == NULL && rep->sso_token == NULL)) {
 		oclog(ws, LOG_INFO, "the browser login was not accepted");
+		if (rep->has_refused && rep->refused)
+			failure = SSO_REFUSED;
 		goto fail;
 	}
 
@@ -362,7 +383,7 @@ fail:
 	if (rep != NULL)
 		sec_sso_finish_reply_msg__free_unpacked(rep, &pa);
 	talloc_free(secret_param);
-	return -1;
+	return failure;
 }
 
 #ifdef SUPPORT_OIDC_AUTH
@@ -383,5 +404,67 @@ int get_oidc_callback_handler(worker_st *ws, unsigned int http_ver)
 	return ret;
 }
 #endif /* SUPPORT_OIDC_AUTH */
+
+#ifdef SUPPORT_SAML_AUTH
+/* Drop ASCII whitespace in place: a provider may wrap the base64. */
+static void saml_strip_space(char *s)
+{
+	char *out = s;
+
+	for (; *s != 0; s++) {
+		if (*s != ' ' && *s != '\t' && *s != '\r' && *s != '\n')
+			*out++ = *s;
+	}
+	*out = 0;
+}
+
+/*
+ * The assertion consumer: the provider has the browser post the assertion
+ * here, with the state as its RelayState. The assertion is passed on as it
+ * came, less any line wrapping; sec-mod has ocserv-samld verify it. An
+ * assertion ocserv-samld verified and refused scores like a wrong password.
+ */
+int post_saml_acs_handler(worker_st *ws, unsigned int http_ver)
+{
+	char *saml_response = NULL;
+	char *state = NULL;
+	int ret = -1;
+
+	if (parse_reply(ws, ws->req.body, ws->req.body_length, "SAMLResponse",
+			sizeof("SAMLResponse") - 1, NULL, 0,
+			&saml_response) < 0 ||
+	    parse_reply(ws, ws->req.body, ws->req.body_length, "RelayState",
+			sizeof("RelayState") - 1, NULL, 0, &state) < 0 ||
+	    saml_response[0] == 0 || state[0] == 0) {
+		oclog(ws, LOG_INFO,
+		      "SAML assertion without SAMLResponse or RelayState");
+		goto cleanup;
+	}
+
+	saml_strip_space(saml_response);
+
+	/* it must fit in one message to sec-mod */
+	if (strlen(saml_response) > SAML_RESPONSE_MAX) {
+		oclog(ws, LOG_INFO, "SAML assertion too large");
+		goto cleanup;
+	}
+
+	ret = sso_finish_handler(ws, http_ver, saml_response, state);
+
+cleanup:
+	/*
+	 * An assertion ocserv-samld verified and refused cost it the check,
+	 * and is scored. Nothing else is: a RelayState naming no pending login
+	 * is refused by sec-mod for an HMAC, and the Android browser replays
+	 * the provider's post with a spent one after every login.
+	 */
+	if (ret == SSO_REFUSED)
+		ws_add_score_to_ip(ws, WSRCONFIG(ws)->ban_points_wrong_password,
+				   0, 0);
+	talloc_free(saml_response);
+	talloc_free(state);
+	return ret;
+}
+#endif /* SUPPORT_SAML_AUTH */
 
 #endif /* SUPPORT_SSO_BROWSER */

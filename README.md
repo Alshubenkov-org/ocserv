@@ -162,6 +162,7 @@ Common options:
 | Option                     | Default    | Description                              |
 |----------------------------|------------|------------------------------------------|
 | `-Doidc-auth=enabled`      | disabled   | OpenID Connect authentication            |
+| `-Dsaml-auth=enabled`      | disabled   | SAML authentication, via ocserv-samld    |
 | `-Dlatency-stats=enabled`  | disabled   | Latency statistics gathering             |
 | `-Dpam=disabled`           | auto       | PAM authentication                       |
 | `-Dradius=disabled`        | auto       | RADIUS authentication/accounting         |

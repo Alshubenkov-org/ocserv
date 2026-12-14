@@ -48,8 +48,8 @@ The auth-module vtable (`src/sec-mod-auth.h`), per-method authentication
 requirements, and the certificate defense-in-depth/group-selection logic
 formerly numbered `REQ-SECMOD-AUTH-001..006` have moved to
 `internal/authentication.md` as `REQ-AUTH-AUTH-001..006`, alongside a full
-per-method (plain/PAM/RADIUS/GSSAPI/OIDC/certificate) requirements pass. The
-old IDs are kept reserved (not reused) for citation stability:
+per-method (plain/PAM/RADIUS/GSSAPI/OIDC/SAML/certificate) requirements pass.
+The old IDs are kept reserved (not reused) for citation stability:
 
 | Old ID | New ID |
 |--------|--------|
@@ -447,7 +447,7 @@ entry, including entries that never reached `PS_AUTH_COMPLETED`.
   located in this pass; group_list appears used only by occtl-facing group
   enumeration, not the auth state machine. Add requirements once call sites
   are confirmed.]`
-- **PAM/RADIUS/GSSAPI/OIDC module-specific behaviors** (e.g. PAM
+- **PAM/RADIUS/GSSAPI/OIDC/SAML module-specific behaviors** (e.g. PAM
   conversation function quirks, RADIUS Access-Challenge mapping to
   `ERR_AUTH_CONTINUE`) are intentionally out of scope here — they implement
   the `auth_mod_st` contract above and should get their own
