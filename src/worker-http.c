@@ -678,12 +678,20 @@ ciphersuite12_finish:
 
 	case HEADER_CSTP_BASE_MTU: {
 		unsigned long v = strtoul((char *)value, NULL, 10);
-		req->link_mtu = (v <= MAX_MSG_SIZE) ? (unsigned int)v : 0;
+
+		if (v <= MAX_TLS_RECORD_SIZE)
+			req->link_mtu = v;
+		else
+			req->link_mtu = 0;
 		break;
 	}
 	case HEADER_CSTP_MTU: {
 		unsigned long v = strtoul((char *)value, NULL, 10);
-		req->tunnel_mtu = (v <= MAX_MSG_SIZE) ? (unsigned int)v : 0;
+
+		if (v <= MAX_TLS_RECORD_SIZE)
+			req->tunnel_mtu = v;
+		else
+			req->tunnel_mtu = 0;
 		break;
 	}
 	case HEADER_CSTP_ATYPE:

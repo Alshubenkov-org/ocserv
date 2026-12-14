@@ -50,6 +50,9 @@
 
 #define MAX_MSG_SIZE 16 * 1024
 
+/* The largest TLS or DTLS record, which bounds the MTU a peer may claim. */
+#define MAX_TLS_RECORD_SIZE (16 * 1024)
+
 #define DTLS_PROTO_INDICATOR "PSK-NEGOTIATE"
 
 typedef enum { SOCK_TYPE_TCP, SOCK_TYPE_UDP, SOCK_TYPE_UNIX } sock_type_t;
