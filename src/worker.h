@@ -164,6 +164,8 @@ struct http_req_st {
 	char strap_dh_pubkey[STRAP_DH_PUBKEY_SIZE];
 	/* the token the final page hands to an external browser's client */
 	char sso_handoff[SSO_HANDOFF_COOKIE_SIZE];
+	/* what signs the browser's session out at the identity provider */
+	char sso_logout[SSO_LOGOUT_HINT_MAX + 1];
 	char user_agent[MAX_AGENT_NAME];
 	unsigned int user_agent_type;
 
@@ -404,6 +406,7 @@ int sso_complete_auth(worker_st *server, unsigned int http_ver,
 		      const char *token);
 int get_sso_final_handler(worker_st *server, unsigned int http_ver);
 int get_sso_logout_handler(worker_st *server, unsigned int http_ver);
+int post_sso_logout_handler(worker_st *server, unsigned int http_ver);
 int get_sso_logout_final_handler(worker_st *server, unsigned int http_ver);
 #endif /* SUPPORT_SSO_BROWSER */
 #ifdef SUPPORT_OIDC_AUTH

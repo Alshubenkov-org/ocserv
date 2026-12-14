@@ -92,8 +92,8 @@ static const struct known_urls_st known_urls[] = {
 #ifdef SUPPORT_SSO_BROWSER
 	LL_IF("/+CSCOE+/saml_ac_login.html", get_sso_final_handler, NULL,
 	      sso_browser_login_enabled),
-	LL_IF("/+CSCOE+/saml/sp/logout", get_sso_logout_handler, NULL,
-	      sso_browser_login_enabled),
+	LL_IF("/+CSCOE+/saml/sp/logout", get_sso_logout_handler,
+	      post_sso_logout_handler, sso_browser_login_enabled),
 	LL_IF("/+CSCOE+/saml_ac_logout.html", get_sso_logout_final_handler,
 	      NULL, sso_browser_login_enabled),
 #endif /* SUPPORT_SSO_BROWSER */
@@ -816,6 +816,11 @@ ciphersuite12_finish:
 						 URL_UNRESERVED_CHARS "%+",
 						 req->sso_handoff,
 						 sizeof(req->sso_handoff));
+			} else if (strncmp(p, "acSsoLogout=", 12) == 0) {
+				sso_cookie_value(p + 12, tmplen - 12,
+						 SSO_LOGOUT_HINT_CHARS,
+						 req->sso_logout,
+						 sizeof(req->sso_logout));
 			}
 
 			str = NULL;
@@ -1069,8 +1074,9 @@ void http_req_reset(worker_st *ws)
 	ws->req.header_bytes = 0;
 	ws->req.spnego_set = 0;
 	ws->req.url[0] = 0;
-	/* a cookie, which the next request on the connection may not carry */
+	/* cookies, which the next request on the connection may not carry */
 	ws->req.sso_handoff[0] = 0;
+	ws->req.sso_logout[0] = 0;
 
 	ws->req.header_state = HTTP_HEADER_INIT;
 	str_reset(&ws->req.header);

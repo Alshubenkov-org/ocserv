@@ -27,6 +27,20 @@ Whatever ocserv-samld answers, only a reply which is exactly one of its document
 
 Every client is offered this login, as SAML has no other: the Cisco iOS client does not announce `single-sign-on-v2`, yet runs the login it is handed.
 
+## Signing out
+
+When the user disconnects, the Cisco clients open the sign-out the login form names, `/+CSCOE+/saml/sp/logout`, in a browser. When ocserv-samld is configured with the provider's SingleLogoutService (`idp_slo_url`), the session at the provider ends too, as a Cisco headend with a sign-out URL does:
+
+1. With the assertion, ocserv-samld returns a logout hint: what a `LogoutRequest` names, the NameID and the session index. The worker gives it to the browser in a cookie sent only to the sign-out, for a day, and never at another site's behest (`SameSite=Strict`), as it signs the user out of the provider.
+2. When the browser opens the sign-out, the worker hands the hint to the security module, which asks ocserv-samld (`op: logout`) for the URL of the provider's sign-out, carrying an unsigned `LogoutRequest` in the HTTP-Redirect binding, and the browser is sent there; the cookie is cleared.
+3. The provider ends the session and sends the browser back to the sign-out with its `LogoutResponse`, which ends on the page saying the user is signed out. The provider must be told that URL as the service provider's single logout service for the HTTP-Redirect binding, which the `LogoutRequest` uses; with camouflage, with the secret as its first query parameter, as for the assertion consumer. A post to the sign-out is accepted as well.
+
+A request from the provider -- its answer, or a sign-out of its own -- only ever ends on that page, as ocserv answers no `LogoutRequest`. A provider should therefore not send its other services' sign-outs through ocserv: in Keycloak, the client has "Front channel logout" off, and no "Logout Service POST Binding URL", without which Keycloak makes no server-side sign-out call to ocserv either; "Force POST binding" is off, so that its answer follows the request's binding, while the assertion still comes by the binding the `AuthnRequest` names.
+
+The hint comes back from the browser and is not trusted: ocserv holds it to the base64url alphabet, and ocserv-samld refuses anything it could not have given. The `LogoutRequest` built from it is unsigned, so it is one anybody holding the hint could send the provider, and a provider which ends a session by its `SessionIndex` alone (Keycloak does, for a browser without its cookies) makes the hint a capability to sign the user out while the session lasts. It is kept where only the user's browser has it: `HttpOnly` and sent only to the sign-out, and it is logged only with the request headers at the `sensitive` debug level, as cookies are. `SameSite=Strict` is per site, not per origin, so a page of another origin of the same site can still open the sign-out in the user's browser and sign them out of the provider.
+
+Without `idp_slo_url` the sign-out ends on that page directly, and the session at the provider outlives the VPN's, so the next login may complete without a prompt. ocserv-samld's `force_authn` has the provider authenticate the user on every login instead, whatever session it holds.
+
 ## Configuration
 
 | Suboption | Default | Meaning |

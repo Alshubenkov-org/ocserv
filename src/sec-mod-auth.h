@@ -64,7 +64,13 @@ typedef struct auth_mod_st {
 	 * any other failure */
 	int (*sso_finish)(void *vctx, void *pool, const sso_key_data_st *kd,
 			  const char *code, const char *state, char **token,
-			  char **sso_token, unsigned int *handoff);
+			  char **sso_token, unsigned int *handoff,
+			  char **logout_hint);
+	/* optional: where to send a browser to end, at the provider, the
+	 * session of a login which sso_finish gave a logout hint for; 0, or
+	 * ERR_AUTH_FAIL for a hint refused, or -1 when it cannot be asked */
+	int (*sso_logout)(void *vctx, void *pool, const char *logout_hint,
+			  char **url);
 } auth_mod_st;
 
 void main_auth_init(main_server_st *s);

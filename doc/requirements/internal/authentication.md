@@ -1430,20 +1430,38 @@ larger than `SAML_REPLY_MAX`, an unknown, missing or duplicate key, an escape,
 trailing data, `ok: false`, or `ok: true` with an error — MUST refuse the
 login. As SAML has no other login, every client MUST be offered the browser
 login, whether or not it announces `single-sign-on-v2` (the Cisco iOS client
-does not). `saml_auth_init()` MUST accept only the token of
+does not). A `logout_hint` in the reply MUST be held to the base64url
+alphabet and `.` and to `SSO_LOGOUT_HINT_MAX` bytes or the login refused;
+the worker MUST give it to the browser completing the login in a
+`Secure; HttpOnly; SameSite=Strict` cookie whose path is the sign-out, and at
+a sign-out which is neither a post nor carries a `SAMLRequest` or
+`SAMLResponse` (the provider's) MUST hand a cookie of that alphabet, and no
+other, to the security module,
+which asks ocserv-samld (`op: logout`) for the provider's sign-out URL,
+held to the rules of the login URL; the browser MUST be sent there when
+there is one and to the sign-out page otherwise, and the cookie cleared
+either way. `saml_auth_init()` MUST accept only the token of
 a completed login (REQ-AUTH-AUTH-039), and `saml_auth_pass()` MUST always
 fail. `saml_auth_group()` MUST place the session in the group the assertion
 carried and refuse any other the client asks for.
 **Strength:** MUST
 **Status:** DERIVED
 **Source:** src/auth/saml.c (`saml_sso_start`, `saml_sso_finish`,
-`saml_start`, `saml_validate`, `saml_parse_reply`, `saml_exchange`,
+`saml_sso_logout`, `saml_start`, `saml_validate`, `saml_logout`,
+`saml_parse_reply`, `saml_exchange`,
 `saml_auth_init`, `saml_auth_group`), src/worker-sso.c
-(`post_saml_acs_handler`, `saml_login_enabled`), src/worker-auth.c
+(`post_saml_acs_handler`, `saml_login_enabled`, `get_sso_logout_handler`),
+src/sec-mod-auth.c (`handle_sec_sso_logout`), src/worker-auth.c
 (`sso_wants_browser_login`, `sso_refuse`), src/worker-http.c
 **Acceptance:** positive, local — against tests/saml-mock-samld.py, a login
 through the browser and through an external browser completes, in the group
-the assertion carried, and the request ID of the login reaches the daemon.
+the assertion carried, and the request ID of the login reaches the daemon;
+the sign-out sends the browser to the provider's with the login's hint, once,
+from a cookie for the sign-out alone kept a day, the longest hint included,
+and the provider's way back ends on the sign-out page. negative — a hint
+outside the alphabet refuses the login, and a forged or overlong cookie never
+reaches the daemon, nor does the cookie when the provider's request comes by
+either binding; a hint the daemon refuses ends on the sign-out page.
 negative — a token or a state presented twice, the state used as a token, an
 assertion answering another login's request, a forged, missing or foreign
 RelayState, a `SAMLResponse` that is not base64, a refusal, a reply that is

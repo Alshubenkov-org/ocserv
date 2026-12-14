@@ -29,6 +29,9 @@
   and verifies the assertions (doc/README-saml.md).
 - The browser login of OpenID Connect and SAML works with Cisco Secure
   Client's system browser, including on iOS and Android.
+- The browser login names a sign-out page, which Cisco Secure Client opens
+  on disconnect; with SAML it can also end the session at the identity
+  provider.
 
 
 * Version 1.6.1 (released 2026-12-05)

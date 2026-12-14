@@ -18,6 +18,10 @@ accept, "contradiction" gets ok:true with an error, "silent" gets no reply
 at all, and the others get a reply ocserv must not recognise (MISSHAPEN).
 "start" misbehaves the same way while the control file names one of
 START_MODES.
+
+Every login gets a logout hint naming its user, except "badhint", which
+gets one ocserv must not accept. "logout" answers with a sign-out URL which
+carries the hint, and refuses the hint of the user "refused".
 """
 
 import argparse
@@ -31,6 +35,12 @@ import sys
 import threading
 
 LOGIN_URL = "https://idp.example.com/sso"
+LOGOUT_URL = "https://idp.example.com/slo"
+
+
+def logout_hint(user):
+    part = base64.urlsafe_b64encode(user.encode()).decode().rstrip("=")
+    return "%s.Zg...c2Vzc2lvbg" % part
 
 
 def reply(conn, obj):
@@ -91,7 +101,16 @@ def validate(req):
     out = {"v": 1, "ok": True, "username": user, "error": None}
     if group:
         out["group"] = group
+    out["logout_hint"] = "a<b" if user == "badhint" else logout_hint(user)
     return out
+
+
+def logout(req):
+    hint = req.get("logout_hint", "")
+    if hint == logout_hint("refused"):
+        return {"v": 1, "ok": False, "url": None, "error": "bad_hint"}
+    return {"v": 1, "ok": True, "url": "%s?SAMLRequest=%s" % (LOGOUT_URL, hint),
+            "error": None}
 
 
 # What "start" answers instead of a login URL, by the control file's content.
@@ -138,6 +157,8 @@ def serve(conn, log, control):
             out = start(req, control)
         elif req.get("op") == "validate":
             out = validate(req)
+        elif req.get("op") == "logout":
+            out = logout(req)
         else:
             out = {"v": 1, "ok": False, "username": None, "error": "malformed"}
         if out is not None:

@@ -406,6 +406,20 @@ static int process_worker_packet(void *pool, int cfd, pid_t pid,
 		sec_sso_finish_msg__free_unpacked(tmsg, &pa);
 		return ret;
 	}
+	case CMD_SEC_SSO_LOGOUT: {
+		SecSsoLogoutMsg *tmsg;
+
+		tmsg = sec_sso_logout_msg__unpack(&pa, data.size, data.data);
+		if (tmsg == NULL) {
+			seclog(sec, LOG_INFO,
+			       "error unpacking sso logout message");
+			return -1;
+		}
+
+		ret = handle_sec_sso_logout(cfd, sec, tmsg);
+		sec_sso_logout_msg__free_unpacked(tmsg, &pa);
+		return ret;
+	}
 	case RESUME_STORE_REQ: {
 		SessionResumeStoreReqMsg *smsg;
 

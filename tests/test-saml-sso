@@ -51,7 +51,7 @@ start_mock() {
 
 cleanup_all() {
 	test -n "${MOCKPID}" && kill ${MOCKPID} 2>/dev/null
-	rm -f ${COOKIEJAR} ${COOKIEJAR}.page ${SESSIONS}.before ${SESSIONS}.after
+	rm -f ${COOKIEJAR} ${COOKIEJAR}.page ${COOKIEJAR}.headers ${SESSIONS}.before ${SESSIONS}.after
 	rm -f ${STRAPKEY} ${OTHERKEY} ${SAML_LOG}
 	rm -rf "${SAML_DIR}"
 }
@@ -124,11 +124,11 @@ sys.stdout.write("SAMLResponse=" + u.quote(open(sys.argv[1]).read(), safe="")
                  + "&RelayState=" + u.quote(sys.argv[2], safe=""))' \
 		${COOKIEJAR}.value "$2" >${COOKIEJAR}.body
 	eval ${CURL} --cookie ${COOKIEJAR} --cookie-jar ${COOKIEJAR} \
-		--dump-header - --output ${COOKIEJAR}.page \
+		--dump-header ${COOKIEJAR}.headers --output ${COOKIEJAR}.page \
 		"'https://${ADDRESS}:${PORT}/+CSCOE+/saml/sp/acs$3'" \
-		--data-binary "@${COOKIEJAR}.body" |
-		sed -n -e 's/^[Ll]ocation: *//p' -e 's/^[Rr]efresh: *0; *url=//p' |
-		tr -d '\r'
+		--data-binary "@${COOKIEJAR}.body"
+	sed -n -e 's/^[Ll]ocation: *//p' -e 's/^[Rr]efresh: *0; *url=//p' \
+		${COOKIEJAR}.headers | tr -d '\r'
 	rm -f ${COOKIEJAR}.value ${COOKIEJAR}.body
 }
 
@@ -342,7 +342,7 @@ echo "OK"
 # ok:true with a usable user name, completes a login. Each assertion must
 # reach the daemon, so that it is its answer which is refused.
 for user in refused unsafe contradiction silent garbage dupkey escape \
-	trailing unknown oversize; do
+	trailing unknown oversize badhint; do
 	echo "Checking that the login fails closed when the daemon answers '${user}'"
 	BEFORE=$(validations)
 	if test -n "$(login ${user} Developers)"; then
@@ -588,6 +588,117 @@ if test "${WHERE}" != "${LOGOUT_FINAL}"; then
 fi
 if ! eval ${CURL} "'https://${ADDRESS}:${PORT}${LOGOUT_FINAL}'" | grep -q 'signed out'; then
 	fail $PID "The sign-out page is not served"
+fi
+echo "OK"
+
+echo "Checking that the sign-out ends the session at the identity provider"
+TOKEN=$(login alice Developers)
+# HttpOnly, for the sign-out alone, Secure, and kept for a day
+COOKIE=$(grep 'acSsoLogout' ${COOKIEJAR})
+set -- ${COOKIE}
+if test "${3}" != "/+CSCOE+/saml/sp/logout" || test "${4}" != "TRUE" ||
+	test "${5}" -lt "$(($(date +%s) + 86000))" ||
+	! echo "${1}" | grep -q '^#HttpOnly_'; then
+	fail $PID "The sign-out cookie is not the one expected: ${COOKIE}"
+fi
+# and sent at no other site's behest
+if ! grep -q '^Set-Cookie: acSsoLogout=.*; SameSite=Strict' ${COOKIEJAR}.headers; then
+	fail $PID "The sign-out cookie is not SameSite=Strict: $(grep acSsoLogout ${COOKIEJAR}.headers)"
+fi
+sign_out() {
+	eval ${CURL} --cookie ${COOKIEJAR} --cookie-jar ${COOKIEJAR} \
+		--dump-header - --output /dev/null \
+		"'https://${ADDRESS}:${PORT}/+CSCOE+/saml/sp/logout$1'" |
+		sed -n 's/^[Ll]ocation: *//p' | tr -d '\r'
+}
+WHERE=$(sign_out)
+case "${WHERE}" in
+"https://idp.example.com/slo?SAMLRequest=YWxpY2U.Zg...c2Vzc2lvbg") ;;
+*) fail $PID "The browser was not sent to sign out at the provider: ${WHERE}" ;;
+esac
+if ! grep -q '"op": "logout", "logout_hint": "YWxpY2U.Zg...c2Vzc2lvbg"' ${SAML_LOG}; then
+	fail $PID "The daemon was not asked for the sign-out: $(tail -3 ${SAML_LOG})"
+fi
+# used once: the provider's way back ends on the sign-out page
+if grep -q 'acSsoLogout' ${COOKIEJAR} ||
+	test "$(sign_out '?SAMLResponse=x')" != "/+CSCOE+/saml_ac_logout.html"; then
+	fail $PID "The sign-out was not used once"
+fi
+echo "OK"
+
+echo "Checking that the provider's requests, by either binding, end here"
+TOKEN=$(login alice Developers)
+BEFORE=$(grep -c '"op": "logout"' ${SAML_LOG})
+if test "$(sign_out '?SAMLRequest=x')" != "/+CSCOE+/saml_ac_logout.html"; then
+	fail $PID "The provider's sign-out was not answered with the sign-out page"
+fi
+# a request the cookie did not serve leaves it, or any site could clear it
+if ! grep -q 'acSsoLogout' ${COOKIEJAR}; then
+	fail $PID "The provider's sign-out cleared the sign-out cookie"
+fi
+TOKEN=$(login alice Developers)
+if test "$(sign_out '?SAMLResponse=x')" != "/+CSCOE+/saml_ac_logout.html"; then
+	fail $PID "The provider's answer was not answered with the sign-out page"
+fi
+TOKEN=$(login alice Developers)
+WHERE=$(eval ${CURL} --cookie ${COOKIEJAR} --dump-header - --output /dev/null \
+	--data "SAMLResponse=x" "'https://${ADDRESS}:${PORT}/+CSCOE+/saml/sp/logout'" |
+	sed -n 's/^[Ll]ocation: *//p' | tr -d '\r')
+if test "${WHERE}" != "/+CSCOE+/saml_ac_logout.html" ||
+	test "$(grep -c '"op": "logout"' ${SAML_LOG})" != "${BEFORE}"; then
+	fail $PID "The provider's answer by post was not ended here: ${WHERE}"
+fi
+echo "OK"
+
+echo "Checking the longest sign-out cookie, and one past it"
+LONGEST=$(head -c 1284 /dev/zero | tr '\0' a)
+BEFORE=$(grep -c '"op": "logout"' ${SAML_LOG})
+eval ${CURL} --header "'Cookie: acSsoLogout=${LONGEST}'" --output /dev/null \
+	"'https://${ADDRESS}:${PORT}/+CSCOE+/saml/sp/logout'"
+if test "$(grep -c '"op": "logout"' ${SAML_LOG})" != "$((BEFORE + 1))"; then
+	fail $PID "The longest sign-out cookie did not reach the daemon"
+fi
+echo "OK"
+
+echo "Checking that a sign-out the daemon refuses, or a forged one, ends here"
+for value in "$(printf %s refused | base64 | tr -d =).Zg...c2Vzc2lvbg" 'a<b' "${LONGEST}a"; do
+	BEFORE=$(grep -c '"op": "logout"' ${SAML_LOG})
+	WHERE=$(eval ${CURL} --header "'Cookie: acSsoLogout=${value}'" --dump-header - \
+		--output /dev/null "'https://${ADDRESS}:${PORT}/+CSCOE+/saml/sp/logout'" |
+		sed -n 's/^[Ll]ocation: *//p' | tr -d '\r')
+	if test "${WHERE}" != "/+CSCOE+/saml_ac_logout.html"; then
+		fail $PID "The sign-out with ${value} went to ${WHERE}"
+	fi
+	AFTER=$(grep -c '"op": "logout"' ${SAML_LOG})
+	case "${value}" in
+	*'<'* | aaaa*)
+		if test "${AFTER}" != "${BEFORE}"; then
+			fail $PID "A forged sign-out reached the daemon"
+		fi
+		;;
+	esac
+done
+echo "OK"
+
+echo "Checking that a sign-out with a refused hint is scored"
+# a sign-out, with the cookie $1 if one is given
+signout() {
+	eval ${CURL} ${1:+--header "'Cookie: acSsoLogout=$1'"} --output /dev/null \
+		"'https://${ADDRESS}:${PORT}/+CSCOE+/saml/sp/logout'"
+}
+PLAIN=$(score_delta signout)
+SIGNED_OUT=$(score_delta signout "YWxpY2U.Zg...c2Vzc2lvbg")
+REFUSED=$(score_delta signout "$(printf %s refused | base64 | tr -d =).Zg...c2Vzc2lvbg")
+# one the server cannot ask about is not the client's doing
+kill ${MOCKPID}
+wait ${MOCKPID} 2>/dev/null
+MOCKPID=
+rm -f "${SAML_SOCKET}"
+UNASKED=$(score_delta signout "YWxpY2U.Zg...c2Vzc2lvbg")
+start_mock
+if test "${SIGNED_OUT}" != "${PLAIN}" || test "${REFUSED}" != "$((PLAIN + 10))" ||
+	test "${UNASKED}" != "${PLAIN}"; then
+	fail $PID "Expected sign-outs to score ${PLAIN}, ${PLAIN}, +10 and ${PLAIN}, got ${PLAIN}, ${SIGNED_OUT}, ${REFUSED} and ${UNASKED}"
 fi
 echo "OK"
 

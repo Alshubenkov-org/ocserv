@@ -172,6 +172,7 @@ void handle_sec_auth_ban_ip_reply(sec_mod_st *sec, const BanIpReplyMsg *msg);
 int handle_sec_auth_init(int cfd, sec_mod_st *sec, const SecAuthInitMsg *req,
 			 pid_t pid);
 int handle_sec_sso_start(int cfd, sec_mod_st *sec, const SecSsoStartMsg *req);
+int handle_sec_sso_logout(int cfd, sec_mod_st *sec, const SecSsoLogoutMsg *req);
 int handle_sec_sso_finish(int cfd, sec_mod_st *sec, const SecSsoFinishMsg *req);
 int handle_sec_auth_cont(int cfd, sec_mod_st *sec, const SecAuthContMsg *req);
 int handle_secm_session_open_cmd(sec_mod_st *sec, int fd,

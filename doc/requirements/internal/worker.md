@@ -467,7 +467,8 @@ which calls `ws_add_score_to_ip(ws, 0, 1, reason)` only after committing to
 whatever `reply->reply` is); the `final == 0` call sites, src/worker-kkdcp.c
 (`post_kkdcp_handler`, `ban_points_kkdcp`) and src/worker-sso.c
 (`post_saml_acs_handler`, `ban_points_wrong_password` for an assertion
-ocserv-samld refuses);
+ocserv-samld refuses; `sso_logout`, `ban_points_wrong_password` for a sign-out
+whose hint ocserv-samld refuses);
 src/ipc.proto (`ban_ip_reply_msg.reply`: "whether to disconnect the user");
 src/main-worker-cmd.c (the `CMD_BAN_IP` case: `reply.reply =
 AUTH__REP__FAILED` iff `add_str_ip_to_ban_list()` reports the score now

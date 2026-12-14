@@ -207,8 +207,9 @@ is why OIDC support needs GnuTLS 3.8.2 or later.
 The browser login form also names a sign-out, `/+CSCOE+/saml/sp/logout`,
 which the Cisco clients open in a browser when the user disconnects; it
 ends on a page saying the user is signed out. The VPN session has ended by
-then. The user is not signed out at the provider, so the next login may
-complete without a prompt.
+then. With OpenID Connect the user is not signed out at the provider, so the
+next login may complete without a prompt; with SAML the provider's session
+can end too (README-saml.md).
 
 ## Deploying OIDC authentication
 

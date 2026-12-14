@@ -624,29 +624,33 @@ main — `sid` is meaningful only on the sec-mod <-> main `CMD_SECM_BAN_IP` /
 
 ---
 
-## SEC_SSO_START / SEC_SSO_FINISH (worker <-> sec-mod)
+## SEC_SSO_START / SEC_SSO_FINISH / SEC_SSO_LOGOUT (worker <-> sec-mod)
 
 These carry a browser login through the authorization code flow
 (REQ-AUTH-AUTH-043). A worker sends each on behalf of a client which has not
 authenticated: `SEC_SSO_START` when it serves the login form, and
-`SEC_SSO_FINISH` when the provider sends the browser back. Their input is
-therefore untrusted, and each creates state in sec-mod or leads it to make an
-outbound request to the provider.
+`SEC_SSO_FINISH` when the provider sends the browser back, and
+`SEC_SSO_LOGOUT` when the browser signs out. Their input is therefore
+untrusted, and each creates state in sec-mod or leads it to make an outbound
+request to the provider or to ocserv-samld.
 
-### REQ-IPC-090 — Each OIDC request always elicits its reply
+### REQ-IPC-090 — Each browser-login request always elicits its reply
 
-**Requirement:** sec-mod MUST answer every `SEC_SSO_START` and
-`SEC_SSO_FINISH` it unpacks with the corresponding `SEC_SSO_START_REPLY` or
-`SEC_SSO_FINISH_REPLY`, with `ok = false` when no enabled authentication
-method supports a browser login or the method refuses the request. The worker
-MUST treat a missing reply or `ok = false` as a failure: it serves no login
-form, and hands the browser no token. A message which fails to unpack is
+**Requirement:** sec-mod MUST answer every `SEC_SSO_START`,
+`SEC_SSO_FINISH` and `SEC_SSO_LOGOUT` it unpacks with the corresponding
+`SEC_SSO_START_REPLY`, `SEC_SSO_FINISH_REPLY` or `SEC_SSO_LOGOUT_REPLY`,
+with `ok = false` when no enabled authentication method supports a browser
+login (or, for a sign-out, one at the provider) or the method refuses the
+request. The worker MUST treat a missing reply or `ok = false` as a failure:
+it serves no login form, hands the browser no token, and sends a browser
+which signs out to the sign-out page rather than the provider. A message which fails to unpack is
 rejected like any malformed message (REQ-IPC-002).
 **Strength:** MUST
 **Status:** DERIVED
 **Source:** src/sec-mod.c (`process_worker_packet`), src/sec-mod-auth.c
-(`handle_sec_sso_start`, `handle_sec_sso_finish`), src/worker-sso.c
-(`sso_get_login_url`, `sso_finish_handler`)
+(`handle_sec_sso_start`, `handle_sec_sso_finish`,
+`handle_sec_sso_logout`), src/worker-sso.c (`sso_get_login_url`,
+`sso_finish_handler`, `sso_provider_logout_url`)
 **Acceptance:** negative, local — present a callback, or an assertion, a
 second time; confirm the worker receives a reply with `ok = false` and the
 browser is given no token. See tests/test-oidc-code-flow and
@@ -667,12 +671,16 @@ is checked to be base64 of at most `SAML_RESPONSE_MAX` bytes.
 `handoff` is only stored with the pending login and returned with its token.
 `remote_ip` is only used to count pending requests per address (REQ-IPC-092),
 and SAML passes it to ocserv-samld only held to hex digits, `.` and `:`, as a
-numeric address, or as `unknown` when it is not one.
+numeric address, or as `unknown` when it is not one. `logout_hint`, which
+comes from the browser, is only passed to ocserv-samld after it is checked to
+be of the base64url alphabet and `.`, of at most `SSO_LOGOUT_HINT_MAX` bytes.
 **Strength:** MUST
 **Status:** DERIVED
 **Source:** src/auth/openidconnect.c (`oidc_sso_start`, `oidc_sso_finish`,
 `oidc_token_exchange`, `oidc_auth_init`), src/auth/saml.c (`saml_sso_start`,
-`saml_sso_finish`, `saml_auth_init`), src/auth/sso.c
+`saml_sso_finish`, `saml_sso_logout`, `saml_logout`, `saml_auth_init`),
+src/auth/sso.c, src/common/common.c (`sso_logout_hint_ok`),
+src/sec-mod-auth.c (`handle_sec_sso_logout`)
 **Acceptance:** negative, local — an unknown token, and the state of a
 completed login presented as a token; confirm each is refused. See
 tests/test-oidc-code-flow and tests/test-saml-sso.
@@ -697,7 +705,11 @@ and refused like a wrong password (`ban-points-wrong-password`), bounding how
 often one address can make sec-mod verify an assertion; `SEC_SSO_FINISH_REPLY`
 says so (`refused`). A post whose RelayState names no pending login costs
 sec-mod an HMAC and is not scored, as a browser may post the provider's answer
-twice. A completed login MUST expire after
+twice. Likewise a sign-out whose hint ocserv-samld refuses as one it could not
+have given MUST be scored (`SEC_SSO_LOGOUT_REPLY` with `refused`). A sign-out
+it accepts costs sec-mod one local exchange, less than the TLS handshake which
+carries it, and one the server cannot ask about is not the client's doing;
+neither is scored. A completed login MUST expire after
 `SSO_CLAIM_TIMEOUT` seconds if not claimed. Expired entries MUST be dropped
 without visiting the others. Each sec-mod instance keeps its own requests
 (REQ-IPC-093), so the limits apply per instance.
@@ -708,7 +720,10 @@ without visiting the others. Each sec-mod instance keeps its own requests
 src/auth/saml.c (`saml_exchange`)
 **Acceptance:** negative, local — forms beyond either limit are refused, and
 served again once the pending requests expire; a callback presented twice
-leads to a single request at the provider. See tests/test-oidc-code-flow.
+leads to a single request at the provider. See tests/test-oidc-code-flow. A
+sign-out whose hint ocserv-samld refuses adds `ban-points-wrong-password` to
+the client's score, and one it accepts, or without a hint, adds nothing. See
+tests/test-saml-sso.
 **Links:** REQ-AUTH-AUTH-043
 
 ### REQ-IPC-093 — A browser login is routed to the sec-mod instance which holds it, by an authenticated value
@@ -729,8 +744,9 @@ the address of an instance with the function main uses
 (`sec_mod_instance_addr()`), so that the size of the message does not grow
 with the number of instances; and the worker MUST send
 `SEC_SSO_FINISH`, and the `SEC_AUTH_INIT` claiming a token, to the instance
-the value names, and keep using it for the session. A value which names an
-instance that does not exist MUST be refused by the worker. A sec-mod
+the value names, and keep using it for the session; `SEC_SSO_LOGOUT`, which
+holds no login, goes to any instance. A value which names an instance that
+does not exist MUST be refused by the worker. A sec-mod
 instance MUST validate the authentication of a value before acting on it or
 looking anything up, and MUST refuse a value which it did not issue, leaving
 the pending and the completed logins it holds as they were. The value

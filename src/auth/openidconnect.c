@@ -112,7 +112,8 @@ static int oidc_sso_start(void *vctx, void *pool, const sso_key_data_st *kd,
 			  unsigned int handoff, char **url, char **state);
 static int oidc_sso_finish(void *vctx, void *pool, const sso_key_data_st *kd,
 			   const char *code, const char *state, char **token,
-			   char **sso_token, unsigned int *handoff);
+			   char **sso_token, unsigned int *handoff,
+			   char **logout_hint);
 
 static void oidc_extract_groups(json_t *token_claims, const char *claim_name,
 				oidc_st *ct);
@@ -908,7 +909,8 @@ cleanup:
  */
 static int oidc_sso_finish(void *vctx, void *pool, const sso_key_data_st *kd,
 			   const char *code, const char *state, char **token,
-			   char **sso_token, unsigned int *handoff)
+			   char **sso_token, unsigned int *handoff,
+			   char **logout_hint)
 {
 	oidc_vctx_st *vc = (oidc_vctx_st *)vctx;
 	sso_login_st *st;
@@ -920,6 +922,7 @@ static int oidc_sso_finish(void *vctx, void *pool, const sso_key_data_st *kd,
 
 	*token = NULL;
 	*sso_token = NULL;
+	*logout_hint = NULL;
 
 	st = sso_login_take(vc->sso, kd, state);
 	if (st == NULL)

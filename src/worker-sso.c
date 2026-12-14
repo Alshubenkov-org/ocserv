@@ -353,36 +353,151 @@ int get_sso_final_handler(worker_st *ws, unsigned int http_ver)
 }
 
 /*
- * The client opens sso-v2-logout in a browser when the user disconnects, and
- * waits for it to reach sso-v2-logout-final. The VPN session has ended by
- * then. Nothing is signed out at the provider, which would take a request
- * of a kind not every provider accepts unsigned: the user's session there
- * outlives the VPN's, and the next login may complete without a prompt.
+ * Where the provider signs the session named by logout_hint out, or NULL.
+ * refused tells a hint the provider's daemon refused from a sign-out the
+ * server could not ask for.
  */
-int get_sso_logout_handler(worker_st *ws, unsigned int http_ver)
+static char *sso_provider_logout_url(worker_st *ws, const char *logout_hint,
+				     bool *refused)
 {
-	char *secret;
+	SecSsoLogoutMsg req = SEC_SSO_LOGOUT_MSG__INIT;
+	SecSsoLogoutReplyMsg *rep = NULL;
+	char *url = NULL;
+	int ret, sd;
+
+	PROTOBUF_ALLOCATOR(pa, ws);
+
+	*refused = false;
+	req.vhost = ws->vhost->name;
+	req.logout_hint = (char *)logout_hint;
+
+	/* any instance: nothing of the login is kept by sec-mod */
+	sd = connect_to_secmod(ws);
+	if (sd == -1) {
+		oclog(ws, LOG_ERR, "failed connecting to sec mod");
+		return NULL;
+	}
+
+	ret = send_msg_to_secmod(
+		ws, sd, CMD_SEC_SSO_LOGOUT, &req,
+		(pack_size_func)sec_sso_logout_msg__get_packed_size,
+		(pack_func)sec_sso_logout_msg__pack);
+	if (ret >= 0)
+		ret = recv_msg(ws, sd, CMD_SEC_SSO_LOGOUT_REPLY, (void *)&rep,
+			       (unpack_func)sec_sso_logout_reply_msg__unpack,
+			       WSRCONFIG(ws)->auth_timeout);
+	close(sd);
+
+	if (ret < 0) {
+		oclog(ws, LOG_ERR, "error asking sec-mod for the sign-out");
+		return NULL;
+	}
+
+	if (rep->ok && rep->url != NULL)
+		url = talloc_strdup(ws, rep->url);
+	*refused = rep->has_refused && rep->refused;
+	sec_sso_logout_reply_msg__free_unpacked(rep, &pa);
+	return url;
+}
+
+/*
+ * The client opens sso-v2-logout in the browser when the user disconnects.
+ * If the login left a sign-out hint, the browser signs out at the provider
+ * first, which sends it back here; otherwise the provider's session outlives
+ * the VPN's.
+ */
+static int sso_logout(worker_st *ws, unsigned int http_ver, bool from_provider)
+{
+	char *location = NULL;
+	bool refused = false;
+	bool used = false;
 	int ret;
 
 	oclog(ws, LOG_HTTP_DEBUG, "SSO: the browser signs out");
 
-	secret = sso_secret_query(ws);
-	if (secret == NULL)
+	/*
+	 * A request from the provider -- its answer, or its own sign-out of
+	 * a session it ended elsewhere -- only ends here: sending its browser
+	 * back with a request of ours would be no answer to it.
+	 */
+	if ((ws->req.sso_logout[0] != 0) && !from_provider) {
+		used = true;
+		location = sso_provider_logout_url(ws, ws->req.sso_logout,
+						   &refused);
+		/*
+		 * A hint the provider's daemon refuses is one this server
+		 * never gave: scored like a wrong password, as each costs
+		 * sec-mod a call. One it could not ask about is not.
+		 */
+		if (refused)
+			ws_add_score_to_ip(
+				ws, WSRCONFIG(ws)->ban_points_wrong_password, 0,
+				0);
+		else if (location != NULL)
+			oclog(ws, LOG_INFO,
+			      "SSO: signing out at the identity provider");
+	}
+	if (location == NULL) {
+		char *secret = sso_secret_query(ws);
+
+		if (secret != NULL)
+			location = talloc_asprintf(
+				ws, "/+CSCOE+/saml_ac_logout.html%s", secret);
+		talloc_free(secret);
+	}
+	if (location == NULL)
 		return -1;
 
 	cstp_cork(ws);
 	ret = cstp_printf(ws, "HTTP/1.%u 302 Found\r\n", http_ver);
 	if (ret >= 0)
-		ret = cstp_printf(
-			ws, "Location: /+CSCOE+/saml_ac_logout.html%s\r\n",
-			secret);
+		ret = cstp_printf(ws, "Location: %s\r\n", location);
+	/*
+	 * Used once, so the provider's way back finds the sign-out page; only
+	 * cleared when used, or any site could cancel the sign-out.
+	 */
+	if ((ret >= 0) && used)
+		ret = cstp_puts(
+			ws,
+			"Set-Cookie: acSsoLogout=; Max-Age=0; Path=/+CSCOE+/saml/sp/logout; Secure; HttpOnly; SameSite=Strict\r\n");
 	if (ret >= 0)
 		ret = cstp_puts(ws, "Content-Length: 0\r\n\r\n");
 	if (ret >= 0)
 		ret = cstp_uncork(ws);
 
-	talloc_free(secret);
+	talloc_free(location);
 	return ret;
+}
+
+/* Whether the query of url carries the parameter name. */
+static bool url_has_param(const char *url, const char *name)
+{
+	const char *p = strchr(url, '?');
+	size_t len = strlen(name);
+
+	while (p != NULL) {
+		p++;
+		if ((strncmp(p, name, len) == 0) && (p[len] == '='))
+			return true;
+		p = strpbrk(p, "&?");
+	}
+	return false;
+}
+
+int get_sso_logout_handler(worker_st *ws, unsigned int http_ver)
+{
+	bool from_provider = false;
+
+	if (url_has_param(ws->req.url, "SAMLRequest") ||
+	    url_has_param(ws->req.url, "SAMLResponse"))
+		from_provider = true;
+	return sso_logout(ws, http_ver, from_provider);
+}
+
+/* The provider's answer by the HTTP-POST binding. */
+int post_sso_logout_handler(worker_st *ws, unsigned int http_ver)
+{
+	return sso_logout(ws, http_ver, true);
 }
 
 /* sso-v2-logout-final: the page the sign-out ends on */
@@ -432,6 +547,7 @@ static int sso_finish_handler(worker_st *ws, unsigned int http_ver, char *code,
 	char *secret_param = NULL;
 	char *location = NULL;
 	char *token_cookie = NULL;
+	char *logout_cookie = NULL;
 	char *escaped_token = NULL;
 	unsigned int sec_mod_instance_index;
 	int ret, sd = -1;
@@ -523,6 +639,21 @@ static int sso_finish_handler(worker_st *ws, unsigned int http_ver, char *code,
 	if (location == NULL)
 		goto fail;
 
+	/*
+	 * The browser keeps what signs its session out at the provider, for
+	 * the sign-out the client opens in it when the user disconnects; it
+	 * is sent there and nowhere else, and never at another site's behest,
+	 * as it would sign the user out of the provider.
+	 */
+	if (rep->logout_hint != NULL && sso_logout_hint_ok(rep->logout_hint)) {
+		logout_cookie = talloc_asprintf(
+			ws,
+			"Set-Cookie: acSsoLogout=%s; Max-Age=%u; Path=/+CSCOE+/saml/sp/logout; Secure; HttpOnly; SameSite=Strict\r\n",
+			rep->logout_hint, SSO_LOGOUT_COOKIE_TIMEOUT);
+		if (logout_cookie == NULL)
+			goto fail;
+	}
+
 	cstp_cork(ws);
 	if (rep->sso_token != NULL) {
 		/*
@@ -540,6 +671,8 @@ static int sso_finish_handler(worker_st *ws, unsigned int http_ver, char *code,
 	}
 	if (ret >= 0 && token_cookie != NULL)
 		ret = cstp_printf(ws, "%s", token_cookie);
+	if (ret >= 0 && logout_cookie != NULL)
+		ret = cstp_printf(ws, "%s", logout_cookie);
 	if (ret >= 0)
 		ret = cstp_puts(ws, "Content-Length: 0\r\n\r\n");
 	if (ret >= 0)
@@ -548,6 +681,7 @@ static int sso_finish_handler(worker_st *ws, unsigned int http_ver, char *code,
 	talloc_free(escaped_token);
 	talloc_free(location);
 	talloc_free(token_cookie);
+	talloc_free(logout_cookie);
 	sec_sso_finish_reply_msg__free_unpacked(rep, &pa);
 	talloc_free(secret_param);
 	return ret;
@@ -556,6 +690,7 @@ fail:
 	talloc_free(escaped_token);
 	talloc_free(location);
 	talloc_free(token_cookie);
+	talloc_free(logout_cookie);
 	if (rep != NULL)
 		sec_sso_finish_reply_msg__free_unpacked(rep, &pa);
 	talloc_free(secret_param);

@@ -91,6 +91,8 @@ typedef enum {
 	CMD_SEC_SSO_START_REPLY,
 	CMD_SEC_SSO_FINISH,
 	CMD_SEC_SSO_FINISH_REPLY,
+	CMD_SEC_SSO_LOGOUT,
+	CMD_SEC_SSO_LOGOUT_REPLY,
 
 	/* from main to sec-mod and vice versa */
 	MIN_SECM_CMD = 239,

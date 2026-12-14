@@ -339,6 +339,27 @@ message sec_sso_finish_reply_msg
 	optional bool refused = 4;
 	/* with sso_token: the start's handoff, which the browser does not tell */
 	optional uint32 handoff = 5;
+	/* what the provider needs to end the session the login opened, kept by
+	 * the browser until it signs out; opaque to the worker */
+	optional string logout_hint = 6;
+}
+
+/* SEC_SSO_LOGOUT: worker asks where to send a browser which signs out */
+message sec_sso_logout_msg
+{
+	optional string vhost = 1;
+	required string logout_hint = 2;
+}
+
+/* SEC_SSO_LOGOUT_REPLY */
+message sec_sso_logout_reply_msg
+{
+	required bool ok = 1 [default = false];
+	/* the provider's sign-out, naming the session */
+	optional string url = 2;
+	/* when not ok: the provider's daemon refused the hint, rather than
+	 * the server failing to ask it */
+	optional bool refused = 3;
 }
 
 /* SEC_SIGN/DECRYPT */

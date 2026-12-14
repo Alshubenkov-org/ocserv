@@ -946,6 +946,7 @@ int handle_sec_sso_finish(int cfd, sec_mod_st *sec, const SecSsoFinishMsg *req)
 	char *token = NULL;
 	char *sso_token = NULL;
 	unsigned int handoff = SSO_HANDOFF_LISTENER;
+	char *logout_hint = NULL;
 	int ret;
 
 	amod = find_sso_module(find_vhost(sec->vconfig, req->vhost), &auth_ctx);
@@ -960,7 +961,7 @@ int handle_sec_sso_finish(int cfd, sec_mod_st *sec, const SecSsoFinishMsg *req)
 	} else {
 		ret = amod->sso_finish(auth_ctx, lpool, &sec->sso_key,
 				       req->code, req->state, &token,
-				       &sso_token, &handoff);
+				       &sso_token, &handoff, &logout_hint);
 		if (ret == 0) {
 			rep.ok = 1;
 			rep.token = token;
@@ -968,6 +969,7 @@ int handle_sec_sso_finish(int cfd, sec_mod_st *sec, const SecSsoFinishMsg *req)
 			if (sso_token != NULL)
 				rep.has_handoff = 1;
 			rep.handoff = handoff;
+			rep.logout_hint = logout_hint;
 		} else if (ret == ERR_AUTH_FAIL) {
 			rep.has_refused = 1;
 			rep.refused = 1;
@@ -980,6 +982,48 @@ int handle_sec_sso_finish(int cfd, sec_mod_st *sec, const SecSsoFinishMsg *req)
 		(pack_func)sec_sso_finish_reply_msg__pack);
 	if (ret < 0)
 		seclog(sec, LOG_ERR, "could not send sso finish reply");
+
+	talloc_free(lpool);
+	return ret;
+}
+
+/*
+ * A browser signs out: where to send it to end its session at the provider.
+ * The hint came from the browser through the worker, so it is the module's
+ * to refuse what it could not have given.
+ */
+int handle_sec_sso_logout(int cfd, sec_mod_st *sec, const SecSsoLogoutMsg *req)
+{
+	SecSsoLogoutReplyMsg rep = SEC_SSO_LOGOUT_REPLY_MSG__INIT;
+	const struct auth_mod_st *amod;
+	void *auth_ctx = NULL;
+	void *lpool;
+	char *url = NULL;
+	int ret;
+
+	amod = find_sso_module(find_vhost(sec->vconfig, req->vhost), &auth_ctx);
+
+	lpool = talloc_new(sec);
+	if (lpool == NULL)
+		return ERR_BAD_COMMAND;
+
+	if (amod != NULL && amod->sso_logout != NULL) {
+		ret = amod->sso_logout(auth_ctx, lpool, req->logout_hint, &url);
+		if (ret == 0) {
+			rep.ok = 1;
+			rep.url = url;
+		} else if (ret == ERR_AUTH_FAIL) {
+			rep.has_refused = 1;
+			rep.refused = 1;
+		}
+	}
+
+	ret = send_msg(
+		lpool, cfd, CMD_SEC_SSO_LOGOUT_REPLY, &rep,
+		(pack_size_func)sec_sso_logout_reply_msg__get_packed_size,
+		(pack_func)sec_sso_logout_reply_msg__pack);
+	if (ret < 0)
+		seclog(sec, LOG_ERR, "could not send sso logout reply");
 
 	talloc_free(lpool);
 	return ret;

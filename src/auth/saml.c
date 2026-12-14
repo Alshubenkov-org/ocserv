@@ -638,13 +638,15 @@ cleanup:
 
 /*
  * Have ocserv-samld verify the assertion as the answer to request_id. On
- * success, user and group hold the identity; ERR_AUTH_FAIL when the daemon
- * refused the assertion, -1 when it could not be asked.
+ * success, user and group hold the identity, and logout_hint what signs the
+ * session out at the provider, or the empty string; ERR_AUTH_FAIL when the
+ * daemon refused the assertion, -1 when it could not be asked.
  */
 static int saml_validate(const saml_vctx_st *vc, void *pool,
 			 const char *saml_response, const char *request_id,
 			 const char *client_ip, char user[MAX_USERNAME_SIZE],
-			 char group[MAX_GROUPNAME_SIZE])
+			 char group[MAX_GROUPNAME_SIZE],
+			 char logout_hint[SSO_LOGOUT_HINT_MAX + 1])
 {
 	char error[SAML_ERROR_TOKEN_MAX];
 	bool ok;
@@ -656,6 +658,9 @@ static int saml_validate(const saml_vctx_st *vc, void *pool,
 		/* absent when the account holds no group the daemon allows */
 		{ "group", SAML_VALUE_STRING, false, group,
 		  MAX_GROUPNAME_SIZE },
+		/* absent unless the daemon signs sessions out at the provider */
+		{ "logout_hint", SAML_VALUE_STRING, false, logout_hint,
+		  SSO_LOGOUT_HINT_MAX + 1 },
 		{ "error", SAML_VALUE_STRING, true, error, sizeof(error) },
 	};
 	char *req, *reply;
@@ -690,7 +695,8 @@ static int saml_validate(const saml_vctx_st *vc, void *pool,
 
 	/* ok:true carries a usable user name and no error */
 	if (error[0] != 0 || !saml_name_ok(user) ||
-	    (group[0] != 0 && !saml_name_ok(group))) {
+	    (group[0] != 0 && !saml_name_ok(group)) ||
+	    (logout_hint[0] != 0 && !sso_logout_hint_ok(logout_hint))) {
 		oc_syslog(LOG_ERR, "%s: an unusable reply from ocserv-samld",
 			  SAML_LOG_PREFIX);
 		goto cleanup;
@@ -701,7 +707,75 @@ cleanup:
 	if (ret < 0) {
 		user[0] = 0;
 		group[0] = 0;
+		logout_hint[0] = 0;
 	}
+	talloc_free(reply);
+	talloc_free(req);
+	return ret;
+}
+
+/*
+ * Ask ocserv-samld where to send a browser to sign the session named by
+ * logout_hint out at the provider: 0 with the URL, ERR_AUTH_FAIL for a hint
+ * it refuses as one it could not have given, -1 when it cannot be asked.
+ */
+static int saml_logout(const saml_vctx_st *vc, void *pool,
+		       const char *logout_hint, char **url)
+{
+	char url_buf[SAML_URL_MAX];
+	char error[SAML_ERROR_TOKEN_MAX];
+	bool ok;
+	saml_field_st fields[] = {
+		{ "v", SAML_VALUE_ONE, true },
+		{ "ok", SAML_VALUE_BOOL, true, .flag = &ok },
+		{ "url", SAML_VALUE_STRING, true, url_buf, sizeof(url_buf) },
+		{ "error", SAML_VALUE_STRING, true, error, sizeof(error) },
+	};
+	char *req, *reply;
+	size_t reply_len = 0;
+	int ret = -1;
+
+	/* it came from the browser */
+	if (!sso_logout_hint_ok(logout_hint))
+		return ERR_AUTH_FAIL;
+
+	req = talloc_asprintf(
+		pool, "{\"v\":1,\"op\":\"logout\",\"logout_hint\":\"%s\"}",
+		logout_hint);
+	if (req == NULL)
+		return -1;
+
+	reply = saml_exchange(vc, pool, req, &reply_len);
+	if (reply == NULL)
+		goto cleanup;
+
+	if (saml_parse_reply(reply, reply_len, fields, ARRAY_SIZE(fields)) <
+	    0) {
+		oc_syslog(LOG_ERR,
+			  "%s: an unrecognised reply from ocserv-samld",
+			  SAML_LOG_PREFIX);
+		goto cleanup;
+	}
+
+	if (!ok) {
+		oc_syslog(LOG_INFO, "%s: no sign-out at the provider: %s",
+			  SAML_LOG_PREFIX, saml_error_name(error));
+		/* only a hint it could not have given is the client's doing */
+		if (strcmp(error, "bad_hint") == 0)
+			ret = ERR_AUTH_FAIL;
+		goto cleanup;
+	}
+
+	if (error[0] != 0 || !saml_url_ok(url_buf)) {
+		oc_syslog(LOG_ERR, "%s: an unusable reply from ocserv-samld",
+			  SAML_LOG_PREFIX);
+		goto cleanup;
+	}
+
+	*url = talloc_strdup(pool, url_buf);
+	if (*url != NULL)
+		ret = 0;
+cleanup:
 	talloc_free(reply);
 	talloc_free(req);
 	return ret;
@@ -808,15 +882,17 @@ fail:
 static int saml_sso_finish(void *vctx, void *pool, const sso_key_data_st *kd,
 			   const char *saml_response, const char *state,
 			   char **token, char **sso_token,
-			   unsigned int *handoff)
+			   unsigned int *handoff, char **logout_hint)
 {
 	saml_vctx_st *vc = vctx;
 	sso_login_st *st;
 	char group[MAX_GROUPNAME_SIZE];
+	char hint[SSO_LOGOUT_HINT_MAX + 1];
 	int ret = -1;
 
 	*token = NULL;
 	*sso_token = NULL;
+	*logout_hint = NULL;
 
 	st = sso_login_take(vc->sso, kd, state);
 	if (st == NULL)
@@ -830,7 +906,7 @@ static int saml_sso_finish(void *vctx, void *pool, const sso_key_data_st *kd,
 	}
 
 	ret = saml_validate(vc, st, saml_response, st->priv, st->remote_ip,
-			    st->username, group);
+			    st->username, group, hint);
 	if (ret < 0)
 		goto fail;
 	ret = -1;
@@ -845,12 +921,30 @@ static int saml_sso_finish(void *vctx, void *pool, const sso_key_data_st *kd,
 		st->groups_size = 1;
 	}
 
-	return sso_login_complete(vc->sso, kd, st, pool, token, sso_token,
-				  handoff);
+	if (hint[0] != 0) {
+		*logout_hint = talloc_strdup(pool, hint);
+		if (*logout_hint == NULL)
+			goto fail;
+	}
+
+	if (sso_login_complete(vc->sso, kd, st, pool, token, sso_token,
+			       handoff) < 0) {
+		talloc_free(*logout_hint);
+		*logout_hint = NULL;
+		return -1;
+	}
+	return 0;
 
 fail:
 	talloc_free(st);
 	return ret;
+}
+
+static int saml_sso_logout(void *vctx, void *pool, const char *logout_hint,
+			   char **url)
+{
+	*url = NULL;
+	return saml_logout(vctx, pool, logout_hint, url);
 }
 
 /*
@@ -952,6 +1046,7 @@ const struct auth_mod_st saml_auth_funcs = { .type = AUTH_TYPE_SAML,
 					     .auth_group = saml_auth_group,
 					     .group_list = NULL,
 					     .sso_start = saml_sso_start,
-					     .sso_finish = saml_sso_finish };
+					     .sso_finish = saml_sso_finish,
+					     .sso_logout = saml_sso_logout };
 
 #endif /* SUPPORT_SAML_AUTH */
