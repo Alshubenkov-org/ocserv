@@ -623,20 +623,20 @@ main — `sid` is meaningful only on the sec-mod <-> main `CMD_SECM_BAN_IP` /
 
 ---
 
-## SEC_OIDC_START / SEC_OIDC_FINISH (worker <-> sec-mod)
+## SEC_SSO_START / SEC_SSO_FINISH (worker <-> sec-mod)
 
 These carry a browser login through the authorization code flow
 (REQ-AUTH-AUTH-043). A worker sends each on behalf of a client which has not
-authenticated: `SEC_OIDC_START` when it serves the login form, and
-`SEC_OIDC_FINISH` when the provider sends the browser back. Their input is
+authenticated: `SEC_SSO_START` when it serves the login form, and
+`SEC_SSO_FINISH` when the provider sends the browser back. Their input is
 therefore untrusted, and each creates state in sec-mod or leads it to make an
 outbound request to the provider.
 
 ### REQ-IPC-090 — Each OIDC request always elicits its reply
 
-**Requirement:** sec-mod MUST answer every `SEC_OIDC_START` and
-`SEC_OIDC_FINISH` it unpacks with the corresponding `SEC_OIDC_START_REPLY` or
-`SEC_OIDC_FINISH_REPLY`, with `ok = false` when no enabled authentication
+**Requirement:** sec-mod MUST answer every `SEC_SSO_START` and
+`SEC_SSO_FINISH` it unpacks with the corresponding `SEC_SSO_START_REPLY` or
+`SEC_SSO_FINISH_REPLY`, with `ok = false` when no enabled authentication
 method supports a browser login or the method refuses the request. The worker
 MUST treat a missing reply or `ok = false` as a failure: it serves no login
 form, and hands the browser no token. A message which fails to unpack is
@@ -644,7 +644,7 @@ rejected like any malformed message (REQ-IPC-002).
 **Strength:** MUST
 **Status:** DERIVED
 **Source:** src/sec-mod.c (`process_worker_packet`), src/sec-mod-auth.c
-(`handle_sec_oidc_start`, `handle_sec_oidc_finish`), src/worker-sso.c
+(`handle_sec_sso_start`, `handle_sec_sso_finish`), src/worker-sso.c
 (`sso_get_login_url`, `get_oidc_callback_handler`)
 **Acceptance:** negative, local — present a callback a second time; confirm
 the worker receives a reply with `ok = false` and the browser is given no
@@ -672,11 +672,11 @@ tests/test-oidc-code-flow.
 
 ### REQ-IPC-092 — The state these messages create, and the requests they lead to, are bounded
 
-**Requirement:** `SEC_OIDC_START` creates a pending request; sec-mod MUST
+**Requirement:** `SEC_SSO_START` creates a pending request; sec-mod MUST
 refuse it once `sso_max_pending` requests are pending overall, or
 `sso_max_pending_per_ip` from the client's address, and a pending request
-MUST expire after `sso_login_timeout` seconds. `SEC_OIDC_FINISH` MUST take
-the request whatever the outcome, so that each `SEC_OIDC_START` leads to at
+MUST expire after `sso_login_timeout` seconds. `SEC_SSO_FINISH` MUST take
+the request whatever the outcome, so that each `SEC_SSO_START` leads to at
 most one request to the token endpoint, which is bounded by
 `OIDC_CONNECT_TIMEOUT` and `OIDC_REQUEST_TIMEOUT` (5 and 10 seconds). As
 sec-mod is single threaded it is blocked for that time; the limits above
@@ -710,7 +710,7 @@ sec-mod sockets and the number of instances, from which the worker builds
 the address of an instance with the function main uses
 (`sec_mod_instance_addr()`), so that the size of the message does not grow
 with the number of instances; and the worker MUST send
-`SEC_OIDC_FINISH`, and the `SEC_AUTH_INIT` claiming a token, to the instance
+`SEC_SSO_FINISH`, and the `SEC_AUTH_INIT` claiming a token, to the instance
 the value names, and keep using it for the session. A value which names an
 instance that does not exist MUST be refused by the worker. A sec-mod
 instance MUST validate the authentication of a value before acting on it or

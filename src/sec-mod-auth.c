@@ -897,9 +897,9 @@ static const struct auth_mod_st *find_sso_module(vhost_cfg_st *vhost,
 	return NULL;
 }
 
-int handle_sec_oidc_start(int cfd, sec_mod_st *sec, const SecOidcStartMsg *req)
+int handle_sec_sso_start(int cfd, sec_mod_st *sec, const SecSsoStartMsg *req)
 {
-	SecOidcStartReplyMsg rep = SEC_OIDC_START_REPLY_MSG__INIT;
+	SecSsoStartReplyMsg rep = SEC_SSO_START_REPLY_MSG__INIT;
 	const struct auth_mod_st *amod;
 	void *auth_ctx = NULL;
 	void *lpool;
@@ -924,21 +924,19 @@ int handle_sec_oidc_start(int cfd, sec_mod_st *sec, const SecOidcStartMsg *req)
 		rep.state = state;
 	}
 
-	ret = send_msg(
-		lpool, cfd, CMD_SEC_OIDC_START_REPLY, &rep,
-		(pack_size_func)sec_oidc_start_reply_msg__get_packed_size,
-		(pack_func)sec_oidc_start_reply_msg__pack);
+	ret = send_msg(lpool, cfd, CMD_SEC_SSO_START_REPLY, &rep,
+		       (pack_size_func)sec_sso_start_reply_msg__get_packed_size,
+		       (pack_func)sec_sso_start_reply_msg__pack);
 	if (ret < 0)
-		seclog(sec, LOG_ERR, "could not send oidc start reply");
+		seclog(sec, LOG_ERR, "could not send sso start reply");
 
 	talloc_free(lpool);
 	return ret;
 }
 
-int handle_sec_oidc_finish(int cfd, sec_mod_st *sec,
-			   const SecOidcFinishMsg *req)
+int handle_sec_sso_finish(int cfd, sec_mod_st *sec, const SecSsoFinishMsg *req)
 {
-	SecOidcFinishReplyMsg rep = SEC_OIDC_FINISH_REPLY_MSG__INIT;
+	SecSsoFinishReplyMsg rep = SEC_SSO_FINISH_REPLY_MSG__INIT;
 	const struct auth_mod_st *amod;
 	void *auth_ctx = NULL;
 	void *lpool;
@@ -963,11 +961,11 @@ int handle_sec_oidc_finish(int cfd, sec_mod_st *sec,
 	}
 
 	ret = send_msg(
-		lpool, cfd, CMD_SEC_OIDC_FINISH_REPLY, &rep,
-		(pack_size_func)sec_oidc_finish_reply_msg__get_packed_size,
-		(pack_func)sec_oidc_finish_reply_msg__pack);
+		lpool, cfd, CMD_SEC_SSO_FINISH_REPLY, &rep,
+		(pack_size_func)sec_sso_finish_reply_msg__get_packed_size,
+		(pack_func)sec_sso_finish_reply_msg__pack);
 	if (ret < 0)
-		seclog(sec, LOG_ERR, "could not send oidc finish reply");
+		seclog(sec, LOG_ERR, "could not send sso finish reply");
 
 	talloc_free(lpool);
 	return ret;

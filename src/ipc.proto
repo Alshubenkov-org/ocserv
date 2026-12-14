@@ -295,16 +295,16 @@ message sec_auth_reply_msg
 	optional uint32 passwd_counter = 8; /* if that's a password prompt indicates the number of password asked */
 }
 
-/* SEC_OIDC_START: worker asks sec-mod to begin a browser-based login */
-message sec_oidc_start_msg
+/* SEC_SSO_START: worker asks sec-mod to begin a browser-based login */
+message sec_sso_start_msg
 {
 	optional string vhost = 1;
 	required string remote_ip = 2;
 	optional string strap_dh_pubkey = 3;
 }
 
-/* SEC_OIDC_START_REPLY */
-message sec_oidc_start_reply_msg
+/* SEC_SSO_START_REPLY */
+message sec_sso_start_reply_msg
 {
 	required bool ok = 1 [default = false];
 	/* identifies the request; it travels through the browser and the
@@ -314,16 +314,16 @@ message sec_oidc_start_reply_msg
 	optional string authorization_url = 3;
 }
 
-/* SEC_OIDC_FINISH: worker hands over the code returned by the provider */
-message sec_oidc_finish_msg
+/* SEC_SSO_FINISH: worker hands over the code returned by the provider */
+message sec_sso_finish_msg
 {
 	optional string vhost = 1;
 	required string state = 2;
 	required string code = 3;
 }
 
-/* SEC_OIDC_FINISH_REPLY */
-message sec_oidc_finish_reply_msg
+/* SEC_SSO_FINISH_REPLY */
+message sec_sso_finish_reply_msg
 {
 	required bool ok = 1 [default = false];
 	/* only one of the two is set: the token encrypted to the client's

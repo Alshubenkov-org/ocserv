@@ -103,9 +103,9 @@ sequenceDiagram
 
     Note over w: auth state: PS_AUTH_INACTIVE
     c->>w: POST / (single-sign-on-v2)
-    w->>sm: SEC_OIDC_START
+    w->>sm: SEC_SSO_START
     Note right of sm: generates state, PKCE verifier and nonce
-    sm->>w: SEC_OIDC_START_REPLY
+    sm->>w: SEC_SSO_START_REPLY
     w->>c: sso-v2 form carrying the authorization request
 
     c->>b: open the authorization request
@@ -114,13 +114,13 @@ sequenceDiagram
     idp->>b: redirect with the code
     b->>w: GET the redirect URI
 
-    w->>sm: SEC_OIDC_FINISH
+    w->>sm: SEC_SSO_FINISH
     Note right of sm: takes the request, whatever the outcome
     sm->>idp: token request
     Note right of sm: blocking, bounded by a fixed timeout
     idp->>sm: tokens
     Note right of sm: validates the token and records the identity under a fresh token
-    sm->>w: SEC_OIDC_FINISH_REPLY
+    sm->>w: SEC_SSO_FINISH_REPLY
     w->>b: the token in a cookie, redirect to the final page
 
     b->>c: the cookie carries the token

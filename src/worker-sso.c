@@ -38,7 +38,7 @@
  * The port Cisco's external browser protocol uses for the client's local
  * listener, and the path it expects the token on.
  */
-#define OIDC_EXTERNAL_BROWSER_PORT (29786)
+#define SSO_EXTERNAL_BROWSER_PORT (29786)
 
 /*
  * Whether the OpenID Connect browser login is offered on this virtual host,
@@ -129,8 +129,8 @@ static char *oidc_query_param(worker_st *ws, const char *url, const char *name)
  */
 char *sso_get_login_url(worker_st *ws, unsigned int external_browser)
 {
-	SecOidcStartMsg req = SEC_OIDC_START_MSG__INIT;
-	SecOidcStartReplyMsg *rep = NULL;
+	SecSsoStartMsg req = SEC_SSO_START_MSG__INIT;
+	SecSsoStartReplyMsg *rep = NULL;
 	char *url = NULL;
 	int ret, sd = -1;
 
@@ -153,22 +153,22 @@ char *sso_get_login_url(worker_st *ws, unsigned int external_browser)
 	}
 
 	ret = send_msg_to_secmod(
-		ws, sd, CMD_SEC_OIDC_START, &req,
-		(pack_size_func)sec_oidc_start_msg__get_packed_size,
-		(pack_func)sec_oidc_start_msg__pack);
+		ws, sd, CMD_SEC_SSO_START, &req,
+		(pack_size_func)sec_sso_start_msg__get_packed_size,
+		(pack_func)sec_sso_start_msg__pack);
 	if (ret < 0) {
-		oclog(ws, LOG_ERR, "failed sending oidc start to sec mod");
+		oclog(ws, LOG_ERR, "failed sending sso start to sec mod");
 		close(sd);
 		return NULL;
 	}
 
-	ret = recv_msg(ws, sd, CMD_SEC_OIDC_START_REPLY, (void *)&rep,
-		       (unpack_func)sec_oidc_start_reply_msg__unpack,
+	ret = recv_msg(ws, sd, CMD_SEC_SSO_START_REPLY, (void *)&rep,
+		       (unpack_func)sec_sso_start_reply_msg__unpack,
 		       WSRCONFIG(ws)->auth_timeout);
 	close(sd);
 
 	if (ret < 0) {
-		oclog(ws, LOG_ERR, "error receiving oidc start reply");
+		oclog(ws, LOG_ERR, "error receiving sso start reply");
 		return NULL;
 	}
 
@@ -177,7 +177,7 @@ char *sso_get_login_url(worker_st *ws, unsigned int external_browser)
 	else
 		oclog(ws, LOG_ERR, "sec-mod could not start the login");
 
-	sec_oidc_start_reply_msg__free_unpacked(rep, &pa);
+	sec_sso_start_reply_msg__free_unpacked(rep, &pa);
 	return url;
 }
 
@@ -224,8 +224,8 @@ int get_sso_final_handler(worker_st *ws, unsigned int http_ver)
 static int sso_finish_handler(worker_st *ws, unsigned int http_ver, char *code,
 			      char *state)
 {
-	SecOidcFinishMsg req = SEC_OIDC_FINISH_MSG__INIT;
-	SecOidcFinishReplyMsg *rep = NULL;
+	SecSsoFinishMsg req = SEC_SSO_FINISH_MSG__INIT;
+	SecSsoFinishReplyMsg *rep = NULL;
 	const char *secret = "";
 	char *secret_param = NULL;
 	char *location = NULL;
@@ -251,17 +251,17 @@ static int sso_finish_handler(worker_st *ws, unsigned int http_ver, char *code,
 	}
 
 	ret = send_msg_to_secmod(
-		ws, sd, CMD_SEC_OIDC_FINISH, &req,
-		(pack_size_func)sec_oidc_finish_msg__get_packed_size,
-		(pack_func)sec_oidc_finish_msg__pack);
+		ws, sd, CMD_SEC_SSO_FINISH, &req,
+		(pack_size_func)sec_sso_finish_msg__get_packed_size,
+		(pack_func)sec_sso_finish_msg__pack);
 	if (ret < 0) {
 		oclog(ws, LOG_ERR, "failed sending sso finish to sec mod");
 		close(sd);
 		goto fail;
 	}
 
-	ret = recv_msg(ws, sd, CMD_SEC_OIDC_FINISH_REPLY, (void *)&rep,
-		       (unpack_func)sec_oidc_finish_reply_msg__unpack,
+	ret = recv_msg(ws, sd, CMD_SEC_SSO_FINISH_REPLY, (void *)&rep,
+		       (unpack_func)sec_sso_finish_reply_msg__unpack,
 		       WSRCONFIG(ws)->auth_timeout);
 	close(sd);
 
@@ -319,7 +319,7 @@ static int sso_finish_handler(worker_st *ws, unsigned int http_ver, char *code,
 		if (escaped != NULL && escaped_final != NULL)
 			location = talloc_asprintf(
 				ws, "http://localhost:%d/api/sso/%s?return=%s",
-				OIDC_EXTERNAL_BROWSER_PORT, escaped,
+				SSO_EXTERNAL_BROWSER_PORT, escaped,
 				escaped_final);
 		talloc_free(escaped);
 		talloc_free(escaped_final);
@@ -352,7 +352,7 @@ static int sso_finish_handler(worker_st *ws, unsigned int http_ver, char *code,
 
 	talloc_free(location);
 	talloc_free(token_cookie);
-	sec_oidc_finish_reply_msg__free_unpacked(rep, &pa);
+	sec_sso_finish_reply_msg__free_unpacked(rep, &pa);
 	talloc_free(secret_param);
 	return ret;
 
@@ -360,7 +360,7 @@ fail:
 	talloc_free(location);
 	talloc_free(token_cookie);
 	if (rep != NULL)
-		sec_oidc_finish_reply_msg__free_unpacked(rep, &pa);
+		sec_sso_finish_reply_msg__free_unpacked(rep, &pa);
 	talloc_free(secret_param);
 	return -1;
 }
