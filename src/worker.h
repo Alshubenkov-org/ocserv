@@ -388,16 +388,19 @@ int auth_user_deinit(worker_st *ws);
 
 int get_auth_handler(worker_st *server, unsigned int http_ver);
 int post_auth_handler(worker_st *server, unsigned int http_ver);
-#ifdef SUPPORT_OIDC_AUTH
+#ifdef SUPPORT_SSO_BROWSER
 bool oidc_browser_login_enabled(worker_st *server);
-bool oidc_value_sec_mod_instance_index(const char *value,
-				       unsigned int *sec_mod_instance_index);
-char *oidc_get_login_url(worker_st *server, unsigned int external_browser);
+bool sso_browser_login_enabled(worker_st *server);
+bool sso_value_sec_mod_instance_index(const char *value,
+				      unsigned int *sec_mod_instance_index);
+char *sso_get_login_url(worker_st *server, unsigned int external_browser);
+int sso_complete_auth(worker_st *server, unsigned int http_ver,
+		      const char *token);
+int get_sso_final_handler(worker_st *server, unsigned int http_ver);
+#endif /* SUPPORT_SSO_BROWSER */
+#ifdef SUPPORT_OIDC_AUTH
 int get_oidc_callback_handler(worker_st *server, unsigned int http_ver);
-int oidc_complete_auth(worker_st *server, unsigned int http_ver,
-		       const char *token);
-int get_oidc_final_handler(worker_st *server, unsigned int http_ver);
-#endif
+#endif /* SUPPORT_OIDC_AUTH */
 int post_kkdcp_handler(worker_st *server, unsigned int http_ver);
 int get_svc_handler(worker_st *ws, unsigned int http_ver);
 int post_svc_handler(worker_st *ws, unsigned int http_ver);

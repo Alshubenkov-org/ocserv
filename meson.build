@@ -207,6 +207,9 @@ if not opt_oidc.disabled()
                  jansson_dep.found()
 endif
 
+# the browser login shared by the methods which offer one
+sso_enabled = oidc_enabled
+
 # libwrap (TCP wrappers)
 wrap_dep = dependency('', required: false)
 if not opt_wrap.disabled()
@@ -349,6 +352,7 @@ cdata.set('LINUX_NAMESPACES',                 get_option('namespaces').enabled()
 cdata.set('NETTLE_OLD_BASE64_API',            old_base64)
 cdata.set('PROC_FS_SUPPORTED',                proc_fs)
 cdata.set('SUPPORT_OIDC_AUTH',                oidc_enabled)
+cdata.set('SUPPORT_SSO_BROWSER',              sso_enabled)
 cdata.set('TRY_SHA2_CRYPT',                   try_sha2_crypt)
 cdata.set('USE_SECCOMP_TRAP',                 get_option('seccomp-trap'))
 cdata.set('ASSUME_GLIBC',                     get_option('assume-glibc'))

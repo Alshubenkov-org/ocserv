@@ -19,7 +19,7 @@
 
 #include <config.h>
 
-#ifdef SUPPORT_OIDC_AUTH
+#ifdef SUPPORT_SSO_BROWSER
 
 #include <string.h>
 #include <errno.h>
@@ -41,11 +41,11 @@
 #define OIDC_EXTERNAL_BROWSER_PORT (29786)
 
 /*
- * Whether the browser login is offered on this virtual host, that is,
- * whether its OpenID Connect method is configured with mode=browser. There
- * is at most one such method. The configured methods are checked rather
- * than the enabled ones, as the worker disables a method once it fails
- * over to the next one.
+ * Whether the OpenID Connect browser login is offered on this virtual host,
+ * that is, whether its OpenID Connect method is configured with
+ * mode=browser. There is at most one OpenID Connect method. The
+ * configured methods are checked rather than the enabled ones, as the
+ * worker disables a method once it fails over to the next one.
  */
 bool oidc_browser_login_enabled(worker_st *ws)
 {
@@ -62,6 +62,12 @@ bool oidc_browser_login_enabled(worker_st *ws)
 	return false;
 }
 
+/* Whether any browser login is offered on this virtual host. */
+bool sso_browser_login_enabled(worker_st *ws)
+{
+	return oidc_browser_login_enabled(ws);
+}
+
 /*
  * The index of the sec-mod instance which a state or a token of a browser
  * login names: its first bytes, in hex, as in the session ID. The browser
@@ -69,8 +75,8 @@ bool oidc_browser_login_enabled(worker_st *ws)
  * served by workers assigned to different instances. The sec-mod instance
  * authenticates the value, which is all that this is for.
  */
-bool oidc_value_sec_mod_instance_index(const char *value,
-				       unsigned int *sec_mod_instance_index)
+bool sso_value_sec_mod_instance_index(const char *value,
+				      unsigned int *sec_mod_instance_index)
 {
 	uint8_t idx[SEC_MOD_INSTANCE_INDEX_SIZE];
 
@@ -82,6 +88,7 @@ bool oidc_value_sec_mod_instance_index(const char *value,
 	return true;
 }
 
+#ifdef SUPPORT_OIDC_AUTH
 /*
  * Extract a query string parameter. Returns a newly allocated,
  * URL-decoded value, or NULL when the parameter is absent.
@@ -113,13 +120,14 @@ static char *oidc_query_param(worker_st *ws, const char *url, const char *name)
 
 	return NULL;
 }
+#endif /* SUPPORT_OIDC_AUTH */
 
 /*
  * Ask the security module to begin an authorization request and return
  * the URL the browser is to open, at the provider. The caller owns the
  * result.
  */
-char *oidc_get_login_url(worker_st *ws, unsigned int external_browser)
+char *sso_get_login_url(worker_st *ws, unsigned int external_browser)
 {
 	SecOidcStartMsg req = SEC_OIDC_START_MSG__INIT;
 	SecOidcStartReplyMsg *rep = NULL;
@@ -178,7 +186,7 @@ char *oidc_get_login_url(worker_st *ws, unsigned int external_browser)
  * embedded browser only uses it as a signal and never renders it, but with
  * an external browser the user is left looking at this window.
  */
-int get_oidc_final_handler(worker_st *ws, unsigned int http_ver)
+int get_sso_final_handler(worker_st *ws, unsigned int http_ver)
 {
 	static const char page[] =
 		"<!DOCTYPE html><html><head>"
@@ -187,7 +195,7 @@ int get_oidc_final_handler(worker_st *ws, unsigned int http_ver)
 		"</body></html>";
 	int ret;
 
-	oclog(ws, LOG_HTTP_DEBUG, "OIDC: the final page was reached");
+	oclog(ws, LOG_HTTP_DEBUG, "SSO: the final page was reached");
 
 	cstp_cork(ws);
 	ret = cstp_printf(ws, "HTTP/1.%u 200 OK\r\n", http_ver);
@@ -208,11 +216,13 @@ int get_oidc_final_handler(worker_st *ws, unsigned int http_ver)
 }
 
 /*
- * The identity provider sent the user back with an authorization code.
- * Hand it to sec-mod, which exchanges it and returns a fresh token; the
+ * The identity provider sent the user back with the answer to the login
+ * named by state: an authorization code, or an assertion. Hand it to
+ * sec-mod, which establishes the identity and returns a fresh token; the
  * token is handed only to this browser.
  */
-int get_oidc_callback_handler(worker_st *ws, unsigned int http_ver)
+static int sso_finish_handler(worker_st *ws, unsigned int http_ver, char *code,
+			      char *state)
 {
 	SecOidcFinishMsg req = SEC_OIDC_FINISH_MSG__INIT;
 	SecOidcFinishReplyMsg *rep = NULL;
@@ -220,27 +230,16 @@ int get_oidc_callback_handler(worker_st *ws, unsigned int http_ver)
 	char *secret_param = NULL;
 	char *location = NULL;
 	char *token_cookie = NULL;
-	char *code = NULL;
-	char *state = NULL;
 	unsigned int sec_mod_instance_index;
 	int ret, sd = -1;
 
 	PROTOBUF_ALLOCATOR(pa, ws);
 
-	code = oidc_query_param(ws, ws->req.url, "code");
-	state = oidc_query_param(ws, ws->req.url, "state");
-
-	if (code == NULL || state == NULL) {
-		oclog(ws, LOG_INFO, "OIDC callback without code or state");
-		goto fail;
-	}
-
 	req.vhost = ws->vhost->name;
 	req.state = state;
 	req.code = code;
 
-	if (!oidc_value_sec_mod_instance_index(state,
-					       &sec_mod_instance_index)) {
+	if (!sso_value_sec_mod_instance_index(state, &sec_mod_instance_index)) {
 		oclog(ws, LOG_INFO, "the presented state names no instance");
 		goto fail;
 	}
@@ -256,7 +255,7 @@ int get_oidc_callback_handler(worker_st *ws, unsigned int http_ver)
 		(pack_size_func)sec_oidc_finish_msg__get_packed_size,
 		(pack_func)sec_oidc_finish_msg__pack);
 	if (ret < 0) {
-		oclog(ws, LOG_ERR, "failed sending oidc finish to sec mod");
+		oclog(ws, LOG_ERR, "failed sending sso finish to sec mod");
 		close(sd);
 		goto fail;
 	}
@@ -267,7 +266,7 @@ int get_oidc_callback_handler(worker_st *ws, unsigned int http_ver)
 	close(sd);
 
 	if (ret < 0) {
-		oclog(ws, LOG_ERR, "error receiving oidc finish reply");
+		oclog(ws, LOG_ERR, "error receiving sso finish reply");
 		goto fail;
 	}
 
@@ -355,8 +354,6 @@ int get_oidc_callback_handler(worker_st *ws, unsigned int http_ver)
 	talloc_free(token_cookie);
 	sec_oidc_finish_reply_msg__free_unpacked(rep, &pa);
 	talloc_free(secret_param);
-	talloc_free(code);
-	talloc_free(state);
 	return ret;
 
 fail:
@@ -365,9 +362,26 @@ fail:
 	if (rep != NULL)
 		sec_oidc_finish_reply_msg__free_unpacked(rep, &pa);
 	talloc_free(secret_param);
-	talloc_free(code);
-	talloc_free(state);
 	return -1;
 }
 
-#endif
+#ifdef SUPPORT_OIDC_AUTH
+/* The provider redirects the browser here with the code and the state. */
+int get_oidc_callback_handler(worker_st *ws, unsigned int http_ver)
+{
+	char *code = oidc_query_param(ws, ws->req.url, "code");
+	char *state = oidc_query_param(ws, ws->req.url, "state");
+	int ret = -1;
+
+	if (code == NULL || state == NULL)
+		oclog(ws, LOG_INFO, "OIDC callback without code or state");
+	else
+		ret = sso_finish_handler(ws, http_ver, code, state);
+
+	talloc_free(code);
+	talloc_free(state);
+	return ret;
+}
+#endif /* SUPPORT_OIDC_AUTH */
+
+#endif /* SUPPORT_SSO_BROWSER */

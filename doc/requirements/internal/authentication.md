@@ -1150,7 +1150,7 @@ value.
 **Requirement:** `oidc_auth_init()` MUST accept one of two inputs. When
 `info->oidc_token` is set and non-empty, it names a browser login completed
 through REQ-AUTH-AUTH-043: the entry is taken from the completed logins with
-`oidc_sso_claim_take()`, and the user name and groups recorded in it become
+`sso_claim_take()`, and the user name and groups recorded in it become
 those of the session. The state of the request MUST NOT be accepted in its
 place, since it is part of the authorization request and can be known to
 anyone that request was handed to. Otherwise `info->username` (the field
@@ -1165,7 +1165,7 @@ whichever path was taken, else fail.
 **Strength:** MUST
 **Status:** DERIVED
 **Source:** src/auth/openidconnect.c (`oidc_auth_init`, `oidc_auth_user`,
-`oidc_auth_pass`, `oidc_sso_claim_take`)
+`oidc_auth_pass`), src/auth/sso.c (`sso_claim_take`)
 **Acceptance:** positive, local — a valid bearer token, or the token of a
 completed browser login, in the initial `SEC_AUTH_INIT` yields
 `PS_AUTH_COMPLETED` (modulo REQ-AUTH-AUTH-004's group check) without any
@@ -1239,7 +1239,7 @@ the login — in the clear for a cookie, or encrypted to the client's key for an
 external browser — to be claimed once through REQ-AUTH-AUTH-039. The verifier
 and the nonce MUST NOT be sent to the client. A pending request MUST expire
 after `sso_login_timeout` seconds, and a completed login after
-`OIDC_CLAIM_TIMEOUT` seconds. The URLs of the browser login (`/sso/callback`
+`SSO_CLAIM_TIMEOUT` seconds. The URLs of the browser login (`/sso/callback`
 and the final page) MUST only be served on a virtual host whose OpenID Connect
 method is configured with `mode=browser`, and answered like any unknown URL
 elsewhere. As a pending request is created for every form served, before
@@ -1249,10 +1249,11 @@ client's address. Expired entries MUST be dropped without visiting the others,
 so that the cost of an operation does not grow with the number of entries.
 **Strength:** MUST
 **Status:** DERIVED
-**Source:** src/auth/openidconnect.c (`oidc_sso_start`, `oidc_sso_finish`,
-`oidc_sso_state_new`, `oidc_sso_state_take`, `oidc_sso_pending_add`,
-`oidc_sso_state_expire`), src/worker-oidc.c (`oidc_browser_login_enabled`,
-`get_oidc_callback_handler`), src/worker-auth.c (`oidc_wants_browser_login`),
+**Source:** src/auth/openidconnect.c (`oidc_sso_start`, `oidc_sso_finish`),
+src/auth/sso.c (`sso_login_start`, `sso_login_take`, `sso_login_complete`,
+`sso_pending_add`, `sso_expire`), src/worker-sso.c
+(`oidc_browser_login_enabled`, `get_oidc_callback_handler`),
+src/worker-auth.c (`sso_wants_browser_login`),
 src/worker-http.c (`url_is_served`)
 **Acceptance:** positive, local — a login driven through the endpoints yields
 `PS_AUTH_COMPLETED` for the user named by the token. negative — a callback

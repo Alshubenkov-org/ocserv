@@ -13,7 +13,8 @@ sources:
   - src/main-worker-cmd.c
   - src/main-sec-mod-cmd.c
   - src/worker-auth.c
-  - src/worker-oidc.c
+  - src/worker-sso.c
+  - src/auth/sso.c
   - src/auth/openidconnect.c
   - src/tlslib.c
   - doc/design.md#ipc-communication
@@ -643,8 +644,8 @@ rejected like any malformed message (REQ-IPC-002).
 **Strength:** MUST
 **Status:** DERIVED
 **Source:** src/sec-mod.c (`process_worker_packet`), src/sec-mod-auth.c
-(`handle_sec_oidc_start`, `handle_sec_oidc_finish`), src/worker-oidc.c
-(`oidc_get_login_url`, `get_oidc_callback_handler`)
+(`handle_sec_oidc_start`, `handle_sec_oidc_finish`), src/worker-sso.c
+(`sso_get_login_url`, `get_oidc_callback_handler`)
 **Acceptance:** negative, local — present a callback a second time; confirm
 the worker receives a reply with `ok = false` and the browser is given no
 token. See tests/test-oidc-code-flow.
@@ -680,13 +681,13 @@ most one request to the token endpoint, which is bounded by
 `OIDC_CONNECT_TIMEOUT` and `OIDC_REQUEST_TIMEOUT` (5 and 10 seconds). As
 sec-mod is single threaded it is blocked for that time; the limits above
 bound how often that can happen. A completed login MUST expire after
-`OIDC_CLAIM_TIMEOUT` seconds if not claimed. Expired entries MUST be dropped
+`SSO_CLAIM_TIMEOUT` seconds if not claimed. Expired entries MUST be dropped
 without visiting the others. Each sec-mod instance keeps its own requests
 (REQ-IPC-093), so the limits apply per instance.
 **Strength:** MUST
 **Status:** DERIVED
-**Source:** src/auth/openidconnect.c (`oidc_sso_pending_add`,
-`oidc_sso_state_expire`, `oidc_sso_state_take`, `oidc_token_exchange`)
+**Source:** src/auth/sso.c (`sso_pending_add`, `sso_expire`,
+`sso_login_take`), src/auth/openidconnect.c (`oidc_token_exchange`)
 **Acceptance:** negative, local — forms beyond either limit are refused, and
 served again once the pending requests expire; a callback presented twice
 leads to a single request at the provider. See tests/test-oidc-code-flow.
@@ -719,11 +720,11 @@ names the instance by its `sec_mod_instance_index`, encoded as REQ-IPC-094
 requires, and the tag covers it.
 **Strength:** MUST
 **Status:** DERIVED
-**Source:** src/auth/openidconnect.c (`oidc_sealed_token`,
-`oidc_sealed_token_check`), src/sec-mod.c (`sso_key`), src/main.c (`sso_key`,
-`set_env_from_ws`), src/worker.c (`set_ws_from_env`), src/worker-auth.c
-(`connect_to_specific_secmod`), src/worker-oidc.c
-(`oidc_value_sec_mod_instance_index`), src/common/common.c
+**Source:** src/auth/sso.c (`sso_value_new`, `sso_value_check`),
+src/sec-mod.c (`sso_key`), src/main.c (`sso_key`, `set_env_from_ws`),
+src/worker.c (`set_ws_from_env`), src/worker-auth.c
+(`connect_to_specific_secmod`), src/worker-sso.c
+(`sso_value_sec_mod_instance_index`), src/common/common.c
 (`sec_mod_instance_addr`)
 **Acceptance:** positive, local — with `sec-mod-scale = 4`, logins whose
 browser and claiming connection come from other addresses than the form's

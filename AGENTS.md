@@ -276,7 +276,7 @@ VERBOSE=1 contrib/run-test-suite-vng.sh --no-install --tests kerberos
 - **Main server**: `main.c`, `main-*.c`
 - **Security module**: `sec-mod.c`, `sec-mod-*.c`
 - **Worker**: `worker.c`, `worker-*.c`
-- **Auth modules**: `auth/` — PAM, GSSAPI, RADIUS, OIDC, plain password
+- **Auth modules**: `auth/` — PAM, GSSAPI, RADIUS, OIDC, plain password; `auth/sso.c` holds the browser login
 - **Accounting modules**: `acct/` — PAM, RADIUS
 - **Configuration**: `config.c` (global options), `subconfig.c` (per-module bracketed options)
 - **TLS**: `tlslib.c` — GnuTLS wrapper

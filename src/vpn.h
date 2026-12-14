@@ -147,6 +147,8 @@ inline static const char *proto_to_str(fw_proto_t proto)
 	 (~AUTH_TYPE_USERNAME_PASS))
 #define VIRTUAL_AUTH_TYPES (AUTH_TYPE_USERNAME_PASS)
 #define CONFIDENTIAL_USER_NAME_AUTH_TYPES (AUTH_TYPE_GSSAPI | AUTH_TYPE_OIDC)
+/* the methods which may offer a browser login (auth/sso.h) */
+#define SSO_AUTH_TYPES (AUTH_TYPE_OIDC)
 
 #define ACCT_TYPE_PAM (1 << 1)
 #define ACCT_TYPE_RADIUS (1 << 2)

@@ -38,50 +38,24 @@
 #include <gnutls/abstract.h>
 #include <ccan/str/hex/hex.h>
 #include "common/hmac.h"
+#include "auth/sso.h"
 
 #include "log.h"
 
 #define MINIMUM_KEY_REFRESH_INTERVAL (900)
 
-/* Default window for the user to complete the browser login; can be
- * overridden with 'sso_login_timeout' in the config file. */
-#define DEFAULT_SSO_LOGIN_TIMEOUT (600)
-/* the random values bound to a request: the state, the value set in the
- * browser, and the token which claims the session */
-#define OIDC_RANDOM_SIZE (32)
 /*
- * The state and the token are the index of the sec-mod instance which holds
- * the request, the random value and a tag, hex encoded. The browser and the
- * client may reach the server from different addresses, and so be served by
- * workers talking to different instances, which use the index to reach the
- * right one. The value comes back from the client through a worker which is
- * not trusted, so the tag authenticates it, with a key which only main and
- * the sec-mod instances have (REQ-GEN-SEC-003): it is the HMAC of the label
- * of the kind of value, the index and the random value. The label keeps a
- * state from being presented as a token.
+ * The browser login: the state and the token carry 32 random bytes and the
+ * whole tag (auth/sso.h).
  */
-#define OIDC_ID_SIZE (SEC_MOD_INSTANCE_INDEX_SIZE + OIDC_RANDOM_SIZE)
-#define OIDC_TOKEN_SIZE (OIDC_ID_SIZE + HMAC_DIGEST_SIZE)
+#define OIDC_RANDOM_SIZE (32)
 #define SEAL_LABEL_NEW_STATE "oidc-state"
 #define SEAL_LABEL_TOKEN "oidc-token"
-/* How long a completed login waits for the client to claim it. The client
- * does so as soon as the browser leg is over, so it can be short. */
-#define OIDC_CLAIM_TIMEOUT (60)
-/*
- * Every login form served creates a pending request, before anything is
- * known about the client, so their number is bounded: overall, and per
- * address so that one client cannot take them all. Both can be overridden
- * with 'sso_max_pending' and 'sso_max_pending_per_ip' in the config file.
- * The per-address limit allows for many users behind one NAT address.
- */
-#define DEFAULT_SSO_MAX_PENDING (1024)
-#define DEFAULT_SSO_MAX_PENDING_PER_IP (32)
 #define OIDC_VERIFIER_SIZE (64)
 #define OIDC_NONCE_SIZE (32)
 
 /* room for the terminating null of an encoded value */
 #define OIDC_B64_SIZE(x) (BASE64_ENCODE_RAW_LENGTH(x) + 1)
-#define OIDC_HEX_SIZE(x) ((x) * 2 + 1)
 
 /*
  * The security module is single threaded, so a provider which stops
@@ -91,88 +65,23 @@
 #define OIDC_REQUEST_TIMEOUT (10)
 
 /*
- * Cisco's external browser hands the token back to the client through a
- * local redirect, encrypted to the key agreement key the client sent. The
- * pieces are carried in a tag-length-value blob.
+ * What a pending browser login keeps beside the store's entry: the PKCE
+ * verifier and the nonce, which never leave the server.
  */
-#define HPKE_TAG_PUBKEY (1)
-#define HPKE_TAG_AEAD_TAG (2)
-#define HPKE_TAG_CIPHERTEXT (3)
-#define HPKE_TAG_IV (4)
-#define HPKE_IV_SIZE (12)
-#define HPKE_AEAD_TAG_SIZE (12)
-#define HPKE_KEY_SIZE (32)
-
-/*
- * An authorization request, created when the login form is served.
- *
- * Two random values belong to it, each known to a different party:
- * 'state' travels through the browser and the provider and is public;
- * 'token' is issued once the code has been exchanged and is handed only
- * to the browser which completed the login, and it alone claims the
- * session. The verifier (PKCE) and the nonce never leave the server.
- *
- * A request waits in the pending table, keyed by state, until the
- * callback takes it; once the login succeeds it moves to the completed
- * table, keyed by token, until the client claims it.
- */
-
-/*
- * A table of requests: a hash for lookups, and a list in order of
- * creation. All entries of a table live for the same time, so the list is
- * also in order of expiry and expired entries are found at its head,
- * without scanning the rest.
- */
-typedef struct oidc_sso_table_st {
-	struct htable htable;
-	struct list_head list;
-	size_t (*rehash)(const void *, void *);
-	unsigned int size;
-} oidc_sso_table_st;
-
-/* how many pending requests an address has */
-typedef struct oidc_sso_ip_st {
-	char ip[MAX_IP_STR];
-	unsigned int count;
-} oidc_sso_ip_st;
-typedef struct oidc_sso_state_st {
-	/* position in the table's list, which is in order of expiry */
-	struct list_node list;
-	/* the client which asked for the form; pending requests are
-	 * counted per address */
-	char remote_ip[MAX_IP_STR];
-	/*
-	 * The values are handed back to clients driving an external browser,
-	 * which accept only alphanumeric characters, so they are hex rather
-	 * than base64url.
-	 */
-	char state[OIDC_HEX_SIZE(OIDC_TOKEN_SIZE)];
-	char token[OIDC_HEX_SIZE(OIDC_TOKEN_SIZE)];
+typedef struct oidc_pending_st {
 	char verifier[OIDC_B64_SIZE(OIDC_VERIFIER_SIZE)];
 	char nonce[OIDC_B64_SIZE(OIDC_NONCE_SIZE)];
-	time_t expires;
-	char username[MAX_USERNAME_SIZE];
-	char **groups;
-	unsigned int groups_size;
-	/* the client's key agreement key, when it asked for an external
-	 * browser; the token is encrypted to it */
-	char *strap_dh_pubkey;
-} oidc_sso_state_st;
+} oidc_pending_st;
 
 typedef struct oidc_vctx_st {
 	json_t *config;
 	json_t *jwks;
 	void *pool;
 	int minimum_jwk_refresh_time;
-	int sso_login_timeout;
-	int sso_max_pending;
-	int sso_max_pending_per_ip;
 	/* OIDC_MODE_BEARER or OIDC_MODE_BROWSER, from oidc[mode=...] */
 	unsigned int mode;
 	time_t last_jwks_load_time;
-	oidc_sso_table_st *sso_states;
-	oidc_sso_table_st *sso_claims;
-	struct htable *sso_ips;
+	sso_store_st *sso;
 	/* from the provider's metadata document */
 	char *issuer;
 	char *authorization_endpoint;
@@ -205,419 +114,8 @@ static int oidc_sso_finish(void *vctx, void *pool, const sso_key_data_st *kd,
 			   const char *code, const char *state, char **token,
 			   char **sso_token);
 
-static char *oidc_encrypt_for_client(void *pool, const char *pubkey_b64,
-				     const char *value);
-
 static void oidc_extract_groups(json_t *token_claims, const char *claim_name,
 				oidc_st *ct);
-
-static size_t oidc_sso_state_rehash(const void *_e, void *unused)
-{
-	const oidc_sso_state_st *e = _e;
-
-	return hash_string(e->state);
-}
-
-/* The first argument is the entry from the hash, the second the key. */
-static bool oidc_sso_state_cmp(const void *_c1, void *_c2)
-{
-	const oidc_sso_state_st *c1 = _c1;
-	const oidc_sso_state_st *c2 = _c2;
-
-	return strcmp(c1->state, c2->state) == 0;
-}
-
-static size_t oidc_sso_claim_rehash(const void *_e, void *unused)
-{
-	const oidc_sso_state_st *e = _e;
-
-	return hash_string(e->token);
-}
-
-static bool oidc_sso_claim_cmp(const void *_c1, void *_c2)
-{
-	const oidc_sso_state_st *c1 = _c1;
-	const oidc_sso_state_st *c2 = _c2;
-
-	return strcmp(c1->token, c2->token) == 0;
-}
-
-static size_t oidc_sso_ip_rehash(const void *_e, void *unused)
-{
-	const oidc_sso_ip_st *e = _e;
-
-	return hash_string(e->ip);
-}
-
-static bool oidc_sso_ip_cmp(const void *_c1, void *_c2)
-{
-	const oidc_sso_ip_st *c1 = _c1;
-	const oidc_sso_ip_st *c2 = _c2;
-
-	return strcmp(c1->ip, c2->ip) == 0;
-}
-
-static oidc_sso_table_st *
-oidc_sso_table_new(oidc_vctx_st *vctx, size_t (*rehash)(const void *, void *))
-{
-	oidc_sso_table_st *t = talloc_zero(vctx->pool, oidc_sso_table_st);
-
-	if (t == NULL) {
-		oc_syslog(LOG_ERR, "ocserv-oidc: cannot allocate state DB");
-		exit(EXIT_FAILURE);
-	}
-
-	htable_init(&t->htable, rehash, NULL);
-	list_head_init(&t->list);
-	t->rehash = rehash;
-	return t;
-}
-
-static bool oidc_sso_table_add(oidc_sso_table_st *t, oidc_sso_state_st *e)
-{
-	if (!htable_add(&t->htable, t->rehash(e, NULL), e))
-		return false;
-
-	list_add_tail(&t->list, &e->list);
-	t->size++;
-	return true;
-}
-
-static void oidc_sso_table_del(oidc_sso_table_st *t, oidc_sso_state_st *e)
-{
-	htable_del(&t->htable, t->rehash(e, NULL), e);
-	list_del(&e->list);
-	t->size--;
-}
-
-static void oidc_sso_table_free(oidc_sso_table_st *t)
-{
-	oidc_sso_state_st *e, *next;
-
-	if (t == NULL)
-		return;
-
-	list_for_each_safe(&t->list, e, next, list)
-	{
-		talloc_free(e);
-	}
-
-	htable_clear(&t->htable);
-	talloc_free(t);
-}
-
-/* The entry counting the pending requests of an address, if any. */
-static oidc_sso_ip_st *oidc_sso_ip_find(oidc_vctx_st *vctx, const char *ip)
-{
-	oidc_sso_ip_st key;
-
-	strlcpy(key.ip, ip, sizeof(key.ip));
-
-	return htable_get(vctx->sso_ips, oidc_sso_ip_rehash(&key, NULL),
-			  oidc_sso_ip_cmp, &key);
-}
-
-static void oidc_sso_state_db_init(oidc_vctx_st *vctx)
-{
-	vctx->sso_states = oidc_sso_table_new(vctx, oidc_sso_state_rehash);
-	vctx->sso_claims = oidc_sso_table_new(vctx, oidc_sso_claim_rehash);
-
-	vctx->sso_ips = talloc(vctx->pool, struct htable);
-	if (vctx->sso_ips == NULL) {
-		oc_syslog(LOG_ERR, "ocserv-oidc: cannot allocate state DB");
-		exit(EXIT_FAILURE);
-	}
-	htable_init(vctx->sso_ips, oidc_sso_ip_rehash, NULL);
-}
-
-static void oidc_sso_state_db_deinit(oidc_vctx_st *vctx)
-{
-	oidc_sso_ip_st *t;
-	struct htable_iter iter;
-
-	oidc_sso_table_free(vctx->sso_states);
-	vctx->sso_states = NULL;
-	oidc_sso_table_free(vctx->sso_claims);
-	vctx->sso_claims = NULL;
-
-	if (vctx->sso_ips == NULL)
-		return;
-
-	t = htable_first(vctx->sso_ips, &iter);
-	while (t != NULL) {
-		talloc_free(t);
-		t = htable_next(vctx->sso_ips, &iter);
-	}
-	htable_clear(vctx->sso_ips);
-	talloc_free(vctx->sso_ips);
-	vctx->sso_ips = NULL;
-}
-
-/*
- * Add a pending request, within the limits. The per-address count is
- * kept alongside.
- */
-static bool oidc_sso_pending_add(oidc_vctx_st *vctx, oidc_sso_state_st *e)
-{
-	oidc_sso_ip_st *ip;
-
-	if (vctx->sso_states->size >= (unsigned int)vctx->sso_max_pending) {
-		oc_syslog(
-			LOG_NOTICE,
-			"ocserv-oidc: too many pending authorization requests; refusing one from %s",
-			e->remote_ip);
-		return false;
-	}
-
-	ip = oidc_sso_ip_find(vctx, e->remote_ip);
-	if (ip != NULL &&
-	    ip->count >= (unsigned int)vctx->sso_max_pending_per_ip) {
-		oc_syslog(
-			LOG_NOTICE,
-			"ocserv-oidc: too many pending authorization requests from %s",
-			e->remote_ip);
-		return false;
-	}
-
-	if (ip == NULL) {
-		ip = talloc_zero(vctx->pool, oidc_sso_ip_st);
-		if (ip == NULL)
-			return false;
-		strlcpy(ip->ip, e->remote_ip, sizeof(ip->ip));
-		if (!htable_add(vctx->sso_ips, oidc_sso_ip_rehash(ip, NULL),
-				ip)) {
-			talloc_free(ip);
-			return false;
-		}
-	}
-
-	if (!oidc_sso_table_add(vctx->sso_states, e)) {
-		if (ip->count == 0) {
-			htable_del(vctx->sso_ips, oidc_sso_ip_rehash(ip, NULL),
-				   ip);
-			talloc_free(ip);
-		}
-		return false;
-	}
-
-	ip->count++;
-	return true;
-}
-
-static void oidc_sso_pending_del(oidc_vctx_st *vctx, oidc_sso_state_st *e)
-{
-	oidc_sso_ip_st *ip;
-
-	oidc_sso_table_del(vctx->sso_states, e);
-
-	ip = oidc_sso_ip_find(vctx, e->remote_ip);
-	if (ip != NULL && --ip->count == 0) {
-		htable_del(vctx->sso_ips, oidc_sso_ip_rehash(ip, NULL), ip);
-		talloc_free(ip);
-	}
-}
-
-/*
- * Drop requests and logins which were not taken in time. Only the expired
- * entries at the head of each list are visited.
- */
-static void oidc_sso_state_expire(oidc_vctx_st *vctx)
-{
-	oidc_sso_state_st *e;
-	time_t now = time(NULL);
-
-	while ((e = list_top(&vctx->sso_states->list, oidc_sso_state_st,
-			     list)) != NULL &&
-	       e->expires <= now) {
-		oidc_sso_pending_del(vctx, e);
-		talloc_free(e);
-	}
-
-	while ((e = list_top(&vctx->sso_claims->list, oidc_sso_state_st,
-			     list)) != NULL &&
-	       e->expires <= now) {
-		oidc_sso_table_del(vctx->sso_claims, e);
-		talloc_free(e);
-	}
-}
-
-/* The tag over the index and the random value at the start of the token. */
-static void oidc_sealed_token_tag(const sso_key_data_st *kd, const char *label,
-				  const uint8_t id[OIDC_ID_SIZE],
-				  uint8_t tag[HMAC_DIGEST_SIZE])
-{
-	hmac_component_st comp[2];
-
-	comp[0].data = (void *)label;
-	comp[0].length = strlen(label);
-	comp[1].data = (void *)id;
-	comp[1].length = OIDC_ID_SIZE;
-
-	generate_hmac(sizeof(kd->key), kd->key, ARRAY_SIZE(comp), comp, tag);
-}
-
-/*
- * Fill 'out' with the index of the sec-mod instance, OIDC_RANDOM_SIZE random
- * bytes and the tag over both, hex encoded.
- */
-static int oidc_sealed_token(const sso_key_data_st *kd, const char *label,
-			     char out[OIDC_HEX_SIZE(OIDC_TOKEN_SIZE)])
-{
-	uint8_t id[OIDC_TOKEN_SIZE];
-	gnutls_datum_t d = { id, sizeof(id) };
-	size_t len = OIDC_HEX_SIZE(OIDC_TOKEN_SIZE);
-
-	sec_mod_instance_index_put(id, kd->sec_mod_instance_index);
-	if (gnutls_rnd(GNUTLS_RND_RANDOM, id + SEC_MOD_INSTANCE_INDEX_SIZE,
-		       OIDC_RANDOM_SIZE) < 0)
-		return -1;
-
-	oidc_sealed_token_tag(kd, label, id, id + OIDC_ID_SIZE);
-
-	if (gnutls_hex_encode(&d, out, &len) < 0)
-		return -1;
-
-	return 0;
-}
-
-/*
- * Check that 'str' is a value which this instance issued for this kind of
- * value. Nothing is acted on, or looked up, for one which is not.
- */
-static bool oidc_sealed_token_check(const sso_key_data_st *kd,
-				    const char *label, const char *str)
-{
-	uint8_t id[OIDC_TOKEN_SIZE];
-	uint8_t tag[HMAC_DIGEST_SIZE];
-
-	if (kd == NULL || str == NULL ||
-	    strlen(str) != OIDC_HEX_SIZE(OIDC_TOKEN_SIZE) - 1)
-		return false;
-
-	if (!hex_decode(str, OIDC_HEX_SIZE(OIDC_TOKEN_SIZE) - 1, id,
-			sizeof(id)))
-		return false;
-
-	/* authenticate first: the index is not used before the tag is valid */
-	oidc_sealed_token_tag(kd, label, id, tag);
-	if (gnutls_memcmp(tag, id + OIDC_ID_SIZE, sizeof(tag)) != 0)
-		return false;
-
-	/* a value of another instance is authentic, but not held here */
-	if (sec_mod_instance_index_get(id) != kd->sec_mod_instance_index)
-		return false;
-
-	return true;
-}
-
-/*
- * Create a pending authorization request. The returned entry stays owned
- * by the state DB. Returns NULL on failure.
- */
-static oidc_sso_state_st *oidc_sso_state_new(oidc_vctx_st *vctx,
-					     const sso_key_data_st *kd,
-					     const char *remote_ip)
-{
-	oidc_sso_state_st *e;
-	uint8_t rnd[OIDC_VERIFIER_SIZE];
-
-	oidc_sso_state_expire(vctx);
-
-	e = talloc_zero(vctx->pool, oidc_sso_state_st);
-	if (e == NULL)
-		return NULL;
-
-	if (oidc_sealed_token(kd, SEAL_LABEL_NEW_STATE, e->state) < 0)
-		goto fail;
-
-	if (gnutls_rnd(GNUTLS_RND_RANDOM, rnd, OIDC_VERIFIER_SIZE) < 0)
-		goto fail;
-	oc_base64url_encode((char *)rnd, OIDC_VERIFIER_SIZE, e->verifier,
-			    sizeof(e->verifier));
-
-	if (gnutls_rnd(GNUTLS_RND_RANDOM, rnd, OIDC_NONCE_SIZE) < 0)
-		goto fail;
-	oc_base64url_encode((char *)rnd, OIDC_NONCE_SIZE, e->nonce,
-			    sizeof(e->nonce));
-
-	if (e->state[0] == 0 || e->verifier[0] == 0 || e->nonce[0] == 0)
-		goto fail;
-
-	e->expires = time(NULL) + vctx->sso_login_timeout;
-	strlcpy(e->remote_ip, remote_ip != NULL ? remote_ip : "",
-		sizeof(e->remote_ip));
-
-	if (!oidc_sso_pending_add(vctx, e))
-		goto fail;
-
-	return e;
-
-fail:
-	talloc_free(e);
-	return NULL;
-}
-
-/* Look up a pending request without removing it. */
-static oidc_sso_state_st *oidc_sso_state_find(oidc_vctx_st *vctx,
-					      const char *state)
-{
-	oidc_sso_state_st key;
-
-	if (state == NULL || state[0] == 0)
-		return NULL;
-
-	oidc_sso_state_expire(vctx);
-
-	strlcpy(key.state, state, sizeof(key.state));
-
-	return htable_get(&vctx->sso_states->htable,
-			  oidc_sso_state_rehash(&key, NULL), oidc_sso_state_cmp,
-			  &key);
-}
-
-/*
- * Look up and remove a pending request. The caller owns the returned
- * entry and must free it or hand it back to a table.
- */
-static oidc_sso_state_st *oidc_sso_state_take(oidc_vctx_st *vctx,
-					      const char *state)
-{
-	oidc_sso_state_st *e;
-
-	e = oidc_sso_state_find(vctx, state);
-	if (e == NULL)
-		return NULL;
-
-	oidc_sso_pending_del(vctx, e);
-	return e;
-}
-
-/*
- * Look up and remove a completed login by its token. The caller owns the
- * returned entry and must free it. A token is never accepted twice.
- */
-static oidc_sso_state_st *oidc_sso_claim_take(oidc_vctx_st *vctx,
-					      const char *token)
-{
-	oidc_sso_state_st key;
-	oidc_sso_state_st *e;
-
-	if (token == NULL || token[0] == 0)
-		return NULL;
-
-	oidc_sso_state_expire(vctx);
-
-	strlcpy(key.token, token, sizeof(key.token));
-
-	e = htable_get(&vctx->sso_claims->htable,
-		       oidc_sso_claim_rehash(&key, NULL), oidc_sso_claim_cmp,
-		       &key);
-	if (e == NULL)
-		return NULL;
-
-	oidc_sso_table_del(vctx->sso_claims, e);
-	return e;
-}
 
 /* A positive number from the config file, or the default. */
 static int oidc_config_limit(json_t *config, const char *name, int def)
@@ -663,7 +161,7 @@ static void oidc_vhost_init(void **vctx, void *pool, void *additional)
 	vc->groups_claim = NULL;
 	vc->mode = cfg != NULL ? cfg->mode : OIDC_MODE_BEARER;
 	vc->pool = pool;
-	oidc_sso_state_db_init(vc);
+	vc->sso = NULL;
 
 	if (config == NULL) {
 		oc_syslog(LOG_ERR, "ocserv-oidc: no configuration passed!");
@@ -705,24 +203,36 @@ static void oidc_vhost_init(void **vctx, void *pool, void *additional)
 		vc->minimum_jwk_refresh_time = MINIMUM_KEY_REFRESH_INTERVAL;
 	}
 
-	if (json_object_get(vc->config, "sso_login_timeout")) {
-		vc->sso_login_timeout = json_integer_value(
-			json_object_get(vc->config, "sso_login_timeout"));
-		if (vc->sso_login_timeout <= 0) {
-			oc_syslog(
-				LOG_ERR,
-				"ocserv-oidc: invalid sso_login_timeout; using default");
-			vc->sso_login_timeout = DEFAULT_SSO_LOGIN_TIMEOUT;
-		}
-	} else {
-		vc->sso_login_timeout = DEFAULT_SSO_LOGIN_TIMEOUT;
-	}
+	{
+		sso_params_st sp = {
+			.log_prefix = "ocserv-oidc",
+			.state_label = SEAL_LABEL_NEW_STATE,
+			.token_label = SEAL_LABEL_TOKEN,
+			.random_size = OIDC_RANDOM_SIZE,
+			.tag_size = HMAC_DIGEST_SIZE,
+			.login_timeout = SSO_DEFAULT_LOGIN_TIMEOUT,
+			.claim_timeout = SSO_CLAIM_TIMEOUT,
+		};
 
-	vc->sso_max_pending = oidc_config_limit(vc->config, "sso_max_pending",
-						DEFAULT_SSO_MAX_PENDING);
-	vc->sso_max_pending_per_ip =
-		oidc_config_limit(vc->config, "sso_max_pending_per_ip",
-				  DEFAULT_SSO_MAX_PENDING_PER_IP);
+		if (json_object_get(vc->config, "sso_login_timeout")) {
+			sp.login_timeout = json_integer_value(json_object_get(
+				vc->config, "sso_login_timeout"));
+			if (sp.login_timeout <= 0) {
+				oc_syslog(
+					LOG_ERR,
+					"ocserv-oidc: invalid sso_login_timeout; using default");
+				sp.login_timeout = SSO_DEFAULT_LOGIN_TIMEOUT;
+			}
+		}
+
+		sp.max_pending = oidc_config_limit(
+			vc->config, "sso_max_pending", SSO_DEFAULT_MAX_PENDING);
+		sp.max_pending_per_ip =
+			oidc_config_limit(vc->config, "sso_max_pending_per_ip",
+					  SSO_DEFAULT_MAX_PENDING_PER_IP);
+
+		vc->sso = sso_store_new(pool, &sp);
+	}
 
 	vc->client_id =
 		json_string_value(json_object_get(vc->config, "client_id"));
@@ -808,7 +318,8 @@ static void oidc_vhost_deinit(void *ctx)
 		return;
 	}
 
-	oidc_sso_state_db_deinit(vctx);
+	sso_store_free(vctx->sso);
+	vctx->sso = NULL;
 	talloc_free(vctx->issuer);
 	vctx->issuer = NULL;
 	talloc_free(vctx->authorization_endpoint);
@@ -846,23 +357,11 @@ static int oidc_auth_init(void **ctx, void *pool, void *vctx,
 		 * it; the identity was established when the code was
 		 * exchanged.
 		 */
-		oidc_sso_state_st *st;
+		sso_login_st *st;
 
-		if (!oidc_sealed_token_check(info->sso_key, SEAL_LABEL_TOKEN,
-					     info->oidc_token)) {
-			oc_syslog(
-				LOG_NOTICE,
-				"ocserv-oidc: the presented token was not issued by this instance");
+		st = sso_claim_take(vt->sso, info->sso_key, info->oidc_token);
+		if (st == NULL)
 			return ERR_AUTH_FAIL;
-		}
-
-		st = oidc_sso_claim_take(vt, info->oidc_token);
-		if (st == NULL) {
-			oc_syslog(
-				LOG_NOTICE,
-				"ocserv-oidc: no completed login for the presented token");
-			return ERR_AUTH_FAIL;
-		}
 
 		strlcpy(ct->username, st->username, sizeof(ct->username));
 		if (st->groups != NULL && st->groups_size > 0) {
@@ -1303,7 +802,9 @@ static int oidc_sso_start(void *vctx, void *pool, const sso_key_data_st *kd,
 			  char **url, char **state)
 {
 	oidc_vctx_st *vc = (oidc_vctx_st *)vctx;
-	oidc_sso_state_st *st;
+	sso_login_st *st;
+	oidc_pending_st *pending;
+	uint8_t rnd[OIDC_VERIFIER_SIZE];
 	uint8_t hash[32];
 	char challenge[OIDC_B64_SIZE(sizeof(hash))];
 	CURL *curl = NULL;
@@ -1329,18 +830,30 @@ static int oidc_sso_start(void *vctx, void *pool, const sso_key_data_st *kd,
 		return -1;
 	}
 
-	st = oidc_sso_state_new(vc, kd, remote_ip);
+	st = sso_login_start(vc->sso, kd, remote_ip, strap_dh_pubkey);
 	if (st == NULL) {
 		oc_syslog(LOG_ERR,
 			  "ocserv-oidc: cannot create authorization request");
 		return -1;
 	}
 
-	if (strap_dh_pubkey != NULL && strap_dh_pubkey[0] != 0) {
-		st->strap_dh_pubkey = talloc_strdup(st, strap_dh_pubkey);
-		if (st->strap_dh_pubkey == NULL)
-			goto cleanup;
-	}
+	pending = talloc_zero(st, oidc_pending_st);
+	if (pending == NULL)
+		goto cleanup;
+	st->priv = pending;
+
+	if (gnutls_rnd(GNUTLS_RND_RANDOM, rnd, OIDC_VERIFIER_SIZE) < 0)
+		goto cleanup;
+	oc_base64url_encode((char *)rnd, OIDC_VERIFIER_SIZE, pending->verifier,
+			    sizeof(pending->verifier));
+
+	if (gnutls_rnd(GNUTLS_RND_RANDOM, rnd, OIDC_NONCE_SIZE) < 0)
+		goto cleanup;
+	oc_base64url_encode((char *)rnd, OIDC_NONCE_SIZE, pending->nonce,
+			    sizeof(pending->nonce));
+
+	if (pending->verifier[0] == 0 || pending->nonce[0] == 0)
+		goto cleanup;
 
 	curl = curl_easy_init();
 	if (curl == NULL)
@@ -1352,8 +865,8 @@ static int oidc_sso_start(void *vctx, void *pool, const sso_key_data_st *kd,
 		goto cleanup;
 
 	/* PKCE S256: challenge = base64url(sha256(verifier)) */
-	if (gnutls_hash_fast(GNUTLS_DIG_SHA256, st->verifier,
-			     strlen(st->verifier), hash) < 0)
+	if (gnutls_hash_fast(GNUTLS_DIG_SHA256, pending->verifier,
+			     strlen(pending->verifier), hash) < 0)
 		goto cleanup;
 	oc_base64url_encode((char *)hash, sizeof(hash), challenge,
 			    sizeof(challenge));
@@ -1362,7 +875,7 @@ static int oidc_sso_start(void *vctx, void *pool, const sso_key_data_st *kd,
 		pool,
 		"%s?response_type=code&scope=openid&client_id=%s&redirect_uri=%s&state=%s&nonce=%s&code_challenge=%s&code_challenge_method=S256",
 		vc->authorization_endpoint, esc_client, esc_redirect, st->state,
-		st->nonce, challenge);
+		pending->nonce, challenge);
 	if (*url == NULL)
 		goto cleanup;
 
@@ -1376,7 +889,7 @@ cleanup:
 	if (ret < 0) {
 		talloc_free(*url);
 		*url = NULL;
-		talloc_free(oidc_sso_state_take(vc, st->state));
+		sso_login_abort(vc->sso, st);
 	}
 	if (esc_client)
 		curl_free(esc_client);
@@ -1398,7 +911,8 @@ static int oidc_sso_finish(void *vctx, void *pool, const sso_key_data_st *kd,
 			   char **sso_token)
 {
 	oidc_vctx_st *vc = (oidc_vctx_st *)vctx;
-	oidc_sso_state_st *st;
+	sso_login_st *st;
+	oidc_pending_st *pending;
 	oidc_st *tmp;
 	json_t *tokens;
 	json_t *id_token;
@@ -1407,22 +921,12 @@ static int oidc_sso_finish(void *vctx, void *pool, const sso_key_data_st *kd,
 	*token = NULL;
 	*sso_token = NULL;
 
-	if (!oidc_sealed_token_check(kd, SEAL_LABEL_NEW_STATE, state)) {
-		oc_syslog(
-			LOG_NOTICE,
-			"ocserv-oidc: the presented state was not issued by this instance");
+	st = sso_login_take(vc->sso, kd, state);
+	if (st == NULL)
 		return -1;
-	}
+	pending = st->priv;
 
-	st = oidc_sso_state_take(vc, state);
-	if (st == NULL) {
-		oc_syslog(
-			LOG_NOTICE,
-			"ocserv-oidc: no pending authorization request for the presented state");
-		return -1;
-	}
-
-	tokens = oidc_token_exchange(vc, code, st->verifier);
+	tokens = oidc_token_exchange(vc, code, pending->verifier);
 	if (tokens == NULL)
 		goto fail;
 
@@ -1444,7 +948,7 @@ static int oidc_sso_finish(void *vctx, void *pool, const sso_key_data_st *kd,
 
 	verified = oidc_verify_token(vc, json_string_value(id_token),
 				     strlen(json_string_value(id_token)),
-				     st->nonce, tmp->username, tmp);
+				     pending->nonce, tmp->username, tmp);
 	json_decref(tokens);
 
 	if (!verified)
@@ -1457,228 +961,11 @@ static int oidc_sso_finish(void *vctx, void *pool, const sso_key_data_st *kd,
 	}
 	talloc_free(tmp);
 
-	if (oidc_sealed_token(kd, SEAL_LABEL_TOKEN, st->token) < 0)
-		goto fail;
-
-	/*
-	 * The token is handed out in the one form the browser needs, so that
-	 * it is never in the clear where it does not have to be.
-	 */
-	if (st->strap_dh_pubkey == NULL) {
-		/* the embedded browser picks it out of a cookie */
-		*token = talloc_strdup(pool, st->token);
-	} else {
-		/*
-		 * A client which asked for an external browser cannot pick
-		 * the value out of a cookie, so it is encrypted to the key
-		 * it sent and handed back through a redirect to its local
-		 * listener.
-		 */
-		*sso_token = oidc_encrypt_for_client(pool, st->strap_dh_pubkey,
-						     st->token);
-	}
-
-	if (*token == NULL && *sso_token == NULL) {
-		oc_syslog(LOG_ERR, "ocserv-oidc: cannot hand the token over");
-		goto fail;
-	}
-
-	st->expires = time(NULL) + OIDC_CLAIM_TIMEOUT;
-	if (!oidc_sso_table_add(vc->sso_claims, st))
-		goto fail;
-
-	oc_syslog(LOG_INFO, "ocserv-oidc: browser login completed for '%s'",
-		  st->username);
-	return 0;
+	return sso_login_complete(vc->sso, kd, st, pool, token, sso_token);
 
 fail:
-	talloc_free(*token);
-	*token = NULL;
-	talloc_free(*sso_token);
-	*sso_token = NULL;
 	talloc_free(st);
 	return -1;
-}
-
-static void hpke_put_be16(uint8_t *p, uint16_t v)
-{
-	p[0] = v >> 8;
-	p[1] = v & 0xff;
-}
-
-/*
- * Encrypt a value to the client's key agreement key, in the form the
- * external browser expects: an ephemeral ECDH exchange over secp256r1, a
- * key derived with HKDF-SHA256, and AES-256-GCM. Returns the blob in
- * base64, or NULL on failure.
- */
-static char *oidc_encrypt_for_client(void *pool, const char *pubkey_b64,
-				     const char *value)
-{
-	gnutls_pubkey_t peer = NULL;
-	gnutls_privkey_t ours = NULL;
-	gnutls_pubkey_t ours_pub = NULL;
-	gnutls_datum_t peer_der = { NULL, 0 };
-	gnutls_datum_t our_der = { NULL, 0 };
-	gnutls_datum_t secret = { NULL, 0 };
-	gnutls_cipher_hd_t cipher = NULL;
-	uint8_t prk[HPKE_KEY_SIZE];
-	uint8_t key[HPKE_KEY_SIZE];
-	uint8_t iv[HPKE_IV_SIZE];
-	uint8_t aead_tag[HPKE_AEAD_TAG_SIZE];
-	gnutls_datum_t secret_d, prk_d, info_d, key_d, iv_d;
-	uint8_t *ct = NULL;
-	size_t ct_len = strlen(value);
-	uint8_t *blob = NULL;
-	size_t blob_len, pos;
-	char *b64 = NULL;
-	size_t b64_len;
-
-	peer_der.data = talloc_size(pool, strlen(pubkey_b64));
-	if (peer_der.data == NULL)
-		goto cleanup;
-
-	{
-		size_t len = strlen(pubkey_b64);
-
-		if (oc_base64_decode((uint8_t *)pubkey_b64, len, peer_der.data,
-				     &len) == 0) {
-			oc_syslog(LOG_NOTICE,
-				  "ocserv-oidc: cannot decode the client key");
-			goto cleanup;
-		}
-		peer_der.size = len;
-	}
-
-	if (gnutls_pubkey_init(&peer) < 0)
-		goto cleanup;
-
-	if (gnutls_pubkey_import(peer, &peer_der, GNUTLS_X509_FMT_DER) < 0) {
-		oc_syslog(LOG_NOTICE,
-			  "ocserv-oidc: cannot import the client key");
-		goto cleanup;
-	}
-
-	if (gnutls_privkey_init(&ours) < 0)
-		goto cleanup;
-
-	if (gnutls_privkey_generate(
-		    ours, GNUTLS_PK_EC,
-		    GNUTLS_CURVE_TO_BITS(GNUTLS_ECC_CURVE_SECP256R1), 0) < 0) {
-		oc_syslog(LOG_ERR,
-			  "ocserv-oidc: cannot generate an ephemeral key");
-		goto cleanup;
-	}
-
-	if (gnutls_privkey_derive_secret(ours, peer, NULL, &secret, 0) < 0) {
-		oc_syslog(LOG_ERR, "ocserv-oidc: key agreement failed");
-		goto cleanup;
-	}
-
-	if (secret.size != HPKE_KEY_SIZE)
-		goto cleanup;
-
-	secret_d.data = secret.data;
-	secret_d.size = secret.size;
-	prk_d.data = prk;
-	prk_d.size = sizeof(prk);
-
-	if (gnutls_hkdf_extract(GNUTLS_MAC_SHA256, &secret_d, NULL, prk) < 0)
-		goto cleanup;
-
-	info_d.data = (unsigned char *)"AC_ECIES";
-	info_d.size = sizeof("AC_ECIES") - 1;
-
-	if (gnutls_hkdf_expand(GNUTLS_MAC_SHA256, &prk_d, &info_d, key,
-			       sizeof(key)) < 0)
-		goto cleanup;
-
-	if (gnutls_rnd(GNUTLS_RND_NONCE, iv, sizeof(iv)) < 0)
-		goto cleanup;
-
-	ct = talloc_size(pool, ct_len);
-	if (ct == NULL)
-		goto cleanup;
-	memcpy(ct, value, ct_len);
-
-	key_d.data = key;
-	key_d.size = sizeof(key);
-	iv_d.data = iv;
-	iv_d.size = sizeof(iv);
-
-	if (gnutls_cipher_init(&cipher, GNUTLS_CIPHER_AES_256_GCM, &key_d,
-			       &iv_d) < 0)
-		goto cleanup;
-
-	if (gnutls_cipher_encrypt(cipher, ct, ct_len) < 0)
-		goto cleanup;
-
-	if (gnutls_cipher_tag(cipher, aead_tag, sizeof(aead_tag)) < 0)
-		goto cleanup;
-
-	if (gnutls_pubkey_init(&ours_pub) < 0)
-		goto cleanup;
-
-	if (gnutls_pubkey_import_privkey(ours_pub, ours, 0, 0) < 0)
-		goto cleanup;
-
-	if (gnutls_pubkey_export2(ours_pub, GNUTLS_X509_FMT_DER, &our_der) < 0)
-		goto cleanup;
-
-	/* the marker, then four tag-length-value records */
-	blob_len = 2 + (4 + our_der.size) + (4 + sizeof(aead_tag)) +
-		   (4 + ct_len) + (4 + sizeof(iv));
-
-	blob = talloc_size(pool, blob_len);
-	if (blob == NULL)
-		goto cleanup;
-
-	pos = 0;
-	hpke_put_be16(blob + pos, 0x0001);
-	pos += 2;
-
-	hpke_put_be16(blob + pos, HPKE_TAG_PUBKEY);
-	hpke_put_be16(blob + pos + 2, our_der.size);
-	memcpy(blob + pos + 4, our_der.data, our_der.size);
-	pos += 4 + our_der.size;
-
-	hpke_put_be16(blob + pos, HPKE_TAG_AEAD_TAG);
-	hpke_put_be16(blob + pos + 2, sizeof(aead_tag));
-	memcpy(blob + pos + 4, aead_tag, sizeof(aead_tag));
-	pos += 4 + sizeof(aead_tag);
-
-	hpke_put_be16(blob + pos, HPKE_TAG_CIPHERTEXT);
-	hpke_put_be16(blob + pos + 2, ct_len);
-	memcpy(blob + pos + 4, ct, ct_len);
-	pos += 4 + ct_len;
-
-	hpke_put_be16(blob + pos, HPKE_TAG_IV);
-	hpke_put_be16(blob + pos + 2, sizeof(iv));
-	memcpy(blob + pos + 4, iv, sizeof(iv));
-
-	b64_len = BASE64_ENCODE_RAW_LENGTH(blob_len) + 1;
-	b64 = talloc_size(pool, b64_len);
-	if (b64 == NULL)
-		goto cleanup;
-
-	oc_base64_encode((char *)blob, blob_len, b64, b64_len);
-
-cleanup:
-	if (cipher)
-		gnutls_cipher_deinit(cipher);
-	if (ours_pub)
-		gnutls_pubkey_deinit(ours_pub);
-	if (ours)
-		gnutls_privkey_deinit(ours);
-	if (peer)
-		gnutls_pubkey_deinit(peer);
-	gnutls_free(secret.data);
-	gnutls_free(our_der.data);
-	talloc_free(ct);
-	talloc_free(blob);
-	talloc_free(peer_der.data);
-
-	return b64;
 }
 
 // Download and parse the JWT keys for this virtual server context

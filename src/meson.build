@@ -184,6 +184,10 @@ auth_sources = files(
   'auth-unix.c',
 )
 
+if sso_enabled
+  auth_sources += files('auth/sso.c')
+endif
+
 if oidc_enabled
   auth_sources += files('auth/openidconnect.c')
 endif
@@ -267,7 +271,7 @@ worker_sources = core_sources + [http_heads_c] + files(
   'worker-auth.c',
   'worker-bandwidth.c',
   'worker-http.c',
-  'worker-oidc.c',
+  'worker-sso.c',
   'worker-http-handlers.c',
   'worker-kkdcp.c',
   'worker-misc.c',
