@@ -301,6 +301,9 @@ message sec_sso_start_msg
 	optional string vhost = 1;
 	required string remote_ip = 2;
 	optional string strap_dh_pubkey = 3;
+	/* where the external browser hands the token to the client, an
+	 * SSO_HANDOFF_* value the worker takes from the client's platform */
+	optional uint32 handoff = 4;
 }
 
 /* SEC_SSO_START_REPLY */
@@ -334,6 +337,8 @@ message sec_sso_finish_reply_msg
 	/* when not ok: the provider's daemon checked the answer and refused it,
 	 * rather than the login being unknown or the daemon unreachable */
 	optional bool refused = 4;
+	/* with sso_token: the start's handoff, which the browser does not tell */
+	optional uint32 handoff = 5;
 }
 
 /* SEC_SIGN/DECRYPT */

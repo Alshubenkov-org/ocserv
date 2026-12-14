@@ -930,7 +930,8 @@ response behaviors and one bypass condition:
     `GET`/`POST` while `camouflage_check_passed == 0`, the server inspects the
     request URL for `camouflage_secret` as the first query parameter, alone
     (`?<camouflage_secret>`) or followed by others
-    (`?<camouflage_secret>&...`), so that a redirect back from an identity
+    (`?<camouflage_secret>&...`, or `?<camouflage_secret>?...` as the Cisco
+    clients append theirs), so that a redirect back from an identity
     provider, which appends its own parameters, still carries it. If present
     and matching, the secret is stripped, the parameters after it are kept,
     and the request proceeds through normal handling (REQ-PROTO-CONN-003 etc.)
@@ -940,8 +941,8 @@ response behaviors and one bypass condition:
     is configured, or `404 Not Found` if it is not, and closes the connection —
     in either case with **no VPN-specific response body, header, or status
     code**.
-  - **Post-authentication cookie-failure gate** (`cookie_authenticate_or_exit`,
-    `src/worker-auth.c:1044-1047`): if cookie authentication on the CONNECT path
+  - **Post-authentication cookie-failure gate** (`cookie_authenticate_or_exit`
+    in `src/worker-auth.c`): if cookie authentication on the CONNECT path
     fails *and* camouflage is enabled *and* the URL-secret check has not yet
     passed for this connection, the server responds `405 Method Not Allowed`
     instead of the `401`/`503` it would otherwise send (REQ-PROTO-AUTH-005) —

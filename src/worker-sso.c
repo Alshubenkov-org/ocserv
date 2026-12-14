@@ -158,8 +158,20 @@ char *sso_get_login_url(worker_st *ws, unsigned int external_browser)
 	 * The key is only of use when the client drives a browser of its
 	 * own; otherwise the token travels in a cookie.
 	 */
-	if (external_browser && ws->req.strap_dh_pubkey[0] != 0)
+	if (external_browser && ws->req.strap_dh_pubkey[0] != 0) {
 		req.strap_dh_pubkey = ws->req.strap_dh_pubkey;
+		/*
+		 * Only the client says what it runs on; the browser which
+		 * later reaches the final page does not, iPadOS's least.
+		 */
+		req.has_handoff = 1;
+		if (ws->req.is_ios)
+			req.handoff = SSO_HANDOFF_IOS;
+		else if (ws->req.is_mobile)
+			req.handoff = SSO_HANDOFF_ANDROID;
+		else
+			req.handoff = SSO_HANDOFF_LISTENER;
+	}
 
 	sd = connect_to_secmod(ws);
 	if (sd == -1) {
@@ -197,36 +209,146 @@ char *sso_get_login_url(worker_st *ws, unsigned int external_browser)
 }
 
 /*
+ * The query naming the camouflage secret, "?<secret>", or "" without
+ * camouflage: the browser presents it on every page of the login. NULL when
+ * it cannot be allocated.
+ */
+static char *sso_secret_query(worker_st *ws)
+{
+	if (!WSRCONFIG(ws)->camouflage ||
+	    WSRCONFIG(ws)->camouflage_secret == NULL)
+		return talloc_strdup(ws, "");
+
+	return talloc_asprintf(ws, "?%s", WSRCONFIG(ws)->camouflage_secret);
+}
+
+/*
+ * The client's target for the hand-off cookie "<kind>.<token>": the iOS or
+ * Android URL scheme, or the desktop client's local listener. NULL when the
+ * cookie names no hand-off. The cookie only holds what escape_url()
+ * produces, so the result needs no further escaping.
+ */
+static char *sso_handoff_target(worker_st *ws, const char *cookie)
+{
+	const char *host = ws->our_ip_str;
+	const char *token = cookie + 2;
+	char *secret;
+	char *final_url;
+	char *escaped_final;
+	char *target;
+
+	if (ws->req.full_hostname[0] != 0)
+		host = ws->req.full_hostname;
+	if ((cookie[0] < '0') || (cookie[0] > '2') || (cookie[1] != '.') ||
+	    (token[0] == 0))
+		return NULL;
+
+	switch (cookie[0] - '0') {
+	case SSO_HANDOFF_IOS:
+		return talloc_asprintf(
+			ws, "anyconnectsso://externalsso?token=%s", token);
+	case SSO_HANDOFF_ANDROID:
+		return talloc_asprintf(ws, "anyconnect://externalsso?token=%s",
+				       token);
+	}
+
+	secret = sso_secret_query(ws);
+	if (secret == NULL)
+		return NULL;
+	final_url = talloc_asprintf(
+		ws, "https://%s/+CSCOE+/saml_ac_login.html%s", host, secret);
+	talloc_free(secret);
+	if (final_url == NULL)
+		return NULL;
+	escaped_final = escape_url(ws, final_url, strlen(final_url), NULL);
+	talloc_free(final_url);
+	if (escaped_final == NULL)
+		return NULL;
+	target = talloc_asprintf(ws, "http://localhost:%d/api/sso/%s?return=%s",
+				 SSO_EXTERNAL_BROWSER_PORT, token,
+				 escaped_final);
+	talloc_free(escaped_final);
+	return target;
+}
+
+/*
  * The page the browser lands on once the login is done. A client with an
  * embedded browser only uses it as a signal and never renders it, but with
  * an external browser the user is left looking at this window.
+ *
+ * With an external browser it also hands the token to the client, a second
+ * from now, by a Refresh header, and links there for a browser which does
+ * not follow. The desktop client starts listening while the browser is
+ * still at the identity provider, and may not be ready when the login
+ * completes: sent there at once, the browser finds nothing listening, and
+ * the client waits for a token that never comes. Cisco's headend waits a
+ * second too. The browser reaches this page from the consumer by a refresh,
+ * so the same-origin navigation carries the hand-off cookie, which a
+ * browser does not send along a redirect from the identity provider's
+ * cross-site post; it is cleared here, so the listener's way back finds the
+ * plain page.
  */
 int get_sso_final_handler(worker_st *ws, unsigned int http_ver)
 {
-	static const char page[] =
+	static const char builtin[] =
 		"<!DOCTYPE html><html><head>"
 		"<meta charset=\"utf-8\"><title>Signed in</title></head>"
 		"<body><p>You are signed in. You can close this window.</p>"
 		"</body></html>";
+	char *target = NULL;
+	char *handoff_page = NULL;
+	const char *page = builtin;
+	size_t len = sizeof(builtin) - 1;
 	int ret;
 
 	oclog(ws, LOG_HTTP_DEBUG, "SSO: the final page was reached");
+
+	if (ws->req.sso_handoff[0] != 0)
+		target = sso_handoff_target(ws, ws->req.sso_handoff);
+	if (target != NULL) {
+		oclog(ws, LOG_INFO,
+		      "SSO: handing the token to the external browser's client");
+		handoff_page = talloc_asprintf(
+			ws,
+			"<!DOCTYPE html><html><head>"
+			"<meta charset=\"utf-8\"><title>Signed in</title></head>"
+			"<body><p>You are signed in. Returning to the VPN client.</p>"
+			"<p><a href=\"%s\">Continue</a></p>"
+			"</body></html>",
+			target);
+		if (handoff_page == NULL) {
+			talloc_free(target);
+			return -1;
+		}
+		page = handoff_page;
+		len = strlen(handoff_page);
+	}
 
 	cstp_cork(ws);
 	ret = cstp_printf(ws, "HTTP/1.%u 200 OK\r\n", http_ver);
 	if (ret >= 0)
 		ret = cstp_puts(ws,
 				"Content-Type: text/html; charset=utf-8\r\n");
+	if ((ret >= 0) && (target != NULL)) {
+		ret = cstp_puts(ws, "Cache-Control: no-store\r\n");
+		if (ret >= 0)
+			ret = cstp_printf(ws, "Refresh: %u; url=%s\r\n",
+					  SSO_HANDOFF_DELAY, target);
+		if (ret >= 0)
+			ret = cstp_puts(
+				ws,
+				"Set-Cookie: acSsoHandoff=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Strict\r\n");
+	}
 	if (ret >= 0)
-		ret = cstp_printf(ws, "Content-Length: %d\r\n",
-				  (int)(sizeof(page) - 1));
+		ret = cstp_printf(ws, "Content-Length: %u\r\n\r\n",
+				  (unsigned int)len);
 	if (ret >= 0)
-		ret = cstp_puts(ws, "\r\n");
-	if (ret >= 0)
-		ret = cstp_send(ws, page, sizeof(page) - 1);
+		ret = cstp_send(ws, page, len);
 	if (ret >= 0)
 		ret = cstp_uncork(ws);
 
+	talloc_free(handoff_page);
+	talloc_free(target);
 	return ret;
 }
 
@@ -249,6 +371,7 @@ static int sso_finish_handler(worker_st *ws, unsigned int http_ver, char *code,
 	char *secret_param = NULL;
 	char *location = NULL;
 	char *token_cookie = NULL;
+	char *escaped_token = NULL;
 	unsigned int sec_mod_instance_index;
 	int ret, sd = -1;
 
@@ -298,79 +421,70 @@ static int sso_finish_handler(worker_st *ws, unsigned int http_ver, char *code,
 
 	oclog(ws, LOG_HTTP_DEBUG, "the browser login completed");
 
-	/*
-	 * With camouflage enabled the browser must present the secret to
-	 * reach the final page as well.
-	 */
-	if (WSRCONFIG(ws)->camouflage &&
-	    WSRCONFIG(ws)->camouflage_secret != NULL) {
-		secret_param = talloc_asprintf(
-			ws, "?%s", WSRCONFIG(ws)->camouflage_secret);
-		if (secret_param == NULL)
-			goto fail;
-		secret = secret_param;
-	}
+	/* the browser presents the camouflage secret on the final page too */
+	secret_param = sso_secret_query(ws);
+	if (secret_param == NULL)
+		goto fail;
+	secret = secret_param;
 
 	if (rep->sso_token != NULL) {
 		/*
-		 * The client is driving a browser of its own and listens for
-		 * the token on a local port; hand it over there. The value is
-		 * encrypted to the key the client sent, so it is safe to put
-		 * in a redirect.
+		 * The client is driving a browser of its own and takes the
+		 * token from it, on the final page (get_sso_final_handler()). The
+		 * value is encrypted to the key the client sent, so it is safe
+		 * to put in a cookie.
 		 */
-		const char *host = ws->req.full_hostname[0] ?
-					   ws->req.full_hostname :
-					   ws->our_ip_str;
-		char *final_url;
-		char *escaped = NULL;
-		char *escaped_final = NULL;
+		unsigned int handoff = SSO_HANDOFF_LISTENER;
 
-		final_url = talloc_asprintf(
-			ws, "https://%s/+CSCOE+/saml_ac_login.html%s", host,
-			secret);
-		if (final_url == NULL)
+		if (rep->has_handoff)
+			handoff = rep->handoff;
+		escaped_token = escape_url(ws, rep->sso_token,
+					   strlen(rep->sso_token), NULL);
+		if ((escaped_token == NULL) ||
+		    (handoff > SSO_HANDOFF_ANDROID) ||
+		    ((strlen(escaped_token) + 2) >= SSO_HANDOFF_COOKIE_SIZE))
 			goto fail;
-
-		escaped = escape_url(ws, rep->sso_token, strlen(rep->sso_token),
-				     NULL);
-		escaped_final =
-			escape_url(ws, final_url, strlen(final_url), NULL);
-		talloc_free(final_url);
-
-		if (escaped != NULL && escaped_final != NULL)
-			location = talloc_asprintf(
-				ws, "http://localhost:%d/api/sso/%s?return=%s",
-				SSO_EXTERNAL_BROWSER_PORT, escaped,
-				escaped_final);
-		talloc_free(escaped);
-		talloc_free(escaped_final);
+		token_cookie = talloc_asprintf(
+			ws,
+			"Set-Cookie: acSsoHandoff=%u.%s; Max-Age=%u; Path=/; Secure; HttpOnly; SameSite=Strict\r\n",
+			handoff, escaped_token, SSO_HANDOFF_COOKIE_TIMEOUT);
 	} else {
 		/* the embedded browser picks the token out of this cookie */
 		token_cookie = talloc_asprintf(
 			ws,
 			"Set-Cookie: acSamlv2Token=%s; Path=/; Secure; HttpOnly\r\n",
 			rep->token);
-		if (token_cookie == NULL)
-			goto fail;
-
-		location = talloc_asprintf(ws, "/+CSCOE+/saml_ac_login.html%s",
-					   secret);
 	}
+	if (token_cookie == NULL)
+		goto fail;
 
+	location = talloc_asprintf(ws, "/+CSCOE+/saml_ac_login.html%s", secret);
 	if (location == NULL)
 		goto fail;
 
 	cstp_cork(ws);
-	ret = cstp_printf(ws, "HTTP/1.%u 302 Found\r\n", http_ver);
+	if (rep->sso_token != NULL) {
+		/*
+		 * A refresh rather than a redirect: the navigation then
+		 * starts from this origin, and the cookie goes with it.
+		 */
+		ret = cstp_printf(ws, "HTTP/1.%u 200 OK\r\n", http_ver);
+		if (ret >= 0)
+			ret = cstp_printf(ws, "Refresh: 0; url=%s\r\n",
+					  location);
+	} else {
+		ret = cstp_printf(ws, "HTTP/1.%u 302 Found\r\n", http_ver);
+		if (ret >= 0)
+			ret = cstp_printf(ws, "Location: %s\r\n", location);
+	}
 	if (ret >= 0 && token_cookie != NULL)
 		ret = cstp_printf(ws, "%s", token_cookie);
-	if (ret >= 0)
-		ret = cstp_printf(ws, "Location: %s\r\n", location);
 	if (ret >= 0)
 		ret = cstp_puts(ws, "Content-Length: 0\r\n\r\n");
 	if (ret >= 0)
 		ret = cstp_uncork(ws);
 
+	talloc_free(escaped_token);
 	talloc_free(location);
 	talloc_free(token_cookie);
 	sec_sso_finish_reply_msg__free_unpacked(rep, &pa);
@@ -378,6 +492,7 @@ static int sso_finish_handler(worker_st *ws, unsigned int http_ver, char *code,
 	return ret;
 
 fail:
+	talloc_free(escaped_token);
 	talloc_free(location);
 	talloc_free(token_cookie);
 	if (rep != NULL)

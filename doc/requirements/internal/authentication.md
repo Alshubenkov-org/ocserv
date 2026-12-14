@@ -1245,26 +1245,48 @@ resulting token per REQ-AUTH-AUTH-038, and reject it unless its `nonce` equals
 the one recorded. On success it MUST generate a fresh random token, record the
 identity under it, and return the token only for the browser which completed
 the login — in the clear for a cookie, or encrypted to the client's key for an
-external browser — to be claimed once through REQ-AUTH-AUTH-039. The verifier
-and the nonce MUST NOT be sent to the client. A pending request MUST expire
-after `sso_login_timeout` seconds, and a completed login after
-`SSO_CLAIM_TIMEOUT` seconds. The callback `/sso/callback` MUST only be
-served on a virtual host whose OpenID Connect method is configured with
-`mode=browser`, and the final page only on one offering a browser login (this
-or SAML, REQ-AUTH-AUTH-045); both are answered like any unknown URL
-elsewhere. As a pending request is created for every form served, before
-anything is known about the client, `oidc_sso_start()` MUST refuse one once
-`sso_max_pending` requests are pending, or `sso_max_pending_per_ip` from the
-client's address. Expired entries MUST be dropped without visiting the others,
-so that the cost of an operation does not grow with the number of entries.
+external browser — to be claimed once through REQ-AUTH-AUTH-039. The worker
+MUST offer the external browser to a desktop client announcing
+`single-sign-on-external-browser`, and to a mobile client (iOS or Android)
+which sends `X-AnyConnect-STRAP-DH-Pubkey`, whether or not it announces it,
+and MUST NOT offer it to a mobile client which sends no key. The encrypted
+token MUST then reach the browser on the final page, which the browser is sent
+to by a refresh with the token in a `SameSite=Strict` cookie that lasts
+`SSO_HANDOFF_COOKIE_TIMEOUT` seconds. As the page echoes the cookie, the
+worker MUST accept it only when it is shorter than `SSO_HANDOFF_COOKIE_SIZE`
+and holds only what `escape_url()` produces. The page MUST clear the cookie
+when it hands the token over and, after `SSO_HANDOFF_DELAY`, send the browser
+by a `Refresh` header to `anyconnectsso://externalsso` for a client which gave
+the iOS platform when the login started, `anyconnect://externalsso` for one
+which gave Android, and the client's local listener otherwise, and keep a link
+there; the platform MUST travel with the pending login (`handoff` in
+`SEC_SSO_START` and `SEC_SSO_FINISH_REPLY`, and before the token in the
+cookie), as the browser does not tell it. A token MUST be accepted from the
+`sso-token` field of a post, and from the last `sso-token=` parameter in the
+URL of a get, as the Cisco clients return it; a post MUST NOT claim a session
+with a token in its URL, and a URL showing such a token MUST NOT be logged
+past `sso-token=`. The verifier and the nonce MUST NOT be sent to the client.
+A pending request MUST expire after `sso_login_timeout` seconds, and a
+completed login after `SSO_CLAIM_TIMEOUT` seconds. The callback
+`/sso/callback` MUST only be served on a virtual host whose OpenID Connect
+method is configured with `mode=browser`, and the final page only on one
+offering a browser login (this or SAML, REQ-AUTH-AUTH-045); both are answered
+like any unknown URL elsewhere. As a pending request is created for every form
+served, before anything is known about the client, `oidc_sso_start()` MUST
+refuse one once `sso_max_pending` requests are pending, or
+`sso_max_pending_per_ip` from the client's address. Expired entries MUST be
+dropped without visiting the others, so that the cost of an operation does not
+grow with the number of entries.
 **Strength:** MUST
 **Status:** DERIVED
 **Source:** src/auth/openidconnect.c (`oidc_sso_start`, `oidc_sso_finish`),
 src/auth/sso.c (`sso_login_start`, `sso_login_take`, `sso_login_complete`,
 `sso_pending_add`, `sso_expire`), src/worker-sso.c
-(`oidc_browser_login_enabled`, `get_oidc_callback_handler`),
-src/worker-auth.c (`sso_wants_browser_login`),
-src/worker-http.c (`url_is_served`)
+(`oidc_browser_login_enabled`, `get_oidc_callback_handler`,
+`sso_finish_handler`, `get_sso_final_handler`, `sso_send_handoff`),
+src/worker-auth.c (`sso_wants_browser_login`, `sso_get_auth`,
+`sso_token_from_url`), src/worker-http.c (`url_is_served`,
+`header_value_check`), src/worker-vpn.c (`url_log_len`)
 **Acceptance:** positive, local — a login driven through the endpoints yields
 `PS_AUTH_COMPLETED` for the user named by the token. negative — a callback
 presented twice, a token presented twice, a token that was never issued, and
@@ -1275,7 +1297,22 @@ with the state of another pending request reaches the provider with the wrong
 verifier and is refused there (PKCE); a token carrying a nonce other than the
 one of its request is refused; through an external browser the token reaches
 the client only encrypted to the key it sent in X-AnyConnect-STRAP-DH-Pubkey,
+from a page which hands the browser to the client's listener after
+`SSO_HANDOFF_DELAY` (1 second), as the client may not be listening yet, and
+to the URL schemes of the mobile clients, an iOS client sending its key but
+not the capability included, while one sending no key stays on the embedded
+browser whether or not it announces it, from the final page and only once,
+and a hand-off cookie outside the alphabet or of `SSO_HANDOFF_COOKIE_SIZE`
+bytes is not echoed while one a byte shorter is (tests/test-saml-sso),
 cannot be decrypted with another key, and once decrypted claims the session;
+it is handed over from the final page, once, after `SSO_HANDOFF_DELAY` (1
+second), to the client's listener or to the URL schemes of the mobile
+clients, an iOS client sending its key but not the capability included, and
+a hand-off cookie outside the alphabet or of `SSO_HANDOFF_COOKIE_SIZE` bytes
+is not echoed while one a byte shorter is; a token returned in the URL of a
+get claims the session, the last of several counting, behind the camouflage
+secret too, and only once, while one in the URL of a post, or in a parameter
+merely ending in `sso-token=`, does not (tests/test-saml-sso);
 with camouflage enabled the flow completes, the provider's parameters reaching
 the callback after the secret, and the final page is named with the secret to
 the iOS client and without it to the Android client; see

@@ -56,6 +56,8 @@
  */
 #define STRAP_DH_PUBKEY_DER_SIZE 91
 #define STRAP_DH_PUBKEY_SIZE (((STRAP_DH_PUBKEY_DER_SIZE + 2) / 3) * 4 + 1)
+/* an encrypted token, escaped for a URL */
+#define SSO_HANDOFF_COOKIE_SIZE 1024
 
 typedef enum {
 	UP_DISABLED,
@@ -160,6 +162,8 @@ struct http_req_st {
 	/* the client's key agreement public key, used to encrypt the token
 	 * returned through an external browser */
 	char strap_dh_pubkey[STRAP_DH_PUBKEY_SIZE];
+	/* the token the final page hands to an external browser's client */
+	char sso_handoff[SSO_HANDOFF_COOKIE_SIZE];
 	char user_agent[MAX_AGENT_NAME];
 	unsigned int user_agent_type;
 
@@ -458,6 +462,7 @@ int ws_switch_auth_to_next(struct worker_st *ws);
 void ws_add_score_to_ip(worker_st *ws, unsigned int points, unsigned int final,
 			unsigned int discon_reason);
 
+int url_log_len(const char *url);
 int connect_to_secmod(worker_st *ws);
 int connect_to_specific_secmod(worker_st *ws,
 			       unsigned int sec_mod_instance_index);

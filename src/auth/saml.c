@@ -766,7 +766,7 @@ static void saml_vhost_deinit(void *vctx)
  */
 static int saml_sso_start(void *vctx, void *pool, const sso_key_data_st *kd,
 			  const char *remote_ip, const char *strap_dh_pubkey,
-			  char **url, char **state)
+			  unsigned int handoff, char **url, char **state)
 {
 	saml_vctx_st *vc = vctx;
 	sso_login_st *st;
@@ -775,7 +775,7 @@ static int saml_sso_start(void *vctx, void *pool, const sso_key_data_st *kd,
 	*url = NULL;
 	*state = NULL;
 
-	st = sso_login_start(vc->sso, kd, remote_ip, strap_dh_pubkey);
+	st = sso_login_start(vc->sso, kd, remote_ip, strap_dh_pubkey, handoff);
 	if (st == NULL) {
 		oc_syslog(LOG_ERR, "%s: cannot create a login request",
 			  SAML_LOG_PREFIX);
@@ -807,7 +807,8 @@ fail:
  */
 static int saml_sso_finish(void *vctx, void *pool, const sso_key_data_st *kd,
 			   const char *saml_response, const char *state,
-			   char **token, char **sso_token)
+			   char **token, char **sso_token,
+			   unsigned int *handoff)
 {
 	saml_vctx_st *vc = vctx;
 	sso_login_st *st;
@@ -844,7 +845,8 @@ static int saml_sso_finish(void *vctx, void *pool, const sso_key_data_st *kd,
 		st->groups_size = 1;
 	}
 
-	return sso_login_complete(vc->sso, kd, st, pool, token, sso_token);
+	return sso_login_complete(vc->sso, kd, st, pool, token, sso_token,
+				  handoff);
 
 fail:
 	talloc_free(st);

@@ -55,15 +55,16 @@ typedef struct auth_mod_st {
 	 * REQ-IPC-093 */
 	int (*sso_start)(void *vctx, void *pool, const sso_key_data_st *kd,
 			 const char *remote_ip, const char *strap_dh_pubkey,
-			 char **url, char **state);
+			 unsigned int handoff, char **url, char **state);
 	/* optional: exchange the code returned by the provider and remember
 	 * the identity under a fresh token, which is returned in the clear
 	 * for an embedded browser, or only encrypted when the client asked
-	 * for an external one; ERR_AUTH_FAIL when the provider's daemon
-	 * refused the answer, -1 for any other failure */
+	 * for an external one, with where its browser hands it over;
+	 * ERR_AUTH_FAIL when the provider's daemon refused the answer, -1 for
+	 * any other failure */
 	int (*sso_finish)(void *vctx, void *pool, const sso_key_data_st *kd,
 			  const char *code, const char *state, char **token,
-			  char **sso_token);
+			  char **sso_token, unsigned int *handoff);
 } auth_mod_st;
 
 void main_auth_init(main_server_st *s);

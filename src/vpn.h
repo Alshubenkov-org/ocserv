@@ -63,6 +63,18 @@
 /* The largest TLS or DTLS record, which bounds the MTU a peer may claim. */
 #define MAX_TLS_RECORD_SIZE (16 * 1024)
 
+/* Seconds the browser waits before it is handed to the client's listener. */
+#define SSO_HANDOFF_DELAY 1
+/*
+ * Where an external browser hands the token to the client: the desktop
+ * client's local listener, or the URL scheme of the iOS or Android client.
+ */
+#define SSO_HANDOFF_LISTENER 0
+#define SSO_HANDOFF_IOS 1
+#define SSO_HANDOFF_ANDROID 2
+/* Seconds the browser keeps the token for the final page's hand-off. */
+#define SSO_HANDOFF_COOKIE_TIMEOUT 60
+
 #define DTLS_PROTO_INDICATOR "PSK-NEGOTIATE"
 
 typedef enum { SOCK_TYPE_TCP, SOCK_TYPE_UDP, SOCK_TYPE_UNIX } sock_type_t;

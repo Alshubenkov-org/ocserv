@@ -51,7 +51,7 @@ start_mock() {
 
 cleanup_all() {
 	test -n "${MOCKPID}" && kill ${MOCKPID} 2>/dev/null
-	rm -f ${COOKIEJAR} ${SESSIONS}.before ${SESSIONS}.after
+	rm -f ${COOKIEJAR} ${COOKIEJAR}.page ${SESSIONS}.before ${SESSIONS}.after
 	rm -f ${STRAPKEY} ${OTHERKEY} ${SAML_LOG}
 	rm -rf "${SAML_DIR}"
 }
@@ -82,6 +82,20 @@ get_login_url() {
 	echo "${url}"
 }
 
+# The final page $1, as the browser which completed the login loads it;
+# prints where it hands the browser to a second later, if it does, which
+# the page must also link to.
+final_page() {
+	eval ${CURL} --cookie ${COOKIEJAR} --cookie-jar ${COOKIEJAR} \
+		--dump-header ${COOKIEJAR}.final --output ${COOKIEJAR}.page \
+		"'https://${ADDRESS}:${PORT}$1'"
+	target=$(sed -n 's/^[Rr]efresh: 1; url=//p' ${COOKIEJAR}.final | tr -d '\r')
+	if test -n "${target}" && ! grep -q "href=\"${target}\"" ${COOKIEJAR}.page; then
+		fail $PID "The final page does not link to ${target}: $(cat ${COOKIEJAR}.page)"
+	fi
+	echo "${target}"
+}
+
 url_param() {
 	echo "$1" | sed -n "s/.*[?&]$2=\([^&]*\).*/\1/p"
 }
@@ -110,10 +124,11 @@ sys.stdout.write("SAMLResponse=" + u.quote(open(sys.argv[1]).read(), safe="")
                  + "&RelayState=" + u.quote(sys.argv[2], safe=""))' \
 		${COOKIEJAR}.value "$2" >${COOKIEJAR}.body
 	eval ${CURL} --cookie ${COOKIEJAR} --cookie-jar ${COOKIEJAR} \
-		--dump-header - --output /dev/null \
+		--dump-header - --output ${COOKIEJAR}.page \
 		"'https://${ADDRESS}:${PORT}/+CSCOE+/saml/sp/acs$3'" \
 		--data-binary "@${COOKIEJAR}.body" |
-		sed -n 's/^[Ll]ocation: *//p' | tr -d '\r'
+		sed -n -e 's/^[Ll]ocation: *//p' -e 's/^[Rr]efresh: *0; *url=//p' |
+		tr -d '\r'
 	rm -f ${COOKIEJAR}.value ${COOKIEJAR}.body
 }
 
@@ -435,12 +450,21 @@ fi
 LOGIN_URL=$(echo "${FORM}" |
 	sed -n 's|.*<sso-v2-login>\(.*\)</sso-v2-login>.*|\1|p' |
 	sed 's/&amp;/\&/g')
-LOCAL=$(post_assertion "$(assertion alice Developers "$(url_param "${LOGIN_URL}" SAMLRequest)")" \
+FINAL=$(post_assertion "$(assertion alice Developers "$(url_param "${LOGIN_URL}" SAMLRequest)")" \
 	"$(url_param "${LOGIN_URL}" RelayState)")
+if test "${FINAL}" != "/+CSCOE+/saml_ac_login.html"; then
+	fail $PID "The consumer did not send the browser to the final page: ${FINAL}"
+fi
+LOCAL=$(final_page "${FINAL}")
 case "${LOCAL}" in
 http://localhost:29786/api/sso/*) ;;
-*) fail $PID "The consumer did not send the browser to the client: ${LOCAL}" ;;
+*) fail $PID "The final page did not send the browser to the client: ${LOCAL}" ;;
 esac
+# the listener sends the browser back to the final page, which must not
+# hand the token over again
+if test -n "$(final_page "${FINAL}")"; then
+	fail $PID "The final page handed the token over twice"
+fi
 if test -n "$(cookie_token)"; then
 	fail $PID "The token was handed out in the clear as well"
 fi
@@ -460,6 +484,105 @@ RESULT=$(claim_session Developers "${TOKEN}")
 if ! echo "${RESULT}" | grep -q 'id="success"'; then
 	fail $PID "The session was refused: ${RESULT}"
 fi
+echo "OK"
+
+echo "Checking a login through the external browser of each mobile client"
+# They send their key, the iOS client without announcing the capability,
+# and take the token through a URL scheme rather than a local listener:
+# the one their platform names, as the browser does not say.
+for client in apple-ios:anyconnectsso android:anyconnect; do
+	FORM=$(eval ${CURL} "https://${ADDRESS}:${PORT}/Developers" \
+		--request POST --data @${srcdir}/config-auth-sso.xml \
+		--header "'X-AnyConnect-Identifier-Platform: ${client%%:*}'" \
+		--header "'X-AnyConnect-STRAP-DH-Pubkey: ${PUBKEY}'")
+	if ! echo "${FORM}" | grep -q '<sso-v2-browser-mode>external</sso-v2-browser-mode>'; then
+		fail $PID "The ${client%%:*} client was not offered an external browser: ${FORM}"
+	fi
+	LOGIN_URL=$(echo "${FORM}" |
+		sed -n 's|.*<sso-v2-login>\(.*\)</sso-v2-login>.*|\1|p' |
+		sed 's/&amp;/\&/g')
+	FINAL=$(post_assertion "$(assertion alice Developers "$(url_param "${LOGIN_URL}" SAMLRequest)")" \
+		"$(url_param "${LOGIN_URL}" RelayState)")
+	TARGET=$(final_page "${FINAL}")
+	case "${TARGET}" in
+	"${client#*:}://externalsso?token="?*) ;;
+	*) fail $PID "The ${client%%:*} client's token was handed to '${TARGET}'" ;;
+	esac
+	BLOB=$(python3 -c 'import sys, urllib.parse
+print(urllib.parse.unquote(sys.argv[1].split("token=", 1)[1]))' "${TARGET}")
+	TOKEN=$(./oidc-strap-client decrypt ${STRAPKEY} "${BLOB}")
+	if test -z "${TOKEN}"; then
+		fail $PID "The token could not be decrypted with the ${client%%:*} client's key"
+	fi
+	RESULT=$(claim_session Developers "${TOKEN}")
+	if ! echo "${RESULT}" | grep -q 'id="success"'; then
+		fail $PID "The session was refused: ${RESULT}"
+	fi
+done
+echo "OK"
+
+echo "Checking that the token is taken from the URL, as the Cisco clients return it"
+TOKEN=$(login alice Developers)
+RESULT=$(eval ${CURL} "'https://${ADDRESS}:${PORT}/?sso-token=${TOKEN}'")
+if ! echo "${RESULT}" | grep -q 'id="success"'; then
+	fail $PID "The token in the URL was not taken: ${RESULT}"
+fi
+# a client which looped appends to what it had; the last token is the one
+TOKEN=$(login alice Developers)
+RESULT=$(eval ${CURL} "'https://${ADDRESS}:${PORT}/?sso-token=0123?sso-token=${TOKEN}'")
+if ! echo "${RESULT}" | grep -q 'id="success"'; then
+	fail $PID "The last token in the URL was not taken: ${RESULT}"
+fi
+RESULT=$(eval ${CURL} "'https://${ADDRESS}:${PORT}/?sso-token=${TOKEN}'")
+if echo "${RESULT}" | grep -q 'id="success"'; then
+	fail $PID "A token in the URL was accepted twice"
+fi
+# only a get, and only the parameter itself: neither of these claims it
+TOKEN=$(login alice Developers)
+RESULT=$(eval ${CURL} "'https://${ADDRESS}:${PORT}/?sso-token=${TOKEN}'" \
+	--request POST --data @${srcdir}/config-auth-sso.xml)
+if echo "${RESULT}" | grep -q 'id="success"'; then
+	fail $PID "A post claimed the session with a token in its URL"
+fi
+RESULT=$(eval ${CURL} "'https://${ADDRESS}:${PORT}/?xsso-token=${TOKEN}'")
+if echo "${RESULT}" | grep -q 'id="success"'; then
+	fail $PID "A parameter ending in sso-token= claimed the session"
+fi
+RESULT=$(eval ${CURL} "'https://${ADDRESS}:${PORT}/?sso-token=${TOKEN}'")
+if ! echo "${RESULT}" | grep -q 'id="success"'; then
+	fail $PID "The token was spent by a request which did not claim it: ${RESULT}"
+fi
+echo "OK"
+
+echo "Checking that the final page echoes only a hand-off cookie it could have set"
+handoff_page() {
+	eval ${CURL} --header "'Cookie: acSsoHandoff=$1'" --dump-header - \
+		"'https://${ADDRESS}:${PORT}/+CSCOE+/saml_ac_login.html'"
+}
+# the cookie is "<kind>.<token>", at most 1023 bytes
+LONGEST=$(head -c 1021 /dev/zero | tr '\0' a)
+if ! handoff_page "1.${LONGEST}" |
+	grep -q "^Refresh: 1; url=anyconnectsso://externalsso?token=${LONGEST}"; then
+	fail $PID "The longest hand-off cookie was not handed over"
+fi
+for value in '1.a<b' '1.a"><b' "1.${LONGEST}a" '3.abc' '1.' 'abc'; do
+	if handoff_page "${value}" | grep -q -i '^refresh\|externalsso'; then
+		fail $PID "The hand-off cookie ${value} was echoed"
+	fi
+done
+echo "OK"
+
+echo "Checking that a mobile client without a key stays on the embedded browser"
+# even when it announces single-sign-on-external-browser, as the Cisco mobile
+# clients do: its token could only be handed over in the clear
+for form in config-auth-sso.xml config-auth-sso-external.xml; do
+	FORM=$(eval ${CURL} "https://${ADDRESS}:${PORT}/Developers" \
+		--request POST --data @${srcdir}/${form} \
+		--header "'X-AnyConnect-Identifier-Platform: apple-ios'")
+	if echo "${FORM}" | grep -q 'sso-v2-browser-mode'; then
+		fail $PID "An iOS client without a key was offered an external browser (${form})"
+	fi
+done
 echo "OK"
 
 echo "Checking that an unreachable daemon refuses the client"
@@ -578,6 +701,15 @@ esac
 RESULT=$(claim_session "Developers?${SECRET}" "$(cookie_token)")
 if ! echo "${RESULT}" | grep -q 'id="success"'; then
 	fail $PID "The session was refused: ${RESULT}"
+fi
+# the Cisco clients append the token to the URL with a second '?'
+LOGIN_URL=$(get_login_url "Developers?${SECRET}")
+post_assertion "$(assertion alice Developers "$(url_param "${LOGIN_URL}" SAMLRequest)")" \
+	"$(url_param "${LOGIN_URL}" RelayState)" "?${SECRET}" >/dev/null
+TOKEN=$(cookie_token)
+RESULT=$(eval ${CURL} "'https://${ADDRESS}:${PORT}/?${SECRET}?sso-token=${TOKEN}'")
+if ! echo "${RESULT}" | grep -q 'id="success"'; then
+	fail $PID "The token in the URL was not taken behind the secret: ${RESULT}"
 fi
 echo "OK"
 

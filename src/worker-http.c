@@ -37,6 +37,7 @@
 
 #include "vpn.h"
 #include "worker.h"
+#include "html.h"
 
 #define CS_AES128_GCM "OC-DTLS1_2-AES128-GCM"
 #define CS_AES256_GCM "OC-DTLS1_2-AES256-GCM"
@@ -294,6 +295,23 @@ static bool header_is_sensitive(str_st *header)
 			return true;
 	}
 	return false;
+}
+
+/*
+ * Copy the value of a cookie of the browser login, of len bytes at p, into
+ * out when it fits and holds only characters of the alphabet; out is left
+ * empty otherwise.
+ */
+static void sso_cookie_value(const char *p, size_t len, const char *alphabet,
+			     char *out, size_t out_size)
+{
+	while (len > 0 && isspace((unsigned char)p[len - 1]))
+		len--;
+	if (len == 0 || len >= out_size || strspn(p, alphabet) < len)
+		return;
+
+	memcpy(out, p, len);
+	out[len] = 0;
 }
 
 static void header_value_check(struct worker_st *ws, struct http_req_st *req)
@@ -785,6 +803,15 @@ ciphersuite12_finish:
 					oclog(ws, LOG_SENSITIVE,
 					      "received sid: %.*s", tmplen, p);
 				}
+			} else if (strncmp(p, "acSsoHandoff=", 13) == 0) {
+				/*
+				 * Echoed into the final page, so only what
+				 * escape_url() produces is accepted.
+				 */
+				sso_cookie_value(p + 13, tmplen - 13,
+						 URL_UNRESERVED_CHARS "%+",
+						 req->sso_handoff,
+						 sizeof(req->sso_handoff));
 			}
 
 			str = NULL;
@@ -1038,6 +1065,8 @@ void http_req_reset(worker_st *ws)
 	ws->req.header_bytes = 0;
 	ws->req.spnego_set = 0;
 	ws->req.url[0] = 0;
+	/* a cookie, which the next request on the connection may not carry */
+	ws->req.sso_handoff[0] = 0;
 
 	ws->req.header_state = HTTP_HEADER_INIT;
 	str_reset(&ws->req.header);

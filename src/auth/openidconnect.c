@@ -109,10 +109,10 @@ static json_t *oidc_token_exchange(oidc_vctx_st *vctx, const char *code,
 				   const char *verifier);
 static int oidc_sso_start(void *vctx, void *pool, const sso_key_data_st *kd,
 			  const char *remote_ip, const char *strap_dh_pubkey,
-			  char **url, char **state);
+			  unsigned int handoff, char **url, char **state);
 static int oidc_sso_finish(void *vctx, void *pool, const sso_key_data_st *kd,
 			   const char *code, const char *state, char **token,
-			   char **sso_token);
+			   char **sso_token, unsigned int *handoff);
 
 static void oidc_extract_groups(json_t *token_claims, const char *claim_name,
 				oidc_st *ct);
@@ -799,7 +799,7 @@ cleanup:
  */
 static int oidc_sso_start(void *vctx, void *pool, const sso_key_data_st *kd,
 			  const char *remote_ip, const char *strap_dh_pubkey,
-			  char **url, char **state)
+			  unsigned int handoff, char **url, char **state)
 {
 	oidc_vctx_st *vc = (oidc_vctx_st *)vctx;
 	sso_login_st *st;
@@ -830,7 +830,7 @@ static int oidc_sso_start(void *vctx, void *pool, const sso_key_data_st *kd,
 		return -1;
 	}
 
-	st = sso_login_start(vc->sso, kd, remote_ip, strap_dh_pubkey);
+	st = sso_login_start(vc->sso, kd, remote_ip, strap_dh_pubkey, handoff);
 	if (st == NULL) {
 		oc_syslog(LOG_ERR,
 			  "ocserv-oidc: cannot create authorization request");
@@ -908,7 +908,7 @@ cleanup:
  */
 static int oidc_sso_finish(void *vctx, void *pool, const sso_key_data_st *kd,
 			   const char *code, const char *state, char **token,
-			   char **sso_token)
+			   char **sso_token, unsigned int *handoff)
 {
 	oidc_vctx_st *vc = (oidc_vctx_st *)vctx;
 	sso_login_st *st;
@@ -961,7 +961,8 @@ static int oidc_sso_finish(void *vctx, void *pool, const sso_key_data_st *kd,
 	}
 	talloc_free(tmp);
 
-	return sso_login_complete(vc->sso, kd, st, pool, token, sso_token);
+	return sso_login_complete(vc->sso, kd, st, pool, token, sso_token,
+				  handoff);
 
 fail:
 	talloc_free(st);

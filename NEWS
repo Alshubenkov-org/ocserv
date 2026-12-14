@@ -27,6 +27,8 @@
 - Added the 'saml' authentication method, SAML 2.0 single sign-on through
   the browser login. A separate daemon, ocserv-samld, builds the requests
   and verifies the assertions (doc/README-saml.md).
+- The browser login of OpenID Connect and SAML works with Cisco Secure
+  Client's system browser, including on iOS and Android.
 
 
 * Version 1.6.1 (released 2026-12-05)

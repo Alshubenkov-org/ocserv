@@ -663,7 +663,8 @@ an unknown value is refused. For OpenID Connect, `code` is only
 percent-encoded into the request to the configured token endpoint; for SAML
 it carries the `SAMLResponse`, which is only passed to ocserv-samld after it
 is checked to be base64 of at most `SAML_RESPONSE_MAX` bytes.
-`strap_dh_pubkey` is only used to encrypt the token for that client.
+`strap_dh_pubkey` is only used to encrypt the token for that client, and
+`handoff` is only stored with the pending login and returned with its token.
 `remote_ip` is only used to count pending requests per address (REQ-IPC-092),
 and SAML passes it to ocserv-samld only held to hex digits, `.` and `:`, as a
 numeric address, or as `unknown` when it is not one.

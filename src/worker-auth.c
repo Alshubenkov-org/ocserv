@@ -428,6 +428,7 @@ int get_auth_handler2(worker_st *ws, unsigned int http_ver, const char *pmsg,
 		char *login_url;
 		char *escaped_url;
 		const char *browser_mode = "";
+		const char *browser_kind = "embedded";
 		unsigned int external_browser = 0;
 
 		/*
@@ -450,21 +451,29 @@ int get_auth_handler2(worker_st *ws, unsigned int http_ver, const char *pmsg,
 		}
 
 		/*
-		 * A client which can drive a browser of its own is told to do
-		 * so; the token then comes back through its local listener
-		 * rather than through a cookie. The Cisco mobile clients
-		 * announce the capability as well but do not listen for the
-		 * token, so they are kept on the embedded browser.
+		 * A desktop client announces the external browser and listens
+		 * for the token locally. The mobile clients take it through a
+		 * URL scheme, encrypted to the key they send, so they get the
+		 * system browser only when they send one (the iOS client does
+		 * not announce the capability).
 		 */
-		if (!ws->req.is_mobile &&
-		    memmem(ws->req.body, ws->req.body_length,
-			   "single-sign-on-external-browser",
-			   sizeof("single-sign-on-external-browser") - 1) !=
-			    NULL) {
-			browser_mode =
-				"<sso-v2-browser-mode>external</sso-v2-browser-mode>\n";
+		if (ws->req.is_mobile) {
+			if (ws->req.strap_dh_pubkey[0] != 0)
+				external_browser = 1;
+		} else if (memmem(ws->req.body, ws->req.body_length,
+				  "single-sign-on-external-browser",
+				  sizeof("single-sign-on-external-browser") -
+					  1) != NULL) {
 			external_browser = 1;
 		}
+		if (external_browser) {
+			browser_mode =
+				"<sso-v2-browser-mode>external</sso-v2-browser-mode>\n";
+			browser_kind = "external";
+		}
+		oclog(ws, LOG_INFO,
+		      "SSO: the %s browser runs the login (platform '%s')",
+		      browser_kind, ws->req.devplatform);
 
 		/*
 		 * When sec-mod refuses to start the login, as when the limits
@@ -834,8 +843,67 @@ cleanup:
 	return ret;
 }
 
+/* what the browser login's handlers return when they did not answer */
+#define SSO_NOT_HANDLED (-2)
+
+#ifdef SUPPORT_SSO_BROWSER
+/*
+ * The Cisco clients return the token by requesting their start URL again
+ * with "sso-token=<token>" appended, rather than posting the form field. A
+ * client which looped appends to what it had, so the last one counts. NULL
+ * when there is none.
+ */
+static char *sso_token_from_url(worker_st *ws)
+{
+	const char *p, *last = NULL;
+	size_t len;
+
+	for (p = ws->req.url; (p = strstr(p, "sso-token=")) != NULL;
+	     p += sizeof("sso-token=") - 1) {
+		if (p > ws->req.url && (p[-1] == '?' || p[-1] == '&'))
+			last = p + sizeof("sso-token=") - 1;
+	}
+	if (last == NULL)
+		return NULL;
+
+	len = strcspn(last, "&?");
+	if (len == 0)
+		return NULL;
+
+	return unescape_url(ws, last, len, NULL);
+}
+
+/* A get carrying the token of a completed login claims its session. */
+static int sso_get_auth(worker_st *ws, unsigned int http_ver)
+{
+	char *token;
+	int ret;
+
+	if (!(ws->selected_auth->type & SSO_AUTH_TYPES))
+		return SSO_NOT_HANDLED;
+
+	token = sso_token_from_url(ws);
+	if (token == NULL)
+		return SSO_NOT_HANDLED;
+
+	ret = sso_complete_auth(ws, http_ver, token);
+	talloc_free(token);
+	return ret;
+}
+#else
+static int sso_get_auth(worker_st *ws, unsigned int http_ver)
+{
+	return SSO_NOT_HANDLED;
+}
+#endif /* SUPPORT_SSO_BROWSER */
+
 int get_auth_handler(worker_st *ws, unsigned int http_ver)
 {
+	int ret = sso_get_auth(ws, http_ver);
+
+	if (ret != SSO_NOT_HANDLED)
+		return ret;
+
 	return get_auth_handler2(ws, http_ver, NULL, 0);
 }
 
@@ -1940,9 +2008,6 @@ fail:
 }
 #endif /* SUPPORT_SSO_BROWSER */
 
-/* what sso_post_auth() returns when it did not answer the client itself */
-#define SSO_NOT_HANDLED (-2)
-
 #ifdef SUPPORT_SSO_BROWSER
 /*
  * The browser login's part of an authentication request: a client claiming
@@ -1975,7 +2040,7 @@ static int sso_post_auth(worker_st *ws, unsigned int http_ver)
 	 * token are served the sso-v2 form.
 	 */
 	if (sso_wants_browser_login(ws))
-		return get_auth_handler(ws, http_ver);
+		return get_auth_handler2(ws, http_ver, NULL, 0);
 
 	return SSO_NOT_HANDLED;
 }
@@ -2339,7 +2404,7 @@ int post_auth_handler(worker_st *ws, unsigned int http_ver)
 
 ask_auth:
 
-	return get_auth_handler(ws, http_ver);
+	return get_auth_handler2(ws, http_ver, NULL, 0);
 
 auth_fail:
 

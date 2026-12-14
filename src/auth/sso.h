@@ -90,6 +90,8 @@ typedef struct sso_login_st {
 	/* the client's key agreement key, when it asked for an external
 	 * browser; the token is encrypted to it */
 	char *strap_dh_pubkey;
+	/* where that browser hands the token over, an SSO_HANDOFF_* value */
+	unsigned int handoff;
 	/* what the method keeps with a pending login, allocated under it */
 	void *priv;
 } sso_login_st;
@@ -106,7 +108,8 @@ void sso_store_free(sso_store_st *store);
  */
 sso_login_st *sso_login_start(sso_store_st *store, const sso_key_data_st *kd,
 			      const char *remote_ip,
-			      const char *strap_dh_pubkey);
+			      const char *strap_dh_pubkey,
+			      unsigned int handoff);
 
 /* Drop a pending login whose start could not be completed. */
 void sso_login_abort(sso_store_st *store, sso_login_st *login);
@@ -121,14 +124,13 @@ sso_login_st *sso_login_take(sso_store_st *store, const sso_key_data_st *kd,
 			     const char *state);
 
 /*
- * Remember the identity the method has recorded in login under a fresh
- * token, and hand the token out in the one form the browser needs: in the
- * clear for an embedded browser, or only encrypted to the client's key for
- * an external one. Takes ownership of login, which is freed on failure.
+ * Store the identity under a fresh token and return the token in the form
+ * the browser needs: in the clear for an embedded browser, encrypted to the
+ * client's key for an external one. Takes ownership of login.
  */
 int sso_login_complete(sso_store_st *store, const sso_key_data_st *kd,
 		       sso_login_st *login, void *pool, char **token,
-		       char **sso_token);
+		       char **sso_token, unsigned int *handoff);
 
 /*
  * Take the completed login named by token. The caller owns the entry. A

@@ -420,7 +420,7 @@ static void sso_set_ip(sso_login_st *e, const char *ip)
 
 sso_login_st *sso_login_start(sso_store_st *store, const sso_key_data_st *kd,
 			      const char *remote_ip,
-			      const char *strap_dh_pubkey)
+			      const char *strap_dh_pubkey, unsigned int handoff)
 {
 	sso_login_st *e;
 
@@ -438,6 +438,7 @@ sso_login_st *sso_login_start(sso_store_st *store, const sso_key_data_st *kd,
 		e->strap_dh_pubkey = talloc_strdup(e, strap_dh_pubkey);
 		if (e->strap_dh_pubkey == NULL)
 			goto fail;
+		e->handoff = handoff;
 	}
 
 	e->expires = time(NULL) + store->p.login_timeout;
@@ -492,10 +493,11 @@ sso_login_st *sso_login_take(sso_store_st *store, const sso_key_data_st *kd,
 
 int sso_login_complete(sso_store_st *store, const sso_key_data_st *kd,
 		       sso_login_st *login, void *pool, char **token,
-		       char **sso_token)
+		       char **sso_token, unsigned int *handoff)
 {
 	*token = NULL;
 	*sso_token = NULL;
+	*handoff = login->handoff;
 
 	if (sso_value_new(store, kd, store->p.token_label, login->token) < 0)
 		goto fail;

@@ -905,6 +905,7 @@ int handle_sec_sso_start(int cfd, sec_mod_st *sec, const SecSsoStartMsg *req)
 	void *lpool;
 	char *url = NULL;
 	char *state = NULL;
+	unsigned int handoff = SSO_HANDOFF_LISTENER;
 	int ret;
 
 	amod = find_sso_module(find_vhost(sec->vconfig, req->vhost), &auth_ctx);
@@ -913,12 +914,14 @@ int handle_sec_sso_start(int cfd, sec_mod_st *sec, const SecSsoStartMsg *req)
 	if (lpool == NULL)
 		return ERR_BAD_COMMAND;
 
+	if (req->has_handoff)
+		handoff = req->handoff;
 	if (amod == NULL) {
 		seclog(sec, LOG_NOTICE,
 		       "no authentication method supports a browser login");
 	} else if (amod->sso_start(auth_ctx, lpool, &sec->sso_key,
-				   req->remote_ip, req->strap_dh_pubkey, &url,
-				   &state) == 0) {
+				   req->remote_ip, req->strap_dh_pubkey,
+				   handoff, &url, &state) == 0) {
 		rep.ok = 1;
 		rep.authorization_url = url;
 		rep.state = state;
@@ -942,6 +945,7 @@ int handle_sec_sso_finish(int cfd, sec_mod_st *sec, const SecSsoFinishMsg *req)
 	void *lpool;
 	char *token = NULL;
 	char *sso_token = NULL;
+	unsigned int handoff = SSO_HANDOFF_LISTENER;
 	int ret;
 
 	amod = find_sso_module(find_vhost(sec->vconfig, req->vhost), &auth_ctx);
@@ -956,11 +960,14 @@ int handle_sec_sso_finish(int cfd, sec_mod_st *sec, const SecSsoFinishMsg *req)
 	} else {
 		ret = amod->sso_finish(auth_ctx, lpool, &sec->sso_key,
 				       req->code, req->state, &token,
-				       &sso_token);
+				       &sso_token, &handoff);
 		if (ret == 0) {
 			rep.ok = 1;
 			rep.token = token;
 			rep.sso_token = sso_token;
+			if (sso_token != NULL)
+				rep.has_handoff = 1;
+			rep.handoff = handoff;
 		} else if (ret == ERR_AUTH_FAIL) {
 			rep.has_refused = 1;
 			rep.refused = 1;
