@@ -572,6 +572,25 @@ for value in '1.a<b' '1.a"><b' "1.${LONGEST}a" '3.abc' '1.' 'abc'; do
 done
 echo "OK"
 
+echo "Checking the sign-out the form advertises"
+FORM=$(eval ${CURL} "https://${ADDRESS}:${PORT}/Developers" --request POST \
+	--data @${srcdir}/config-auth-sso.xml)
+LOGOUT=$(echo "${FORM}" | sed -n 's|.*<sso-v2-logout>https://[^/]*\(.*\)</sso-v2-logout>.*|\1|p')
+LOGOUT_FINAL=$(echo "${FORM}" | sed -n 's|.*<sso-v2-logout-final>https://[^/]*\(.*\)</sso-v2-logout-final>.*|\1|p')
+if test "${LOGOUT}" != "/+CSCOE+/saml/sp/logout" ||
+	test "${LOGOUT_FINAL}" != "/+CSCOE+/saml_ac_logout.html"; then
+	fail $PID "The form does not advertise the sign-out: ${FORM}"
+fi
+WHERE=$(eval ${CURL} --dump-header - --output /dev/null \
+	"'https://${ADDRESS}:${PORT}${LOGOUT}'" | sed -n 's/^[Ll]ocation: *//p' | tr -d '\r')
+if test "${WHERE}" != "${LOGOUT_FINAL}"; then
+	fail $PID "The sign-out did not end on its final page: ${WHERE}"
+fi
+if ! eval ${CURL} "'https://${ADDRESS}:${PORT}${LOGOUT_FINAL}'" | grep -q 'signed out'; then
+	fail $PID "The sign-out page is not served"
+fi
+echo "OK"
+
 echo "Checking that a mobile client without a key stays on the embedded browser"
 # even when it announces single-sign-on-external-browser, as the Cisco mobile
 # clients do: its token could only be handed over in the clear
@@ -698,6 +717,18 @@ case "${FINAL}" in
 "/+CSCOE+/saml_ac_login.html?${SECRET}") ;;
 *) fail $PID "The browser was not sent to the final page with the secret: ${FINAL}" ;;
 esac
+FORM=$(eval ${CURL} "'https://${ADDRESS}:${PORT}/Developers?${SECRET}'" --request POST \
+	--data @${srcdir}/config-auth-sso.xml)
+if ! echo "${FORM}" | grep -q "/+CSCOE+/saml/sp/logout?${SECRET}</sso-v2-logout>" ||
+	! echo "${FORM}" | grep -q "/+CSCOE+/saml_ac_logout.html?${SECRET}</sso-v2-logout-final>"; then
+	fail $PID "The sign-out is not advertised with the secret: ${FORM}"
+fi
+WHERE=$(eval ${CURL} --dump-header - --output /dev/null \
+	"'https://${ADDRESS}:${PORT}/+CSCOE+/saml/sp/logout?${SECRET}'" |
+	sed -n 's/^[Ll]ocation: *//p' | tr -d '\r')
+if test "${WHERE}" != "/+CSCOE+/saml_ac_logout.html?${SECRET}"; then
+	fail $PID "The sign-out did not keep the secret: ${WHERE}"
+fi
 RESULT=$(claim_session "Developers?${SECRET}" "$(cookie_token)")
 if ! echo "${RESULT}" | grep -q 'id="success"'; then
 	fail $PID "The session was refused: ${RESULT}"

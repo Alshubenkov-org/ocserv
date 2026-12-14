@@ -213,7 +213,7 @@ char *sso_get_login_url(worker_st *ws, unsigned int external_browser)
  * camouflage: the browser presents it on every page of the login. NULL when
  * it cannot be allocated.
  */
-static char *sso_secret_query(worker_st *ws)
+char *sso_secret_query(worker_st *ws)
 {
 	if (!WSRCONFIG(ws)->camouflage ||
 	    WSRCONFIG(ws)->camouflage_secret == NULL)
@@ -349,6 +349,67 @@ int get_sso_final_handler(worker_st *ws, unsigned int http_ver)
 
 	talloc_free(handoff_page);
 	talloc_free(target);
+	return ret;
+}
+
+/*
+ * The client opens sso-v2-logout in a browser when the user disconnects, and
+ * waits for it to reach sso-v2-logout-final. The VPN session has ended by
+ * then. Nothing is signed out at the provider, which would take a request
+ * of a kind not every provider accepts unsigned: the user's session there
+ * outlives the VPN's, and the next login may complete without a prompt.
+ */
+int get_sso_logout_handler(worker_st *ws, unsigned int http_ver)
+{
+	char *secret;
+	int ret;
+
+	oclog(ws, LOG_HTTP_DEBUG, "SSO: the browser signs out");
+
+	secret = sso_secret_query(ws);
+	if (secret == NULL)
+		return -1;
+
+	cstp_cork(ws);
+	ret = cstp_printf(ws, "HTTP/1.%u 302 Found\r\n", http_ver);
+	if (ret >= 0)
+		ret = cstp_printf(
+			ws, "Location: /+CSCOE+/saml_ac_logout.html%s\r\n",
+			secret);
+	if (ret >= 0)
+		ret = cstp_puts(ws, "Content-Length: 0\r\n\r\n");
+	if (ret >= 0)
+		ret = cstp_uncork(ws);
+
+	talloc_free(secret);
+	return ret;
+}
+
+/* sso-v2-logout-final: the page the sign-out ends on */
+int get_sso_logout_final_handler(worker_st *ws, unsigned int http_ver)
+{
+	static const char page[] =
+		"<!DOCTYPE html><html><head>"
+		"<meta charset=\"utf-8\"><title>Signed out</title></head>"
+		"<body><p>You are signed out of the VPN. You can close this window.</p>"
+		"</body></html>";
+	int ret;
+
+	oclog(ws, LOG_HTTP_DEBUG, "SSO: the sign-out page was reached");
+
+	cstp_cork(ws);
+	ret = cstp_printf(ws, "HTTP/1.%u 200 OK\r\n", http_ver);
+	if (ret >= 0)
+		ret = cstp_puts(ws,
+				"Content-Type: text/html; charset=utf-8\r\n");
+	if (ret >= 0)
+		ret = cstp_printf(ws, "Content-Length: %u\r\n\r\n",
+				  (unsigned int)(sizeof(page) - 1));
+	if (ret >= 0)
+		ret = cstp_send(ws, page, sizeof(page) - 1);
+	if (ret >= 0)
+		ret = cstp_uncork(ws);
+
 	return ret;
 }
 

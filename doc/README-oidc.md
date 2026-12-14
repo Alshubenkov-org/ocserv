@@ -202,6 +202,14 @@ The token is encrypted to the key the client sends in
 `X-AnyConnect-STRAP-DH-Pubkey`, using `gnutls_privkey_derive_secret()`, which
 is why OIDC support needs GnuTLS 3.8.2 or later.
 
+## Signing out
+
+The browser login form also names a sign-out, `/+CSCOE+/saml/sp/logout`,
+which the Cisco clients open in a browser when the user disconnects; it
+ends on a page saying the user is signed out. The VPN session has ended by
+then. The user is not signed out at the provider, so the next login may
+complete without a prompt.
+
 ## Deploying OIDC authentication
 
 An administrator wanting to deploy OIDC as an authentication scheme must do

@@ -1270,13 +1270,16 @@ A pending request MUST expire after `sso_login_timeout` seconds, and a
 completed login after `SSO_CLAIM_TIMEOUT` seconds. The callback
 `/sso/callback` MUST only be served on a virtual host whose OpenID Connect
 method is configured with `mode=browser`, and the final page only on one
-offering a browser login (this or SAML, REQ-AUTH-AUTH-045); both are answered
-like any unknown URL elsewhere. As a pending request is created for every form
-served, before anything is known about the client, `oidc_sso_start()` MUST
-refuse one once `sso_max_pending` requests are pending, or
-`sso_max_pending_per_ip` from the client's address. Expired entries MUST be
-dropped without visiting the others, so that the cost of an operation does not
-grow with the number of entries.
+offering a browser login (this or SAML, REQ-AUTH-AUTH-045), and the sign-out
+(`/+CSCOE+/saml/sp/logout`, redirecting to `/+CSCOE+/saml_ac_logout.html`,
+both named in the form, with the camouflage secret when it is enabled) and its
+final page only on one offering a browser login; all are answered like any
+unknown URL elsewhere. As a pending request is created for every form served,
+before anything is known about the client, `oidc_sso_start()` MUST refuse one
+once `sso_max_pending` requests are pending, or `sso_max_pending_per_ip` from
+the client's address. Expired entries MUST be dropped without visiting the
+others, so that the cost of an operation does not grow with the number of
+entries.
 **Strength:** MUST
 **Status:** DERIVED
 **Source:** src/auth/openidconnect.c (`oidc_sso_start`, `oidc_sso_finish`),
@@ -1312,13 +1315,14 @@ a hand-off cookie outside the alphabet or of `SSO_HANDOFF_COOKIE_SIZE` bytes
 is not echoed while one a byte shorter is; a token returned in the URL of a
 get claims the session, the last of several counting, behind the camouflage
 secret too, and only once, while one in the URL of a post, or in a parameter
-merely ending in `sso-token=`, does not (tests/test-saml-sso);
+merely ending in `sso-token=`, does not; the sign-out the form names ends
+on its final page, with the secret under camouflage (tests/test-saml-sso);
 with camouflage enabled the flow completes, the provider's parameters reaching
 the callback after the secret, and the final page is named with the secret to
 the iOS client and without it to the Android client; see
 tests/test-oidc-code-flow. On a virtual host without OpenID Connect, and with
-the bearer token mode, the browser login URLs are answered like an unknown
-URL; see tests/test-oidc-routes and tests/test-oidc.
+the bearer token mode, the browser login URLs, the sign-out's included, are
+answered like an unknown URL; see tests/test-oidc-routes and tests/test-oidc.
 **Links:** REQ-AUTH-AUTH-038, REQ-AUTH-AUTH-039, REQ-IPC-090,
 REQ-IPC-091, REQ-IPC-092
 

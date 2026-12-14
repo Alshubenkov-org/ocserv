@@ -425,6 +425,7 @@ int get_auth_handler2(worker_st *ws, unsigned int http_ver, const char *pmsg,
 					   ws->our_ip_str;
 		const char *secret = "";
 		char *secret_param = NULL;
+		char *logout_secret;
 		char *login_url;
 		char *escaped_url;
 		const char *browser_mode = "";
@@ -448,6 +449,13 @@ int get_auth_handler2(worker_st *ws, unsigned int http_ver, const char *pmsg,
 			if (secret_param == NULL)
 				return -1;
 			secret = secret_param;
+		}
+
+		/* the browser opens the sign-out URL, so it always needs it */
+		logout_secret = sso_secret_query(ws);
+		if (logout_secret == NULL) {
+			talloc_free(secret_param);
+			return -1;
 		}
 
 		/*
@@ -483,6 +491,7 @@ int get_auth_handler2(worker_st *ws, unsigned int http_ver, const char *pmsg,
 		login_url = sso_get_login_url(ws, external_browser);
 		if (login_url == NULL) {
 			talloc_free(secret_param);
+			talloc_free(logout_secret);
 			return sso_refuse(ws, http_ver);
 		}
 
@@ -490,6 +499,7 @@ int get_auth_handler2(worker_st *ws, unsigned int http_ver, const char *pmsg,
 		talloc_free(login_url);
 		if (escaped_url == NULL) {
 			talloc_free(secret_param);
+			talloc_free(logout_secret);
 			return -1;
 		}
 
@@ -504,13 +514,17 @@ int get_auth_handler2(worker_st *ws, unsigned int http_ver, const char *pmsg,
 			"%s"
 			"<sso-v2-login>%s</sso-v2-login>\n"
 			"<sso-v2-login-final>https://%s/+CSCOE+/saml_ac_login.html%s</sso-v2-login-final>\n"
+			"<sso-v2-logout>https://%s/+CSCOE+/saml/sp/logout%s</sso-v2-logout>\n"
+			"<sso-v2-logout-final>https://%s/+CSCOE+/saml_ac_logout.html%s</sso-v2-logout-final>\n"
 			"<sso-v2-token-cookie-name>acSamlv2Token</sso-v2-token-cookie-name>\n"
 			"<sso-v2-error-cookie-name>acSamlv2Error</sso-v2-error-cookie-name>\n"
 			"<form><input type=\"sso\" name=\"sso-token\"/></form>\n"
 			"</auth></config-auth>",
-			browser_mode, escaped_url, host, secret);
+			browser_mode, escaped_url, host, secret, host,
+			logout_secret, host, secret);
 		talloc_free(escaped_url);
 		talloc_free(secret_param);
+		talloc_free(logout_secret);
 
 		if (ret < 0) {
 			str_clear(&str);

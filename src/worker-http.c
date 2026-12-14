@@ -92,6 +92,10 @@ static const struct known_urls_st known_urls[] = {
 #ifdef SUPPORT_SSO_BROWSER
 	LL_IF("/+CSCOE+/saml_ac_login.html", get_sso_final_handler, NULL,
 	      sso_browser_login_enabled),
+	LL_IF("/+CSCOE+/saml/sp/logout", get_sso_logout_handler, NULL,
+	      sso_browser_login_enabled),
+	LL_IF("/+CSCOE+/saml_ac_logout.html", get_sso_logout_final_handler,
+	      NULL, sso_browser_login_enabled),
 #endif /* SUPPORT_SSO_BROWSER */
 #endif
 	LL("/svc", get_svc_handler, post_svc_handler),

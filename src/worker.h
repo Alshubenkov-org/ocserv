@@ -399,9 +399,12 @@ bool sso_browser_login_enabled(worker_st *server);
 bool sso_value_sec_mod_instance_index(const char *value,
 				      unsigned int *sec_mod_instance_index);
 char *sso_get_login_url(worker_st *server, unsigned int external_browser);
+char *sso_secret_query(worker_st *server);
 int sso_complete_auth(worker_st *server, unsigned int http_ver,
 		      const char *token);
 int get_sso_final_handler(worker_st *server, unsigned int http_ver);
+int get_sso_logout_handler(worker_st *server, unsigned int http_ver);
+int get_sso_logout_final_handler(worker_st *server, unsigned int http_ver);
 #endif /* SUPPORT_SSO_BROWSER */
 #ifdef SUPPORT_OIDC_AUTH
 int get_oidc_callback_handler(worker_st *server, unsigned int http_ver);
