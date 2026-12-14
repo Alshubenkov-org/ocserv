@@ -76,6 +76,8 @@
 #define SSO_HANDOFF_COOKIE_TIMEOUT 60
 /* Seconds the browser keeps it: a day, longer than a working session. */
 #define SSO_LOGOUT_COOKIE_TIMEOUT (24 * 60 * 60)
+/* The largest page sso-final-page or sso-logout-page may name. */
+#define SSO_PAGE_MAX (64 * 1024)
 
 #define DTLS_PROTO_INDICATOR "PSK-NEGOTIATE"
 

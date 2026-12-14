@@ -1478,6 +1478,34 @@ tests/test-saml-sso.
 **Links:** REQ-AUTH-AUTH-039, REQ-AUTH-AUTH-043, REQ-AUTH-AUTH-044,
 REQ-IPC-090, REQ-IPC-091, REQ-IPC-092, REQ-IPC-093
 
+### REQ-AUTH-AUTH-046 — The final pages of the browser login and its sign-out may be the operator's, and never fail them
+
+**Requirement:** With `sso-final-page` set, the final page of the browser
+login (`/+CSCOE+/saml_ac_login.html`) MUST be served as the content of that
+file, also when it hands the token to the client (REQ-AUTH-AUTH-043), which
+only its headers do; with `sso-logout-page` set, so MUST the page the sign-out
+ends on (`/+CSCOE+/saml_ac_logout.html`). Each MUST be read whole on each
+request and sent with its exact length. The configuration MUST be refused at
+startup unless each file set (within the chroot, if one is set) is a regular
+file of at most `SSO_PAGE_MAX` (64 KiB). A file which has since become
+unreadable or grown past that size MUST NOT stop a worker from starting, fail
+a reload, or fail the page: a reload warns, and the built-in page is served
+instead and the failure logged, as the page is what tells the client its login
+or sign-out is complete. The files MUST be readable by the user the workers
+run as.
+**Strength:** MUST
+**Status:** DERIVED
+**Source:** src/worker-sso.c (`get_sso_final_handler`,
+`get_sso_logout_final_handler`, `sso_read_page`), src/config.c
+(`check_sso_page`), src/vpn.h (`SSO_PAGE_MAX`)
+**Acceptance:** positive, local — the final page served is byte for byte the
+configured file, also with a hand-off cookie, when it carries the Refresh
+header, and so is the sign-out's page; negative — with the file moved away the
+built-in page is served, and a reload keeps the server running
+(tests/test-saml-sso); a missing file and one above 64 KiB are refused by
+`ocserv -t`, for each option (tests/invalid-configs).
+**Links:** REQ-AUTH-AUTH-043, REQ-AUTH-AUTH-045
+
 ## ACCT — accounting method selection
 
 ### REQ-AUTH-ACCT-001 — `acct=` selects exactly one of `radius`/`pam`, compatible with the configured `auth=` type

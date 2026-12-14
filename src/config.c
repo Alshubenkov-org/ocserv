@@ -1576,6 +1576,10 @@ static int cfg_ini_handler(void *_ctx, const char *section, const char *name,
 		READ_STRING(config->banner);
 	} else if (strcmp(name, "pre-login-banner") == 0) {
 		READ_STRING(config->pre_login_banner);
+	} else if (strcmp(name, "sso-final-page") == 0) {
+		READ_STRING(config->sso_final_page);
+	} else if (strcmp(name, "sso-logout-page") == 0) {
+		READ_STRING(config->sso_logout_page);
 	} else if (strcmp(name, "dtls-legacy") == 0) {
 		READ_TF_VC(dtls_legacy);
 	} else if (strcmp(name, "cisco-client-compat") == 0) {
@@ -2449,6 +2453,52 @@ static void vhost_inherit_static_config(vhost_cfg_st *vhost,
 	}
 }
 
+#if !defined(OCSERV_WORKER_PROCESS)
+/*
+ * sso-final-page and sso-logout-page are fatal only at startup. The worker
+ * reads the page on each request and falls back to the built-in one, so a
+ * file which goes away later must stop neither a worker from starting nor a
+ * reload ('silent').
+ */
+static void check_sso_page(vhost_cfg_st *vhost, const char *option,
+			   const char *file, unsigned int silent)
+{
+	char path[_POSIX_PATH_MAX];
+	struct stat st;
+
+	if (file == NULL)
+		return;
+
+	/* read by the worker, from within the chroot if there is one */
+	if (vhost->static_config.chroot_dir != NULL)
+		snprintf(path, sizeof(path), "%s/%s",
+			 vhost->static_config.chroot_dir, file);
+	else
+		snprintf(path, sizeof(path), "%s", file);
+	if (stat(path, &st) == 0 && S_ISREG(st.st_mode) &&
+	    st.st_size <= SSO_PAGE_MAX)
+		return;
+
+	if (silent) {
+		fprintf(stderr,
+			WARNSTR
+			"%s%s '%s' is not a regular file of at most %d bytes; the built-in page is served\n",
+			PREFIX_VHOST(vhost), option, path, SSO_PAGE_MAX);
+		return;
+	}
+
+	fprintf(stderr,
+		ERRSTR "%s%s '%s' is not a regular file of at most %d bytes\n",
+		PREFIX_VHOST(vhost), option, path, SSO_PAGE_MAX);
+	exit(EXIT_FAILURE);
+}
+#else
+static void check_sso_page(vhost_cfg_st *vhost, const char *option,
+			   const char *file, unsigned int silent)
+{
+}
+#endif /* !OCSERV_WORKER_PROCESS */
+
 /* sanity checks on config */
 static void check_cfg(vhost_cfg_st *vhost, vhost_cfg_st *defvhost,
 		      unsigned int silent)
@@ -2617,6 +2667,10 @@ static void check_cfg(vhost_cfg_st *vhost, vhost_cfg_st *defvhost,
 			exit(EXIT_FAILURE);
 		}
 	}
+
+	check_sso_page(vhost, "sso-final-page", config->sso_final_page, silent);
+	check_sso_page(vhost, "sso-logout-page", config->sso_logout_page,
+		       silent);
 
 	if (config->priorities == NULL) {
 		char *tmp = "";

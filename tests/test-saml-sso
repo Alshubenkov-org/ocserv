@@ -59,9 +59,21 @@ trap cleanup_all EXIT
 
 start_mock
 
+# the operator's pages for the end of the login and of its sign-out
+# (sso-final-page, sso-logout-page)
+FINAL_PAGE="${SAML_DIR}/final.html"
+printf '<!DOCTYPE html><title>Signed in to Example</title><p>Example VPN</p>\n' \
+	>"${FINAL_PAGE}"
+LOGOUT_PAGE="${SAML_DIR}/logout.html"
+printf '<!DOCTYPE html><title>Example VPN</title><p>You are signed out of Example VPN.</p>\n' \
+	>"${LOGOUT_PAGE}"
+
 update_config test-saml-sso.config
 # sec-mod checks that the daemon runs as this account
 sed -i "s|^auth = \"saml\[\(.*\)\]\"|auth = \"saml[\1,user=$(id -un)]\"|" ${CONFIG}
+# the template does not end with a newline
+printf '\nsso-final-page = %s\nsso-logout-page = %s\n' "${FINAL_PAGE}" \
+	"${LOGOUT_PAGE}" >>${CONFIG}
 launch_simple_sr_server -d 1 -p ${PIDFILE} -f -c ${CONFIG}
 PID=$!
 wait_server $PID
@@ -84,13 +96,14 @@ get_login_url() {
 
 # The final page $1, as the browser which completed the login loads it;
 # prints where it hands the browser to a second later, if it does, which
-# the page must also link to.
+# the built-in page must also link to (the operator's is served as it is).
 final_page() {
 	eval ${CURL} --cookie ${COOKIEJAR} --cookie-jar ${COOKIEJAR} \
 		--dump-header ${COOKIEJAR}.final --output ${COOKIEJAR}.page \
 		"'https://${ADDRESS}:${PORT}$1'"
 	target=$(sed -n 's/^[Rr]efresh: 1; url=//p' ${COOKIEJAR}.final | tr -d '\r')
-	if test -n "${target}" && ! grep -q "href=\"${target}\"" ${COOKIEJAR}.page; then
+	if test -n "${target}" && ! cmp -s "${FINAL_PAGE}" ${COOKIEJAR}.page &&
+		! grep -q "href=\"${target}\"" ${COOKIEJAR}.page; then
 		fail $PID "The final page does not link to ${target}: $(cat ${COOKIEJAR}.page)"
 	fi
 	echo "${target}"
@@ -222,6 +235,41 @@ fi
 RESULT=$(claim_session Developers "${TOKEN}")
 if ! echo "${RESULT}" | grep -q 'id="success"'; then
 	fail $PID "The session was refused: ${RESULT}"
+fi
+echo "OK"
+
+echo "Checking that the final page is the operator's"
+eval ${CURL} "'https://${ADDRESS}:${PORT}/+CSCOE+/saml_ac_login.html'" >${SAML_DIR}/served.html
+if ! cmp -s "${FINAL_PAGE}" ${SAML_DIR}/served.html; then
+	fail $PID "The final page is not sso-final-page: $(cat ${SAML_DIR}/served.html)"
+fi
+# also while it hands the token over, which only its headers do
+eval ${CURL} --header "'Cookie: acSsoHandoff=1.abc'" --dump-header ${SAML_DIR}/served.headers \
+	"'https://${ADDRESS}:${PORT}/+CSCOE+/saml_ac_login.html'" >${SAML_DIR}/served.html
+if ! cmp -s "${FINAL_PAGE}" ${SAML_DIR}/served.html ||
+	! grep -q '^Refresh: 1; url=anyconnectsso://externalsso?token=abc' ${SAML_DIR}/served.headers; then
+	fail $PID "The hand-off did not serve sso-final-page: $(cat ${SAML_DIR}/served.headers ${SAML_DIR}/served.html)"
+fi
+# and the sign-out ends on the operator's page too
+eval ${CURL} "'https://${ADDRESS}:${PORT}/+CSCOE+/saml_ac_logout.html'" >${SAML_DIR}/served.html
+if ! cmp -s "${LOGOUT_PAGE}" ${SAML_DIR}/served.html; then
+	fail $PID "The sign-out page is not sso-logout-page: $(cat ${SAML_DIR}/served.html)"
+fi
+echo "OK"
+
+echo "Checking that the built-in page stands in for an unreadable one"
+mv "${FINAL_PAGE}" "${FINAL_PAGE}.away"
+RESULT=$(eval ${CURL} "'https://${ADDRESS}:${PORT}/+CSCOE+/saml_ac_login.html'")
+if ! echo "${RESULT}" | grep -q 'You are signed in'; then
+	fail $PID "Without the file the final page was: ${RESULT}"
+fi
+# and a reload without it keeps the server running
+kill -HUP $PID
+sleep 2
+RESULT=$(eval ${CURL} "'https://${ADDRESS}:${PORT}/+CSCOE+/saml_ac_login.html'")
+mv "${FINAL_PAGE}.away" "${FINAL_PAGE}"
+if ! kill -0 $PID 2>/dev/null || ! echo "${RESULT}" | grep -q 'You are signed in'; then
+	fail $PID "A reload without the file stopped the server: ${RESULT}"
 fi
 echo "OK"
 

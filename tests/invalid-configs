@@ -30,6 +30,24 @@ eval "${GETPORT}"
 
 echo "Testing whether invalid configurations fail as expected... "
 
+# sso-final-page and sso-logout-page: a file which is not there, and one
+# above 64 KiB
+BIGPAGE=bigpage.$$.tmp
+head -c 70000 /dev/zero >${BIGPAGE}
+for option in sso-final-page sso-logout-page; do
+	for page in /nonexistent/sso-page.html "$(pwd)/${BIGPAGE}"; do
+		update_config test1.config
+		echo "${option} = ${page}" >> ${CONFIG}
+		if ${SERV} -t -c ${CONFIG} >${CONFIG}.out 2>&1 ||
+			! grep -q "${option} '.*' is not a regular file" ${CONFIG}.out; then
+			echo "${option} = ${page} was accepted: $(cat ${CONFIG}.out)"
+			rm -f ${BIGPAGE} ${CONFIG}.out
+			exit 1
+		fi
+	done
+done
+rm -f ${BIGPAGE} ${CONFIG}.out
+
 # plain + pam (primary)
 update_config test1.config
 

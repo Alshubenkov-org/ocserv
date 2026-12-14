@@ -23,6 +23,8 @@
 
 #include <string.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <ipc.pb-c.h>
 
@@ -272,21 +274,56 @@ static char *sso_handoff_target(worker_st *ws, const char *cookie)
 }
 
 /*
- * The page the browser lands on once the login is done. A client with an
- * embedded browser only uses it as a signal and never renders it, but with
- * an external browser the user is left looking at this window.
- *
- * With an external browser it also hands the token to the client, a second
- * from now, by a Refresh header, and links there for a browser which does
- * not follow. The desktop client starts listening while the browser is
- * still at the identity provider, and may not be ready when the login
- * completes: sent there at once, the browser finds nothing listening, and
- * the client waits for a token that never comes. Cisco's headend waits a
- * second too. The browser reaches this page from the consumer by a refresh,
- * so the same-origin navigation carries the hand-off cookie, which a
- * browser does not send along a redirect from the identity provider's
- * cross-site post; it is cleared here, so the listener's way back finds the
- * plain page.
+ * The operator's page (sso-final-page or sso-logout-page), read whole so that
+ * the length sent is that of what is sent. NULL when it cannot be read, or is
+ * too large.
+ */
+static char *sso_read_page(worker_st *ws, const char *path, size_t *len)
+{
+	struct stat st;
+	char *page = NULL;
+	ssize_t n;
+	size_t got = 0;
+	int fd;
+
+	fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd == -1)
+		return NULL;
+
+	if (fstat(fd, &st) == -1 || !S_ISREG(st.st_mode) ||
+	    st.st_size > SSO_PAGE_MAX)
+		goto fail;
+
+	page = talloc_size(ws, (size_t)st.st_size + 1);
+	if (page == NULL)
+		goto fail;
+
+	while (got < (size_t)st.st_size) {
+		n = read(fd, page + got, (size_t)st.st_size - got);
+		if (n == -1 && errno == EINTR)
+			continue;
+		if (n <= 0)
+			goto fail;
+		got += n;
+	}
+
+	close(fd);
+	*len = got;
+	return page;
+
+fail:
+	close(fd);
+	talloc_free(page);
+	return NULL;
+}
+
+/*
+ * The page the browser lands on once the login is done: the operator's own
+ * when configured and readable, the built-in one otherwise, as the client
+ * waits for it. For an external browser it also hands the token to the
+ * client after a second, by a Refresh header, as the desktop client may not
+ * be listening yet (an ASA waits a second too). The hand-off cookie is
+ * cleared here, so the way back from the listener finds the plain page.
  */
 int get_sso_final_handler(worker_st *ws, unsigned int http_ver)
 {
@@ -295,9 +332,12 @@ int get_sso_final_handler(worker_st *ws, unsigned int http_ver)
 		"<meta charset=\"utf-8\"><title>Signed in</title></head>"
 		"<body><p>You are signed in. You can close this window.</p>"
 		"</body></html>";
+	const char *path = WSRCONFIG(ws)->sso_final_page;
 	char *target = NULL;
 	char *handoff_page = NULL;
+	char *custom = NULL;
 	const char *page = builtin;
+	size_t custom_len;
 	size_t len = sizeof(builtin) - 1;
 	int ret;
 
@@ -324,6 +364,18 @@ int get_sso_final_handler(worker_st *ws, unsigned int http_ver)
 		len = strlen(handoff_page);
 	}
 
+	if (path != NULL) {
+		custom = sso_read_page(ws, path, &custom_len);
+		if (custom != NULL) {
+			page = custom;
+			len = custom_len;
+		} else {
+			oclog(ws, LOG_ERR,
+			      "cannot read sso-final-page '%s'; serving the built-in page",
+			      path);
+		}
+	}
+
 	cstp_cork(ws);
 	ret = cstp_printf(ws, "HTTP/1.%u 200 OK\r\n", http_ver);
 	if (ret >= 0)
@@ -347,6 +399,7 @@ int get_sso_final_handler(worker_st *ws, unsigned int http_ver)
 	if (ret >= 0)
 		ret = cstp_uncork(ws);
 
+	talloc_free(custom);
 	talloc_free(handoff_page);
 	talloc_free(target);
 	return ret;
@@ -503,14 +556,30 @@ int post_sso_logout_handler(worker_st *ws, unsigned int http_ver)
 /* sso-v2-logout-final: the page the sign-out ends on */
 int get_sso_logout_final_handler(worker_st *ws, unsigned int http_ver)
 {
-	static const char page[] =
+	static const char builtin[] =
 		"<!DOCTYPE html><html><head>"
 		"<meta charset=\"utf-8\"><title>Signed out</title></head>"
 		"<body><p>You are signed out of the VPN. You can close this window.</p>"
 		"</body></html>";
+	const char *path = WSRCONFIG(ws)->sso_logout_page;
+	const char *page = builtin;
+	char *custom = NULL;
+	size_t len = sizeof(builtin) - 1;
 	int ret;
 
 	oclog(ws, LOG_HTTP_DEBUG, "SSO: the sign-out page was reached");
+
+	if (path != NULL) {
+		custom = sso_read_page(ws, path, &len);
+		if (custom != NULL) {
+			page = custom;
+		} else {
+			oclog(ws, LOG_ERR,
+			      "cannot read sso-logout-page '%s'; serving the built-in page",
+			      path);
+			len = sizeof(builtin) - 1;
+		}
+	}
 
 	cstp_cork(ws);
 	ret = cstp_printf(ws, "HTTP/1.%u 200 OK\r\n", http_ver);
@@ -519,12 +588,13 @@ int get_sso_logout_final_handler(worker_st *ws, unsigned int http_ver)
 				"Content-Type: text/html; charset=utf-8\r\n");
 	if (ret >= 0)
 		ret = cstp_printf(ws, "Content-Length: %u\r\n\r\n",
-				  (unsigned int)(sizeof(page) - 1));
+				  (unsigned int)len);
 	if (ret >= 0)
-		ret = cstp_send(ws, page, sizeof(page) - 1);
+		ret = cstp_send(ws, page, len);
 	if (ret >= 0)
 		ret = cstp_uncork(ws);
 
+	talloc_free(custom);
 	return ret;
 }
 
