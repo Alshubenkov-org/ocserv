@@ -80,10 +80,11 @@
 #include <netinet/ip_icmp.h>
 #include <netinet/icmp6.h>
 #include <sys/select.h>
-#include <sys/time.h>
+#include <time.h>
 #include <sys/types.h>
 #include <unistd.h>
 #include <errno.h>
+#include <stdint.h>
 #include <gnutls/crypto.h>
 #include "icmp-ping.h"
 #include <poll.h>
@@ -96,18 +97,19 @@
 #endif
 #endif
 
+// clang-format off
 /* I see RENUMBERED constants in bits/in.h - !!?
  * What a fuck is going on with libc? Is it a glibc joke? */
 #ifdef IPV6_2292HOPLIMIT
-#undef IPV6_HOPLIMIT
-#define IPV6_HOPLIMIT IPV6_2292HOPLIMIT
+# undef IPV6_HOPLIMIT
+# define IPV6_HOPLIMIT IPV6_2292HOPLIMIT
 #endif
+// clang-format on
 
 enum {
 	DEFDATALEN = 56,
 	MAXIPLEN = 60,
 	MAXICMPLEN = 76,
-	MAXPACKET = 65468,
 	MAX_DUP_CHK = (8 * 128),
 	MAXWAIT = 10,
 	PINGINTERVAL = 1, /* 1 second */
@@ -115,28 +117,34 @@ enum {
 
 /* common routines */
 
-static int in_cksum(unsigned short *buf, int sz)
+// clang-format off
+static uint16_t inet_cksum(const void *ptr, int nleft)
 {
-	int nleft = sz;
-	int sum = 0;
-	unsigned short *w = buf;
-	unsigned short ans = 0;
+	const uint16_t *addr = ptr;
 
+	/*
+	 * Our algorithm is simple, using a 32 bit accumulator,
+	 * we add sequential 16 bit words to it, and at the end, fold
+	 * back all the carry bits from the top 16 bits into the lower
+	 * 16 bits.
+	 */
+	unsigned sum = 0;
 	while (nleft > 1) {
-		sum += *w++;
+		sum += *addr++;
 		nleft -= 2;
 	}
 
-	if (nleft == 1) {
-		*(unsigned char *)(&ans) = *(unsigned char *)w;
-		sum += ans;
-	}
+	/* Mop up an odd byte, if necessary */
+	if (nleft == 1)
+		sum += *(uint8_t *)addr;
 
-	sum = (sum >> 16) + (sum & 0xFFFF);
-	sum += (sum >> 16);
-	ans = ~sum;
-	return ans;
+	/* Add back carry outs from top 16 bits to low 16 bits */
+	sum = (sum >> 16) + (sum & 0xffff);     /* add hi 16 to low 16 */
+	sum += (sum >> 16);                     /* add carry */
+
+	return (uint16_t)~sum;
 }
+// clang-format on
 
 inline static int retry(int e)
 {
@@ -151,47 +159,35 @@ inline static int retry(int e)
 static ssize_t recvfrom_timeout(int sockfd, void *buf, size_t len, int flags,
 				struct sockaddr *src_addr, socklen_t *addrlen)
 {
-	int ret;
-	struct pollfd pfd;
+	struct pollfd pfd = { sockfd, POLLIN, 0 };
 
-	pfd.fd = sockfd;
-	pfd.events = POLLIN;
-	pfd.revents = 0;
-
-	ret = poll(&pfd, 1, 250);
-	if (ret == -1)
-		return -1;
-	else if (ret > 0)
+	if (poll(&pfd, 1, 250) > 0)
 		return recvfrom(sockfd, buf, len, 0, src_addr, addrlen);
 	else
 		return -1;
 }
 
-int icmp_ping4(main_server_st *s, struct sockaddr_in *addr1)
+int icmp_echo4(const struct sockaddr_in *addr1, unsigned int timeout_secs)
 {
 	struct icmp *pkt;
 	int pingsock, c, e;
 	char packet1[DEFDATALEN + MAXIPLEN + MAXICMPLEN];
-	char buf1[64];
 	time_t now;
 	uint16_t id1;
 	unsigned int gotreply = 0, unreachable = 0;
 
-	if (GETRCONFIG(s)->ping_leases == 0)
-		return 0;
-
 	e = gnutls_rnd(GNUTLS_RND_NONCE, &id1, sizeof(id1));
 	if (e < 0) {
-		mslog(s, NULL, LOG_ERR, "error in the random generator: %s",
-		      gnutls_strerror(e));
+		oc_syslog(LOG_ERR, "error in the random generator: %s",
+			  gnutls_strerror(e));
 		return 0;
 	}
 
 	pingsock = socket(AF_INET, SOCK_RAW, 1);
 	if (pingsock == -1) {
 		e = errno;
-		mslog(s, NULL, LOG_ERR,
-		      "could not open raw socket for ping: %s", strerror(e));
+		oc_syslog(LOG_ERR, "could not open raw socket for ping: %s",
+			  strerror(e));
 		return 0;
 	}
 
@@ -199,16 +195,16 @@ int icmp_ping4(main_server_st *s, struct sockaddr_in *addr1)
 	memset(pkt, 0, sizeof(packet1));
 	pkt->icmp_type = ICMP_ECHO;
 	pkt->icmp_id = id1;
-	pkt->icmp_cksum = in_cksum((unsigned short *)pkt, sizeof(packet1));
+	pkt->icmp_cksum = inet_cksum((uint16_t *)pkt, sizeof(packet1));
 
 	while (sendto(pingsock, packet1, DEFDATALEN + ICMP_MINLEN, 0,
 		      (struct sockaddr *)addr1, sizeof(*addr1)) == -1 &&
 	       retry(errno))
 		;
-	/* listen for replies */
 
+	/* listen for replies */
 	now = time(NULL);
-	while (time(NULL) - now < PING_TIMEOUT &&
+	while (time(NULL) - now < (time_t)timeout_secs &&
 	       (unreachable + gotreply) < 2) {
 		struct sockaddr_in from;
 		socklen_t fromlen = sizeof(from);
@@ -246,23 +242,37 @@ int icmp_ping4(main_server_st *s, struct sockaddr_in *addr1)
 
 	close(pingsock);
 
+	return gotreply;
+}
+
+#ifndef UNDER_TEST
+int icmp_ping4(main_server_st *s, struct sockaddr_in *addr1)
+{
+	char buf1[64];
+	int gotreply;
+
+	if (GETRCONFIG(s)->ping_leases == 0)
+		return 0;
+
+	gotreply = icmp_echo4(addr1, PING_TIMEOUT);
+
 	if (gotreply > 0) {
 		mslog(s, NULL, LOG_INFO, "pinged %s and is in use",
 		      human_addr((void *)addr1, sizeof(struct sockaddr_in),
 				 buf1, sizeof(buf1)));
-		return gotreply;
 	} else {
 		mslog(s, NULL, LOG_INFO, "pinged %s and is not in use",
 		      human_addr((void *)addr1, sizeof(struct sockaddr_in),
 				 buf1, sizeof(buf1)));
-		return 0;
 	}
-}
 
-int icmp_ping6(main_server_st *s, struct sockaddr_in6 *addr1)
+	return gotreply;
+}
+#endif /* UNDER_TEST */
+
+int icmp_echo6(const struct sockaddr_in6 *addr1, unsigned int timeout_secs)
 {
 	struct icmp6_hdr *pkt;
-	char buf1[64];
 	int pingsock, c, e;
 #if defined(SOL_RAW) && defined(IPV6_CHECKSUM)
 	int sockopt;
@@ -272,21 +282,18 @@ int icmp_ping6(main_server_st *s, struct sockaddr_in6 *addr1)
 	unsigned int gotreply = 0, unreachable = 0;
 	time_t now;
 
-	if (GETRCONFIG(s)->ping_leases == 0)
-		return 0;
-
 	e = gnutls_rnd(GNUTLS_RND_NONCE, &id1, sizeof(id1));
 	if (e < 0) {
-		mslog(s, NULL, LOG_ERR, "error in the random generator: %s",
-		      gnutls_strerror(e));
+		oc_syslog(LOG_ERR, "error in the random generator: %s",
+			  gnutls_strerror(e));
 		return 0;
 	}
 
 	pingsock = socket(AF_INET6, SOCK_RAW, IPPROTO_ICMPV6);
 	if (pingsock == -1) {
 		e = errno;
-		mslog(s, NULL, LOG_ERR,
-		      "could not open raw socket for ping: %s", strerror(e));
+		oc_syslog(LOG_ERR, "could not open raw socket for ping: %s",
+			  strerror(e));
 		return 0;
 	}
 
@@ -306,7 +313,7 @@ int icmp_ping6(main_server_st *s, struct sockaddr_in6 *addr1)
 
 	/* listen for replies */
 	now = time(NULL);
-	while (time(NULL) - now < PING_TIMEOUT &&
+	while (time(NULL) - now < (time_t)timeout_secs &&
 	       (unreachable + gotreply) < 2) {
 		struct sockaddr_in6 from;
 		socklen_t fromlen = sizeof(from);
@@ -334,15 +341,30 @@ int icmp_ping6(main_server_st *s, struct sockaddr_in6 *addr1)
 
 	close(pingsock);
 
+	return gotreply;
+}
+
+#ifndef UNDER_TEST
+int icmp_ping6(main_server_st *s, struct sockaddr_in6 *addr1)
+{
+	char buf1[64];
+	int gotreply;
+
+	if (GETRCONFIG(s)->ping_leases == 0)
+		return 0;
+
+	gotreply = icmp_echo6(addr1, PING_TIMEOUT);
+
 	if (gotreply > 0) {
 		mslog(s, NULL, LOG_INFO, "pinged %s and is in use",
 		      human_addr((void *)addr1, sizeof(struct sockaddr_in6),
 				 buf1, sizeof(buf1)));
-		return gotreply;
 	} else {
 		mslog(s, NULL, LOG_INFO, "pinged %s and is not in use",
 		      human_addr((void *)addr1, sizeof(struct sockaddr_in6),
 				 buf1, sizeof(buf1)));
-		return 0;
 	}
+
+	return gotreply;
 }
+#endif /* UNDER_TEST */
