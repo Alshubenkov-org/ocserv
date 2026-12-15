@@ -103,6 +103,25 @@ config_inherit_exe = executable('config-inherit', 'config-inherit.c',
 test('config-inherit', config_inherit_exe,
   env: test_env, workdir: test_workdir, timeout: 30)
 
+dpd_rekey_dtls_exe = executable('dpd-rekey-dtls',
+  ['dpd-rekey-dtls.c', '../src/worker-vpn.c', '../src/worker-bandwidth.c',
+   '../src/tlslib.c', '../src/ip-util.c', '../src/worker-auth.c',
+   '../src/worker-tun.c'],
+  c_args: ['-DOCSERV_WORKER_VPN_TEST', '-DOCSERV_WORKER_PROCESS',
+           '-ffunction-sections', '-fdata-sections'],
+  link_args: ['-Wl,--gc-sections', '-Wl,--wrap=cstp_send',
+              '-Wl,--wrap=cstp_recv_packet',
+              '-Wl,--wrap=gnutls_session_key_update',
+              '-Wl,--wrap=gnutls_handshake',
+              '-Wl,--wrap=gnutls_record_recv_packet',
+              '-Wl,--wrap=gnutls_packet_get',
+              '-Wl,--wrap=gnutls_packet_deinit'],
+  dependencies: worker_deps,
+  include_directories: test_inc,
+)
+test('dpd-rekey-dtls', dpd_rekey_dtls_exe,
+  env: test_env, workdir: test_workdir, timeout: 30)
+
 # pam-guard-page: verifies that the PROT_NONE guard page beneath the PCL
 # coroutine stack converts a stack overflow into a crash (#619, #657).
 # Linux only; returns 77 (skip) on other platforms.

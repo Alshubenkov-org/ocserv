@@ -191,7 +191,9 @@ echo " * Removing the nft rules, waiting for a new DTLS session..."
 HANDSHAKES=$(log_count "DTLS handshake completed")
 ${CMDNS1} nft delete table ip ${NFT_TABLE}
 
-if ! wait_for 'test "$(log_count "DTLS handshake completed")" -gt ${HANDSHAKES}' 60; then
+# openconnect retries DTLS every 60s; when the server detects the stall right
+# at 61s, the client's next retry can land at ~60-65s, so allow 75s.
+if ! wait_for 'test "$(log_count "DTLS handshake completed")" -gt ${HANDSHAKES}' 75; then
 	fail $PID "FAIL: expected a new DTLS session after the timeout, got none"
 fi
 
