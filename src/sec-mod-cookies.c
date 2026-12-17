@@ -32,8 +32,8 @@ static void send_empty_reply(void *pool, int fd, sec_mod_st *sec)
 	SecmListCookiesReplyMsg msg = SECM_LIST_COOKIES_REPLY_MSG__INIT;
 	int ret;
 
-	ret = send_msg(
-		pool, fd, CMD_SECM_LIST_COOKIES_REPLY, &msg,
+	ret = sec_mod_send_msg(
+		sec, fd, CMD_SECM_LIST_COOKIES_REPLY, &msg,
 		(pack_size_func)secm_list_cookies_reply_msg__get_packed_size,
 		(pack_func)secm_list_cookies_reply_msg__pack);
 	if (ret < 0) {
@@ -113,8 +113,8 @@ cont:
 		t = htable_next(db, &iter);
 	}
 
-	ret = send_msg(
-		pool, fd, CMD_SECM_LIST_COOKIES_REPLY, &msg,
+	ret = sec_mod_send_msg(
+		sec, fd, CMD_SECM_LIST_COOKIES_REPLY, &msg,
 		(pack_size_func)secm_list_cookies_reply_msg__get_packed_size,
 		(pack_func)secm_list_cookies_reply_msg__pack);
 	if (ret < 0) {

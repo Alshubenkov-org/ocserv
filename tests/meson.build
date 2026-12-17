@@ -34,6 +34,7 @@ subdir('data/radiusclient')
 # --------------------------------------------------------------------------
 
 unit_tests = {
+  'ipc-frame': {'src': ['ipc-frame.c'], 'args': [], 'timeout': 30},
   'str-test':       {'src': ['str-test.c'],      'args': [], 'timeout': 30},
   'str-test2':      {'src': ['str-test2.c'],     'args': [], 'timeout': 30},
   'kkdcp-parsing':  {'src': ['kkdcp-parsing.c'], 'args': [], 'timeout': 30},
@@ -88,6 +89,40 @@ if maxmind_dep.found() and python3.found()
   )
   test('geo-lookup', geo_lookup_exe, depends: geo_dbs,
     env: test_env, workdir: test_workdir, timeout: 30)
+endif
+
+# Exercise both persistent main channels in the production sec-mod event loop.
+# Fill the production queue while a large first frame blocks the socket.
+secmod_main_backpressure = executable('secmod-main-backpressure',
+  ['secmod-main-backpressure.c', '../src/sec-mod-ipc.c', '../src/gnulib/cloexec.c'],
+  dependencies: test_base_deps + [gnutls_dep, libev_dep, pcl_dep, gssapi_dep],
+  include_directories: test_inc,
+)
+test('secmod-main-backpressure', secmod_main_backpressure, env: test_env, timeout: 30)
+# Complete two previously accepted opens while main cannot drain their replies.
+test('secmod-main-pending-replies', secmod_main_backpressure, args: ['--pending'],
+  env: test_env, timeout: 30)
+# A refused open must not hide the cancellation that frees a Start credit.
+test('secmod-main-open-ceiling', secmod_main_backpressure, args: ['--ceiling'],
+  env: test_env, timeout: 30)
+
+# Hold main's reads until every ordinary and reserved slot is occupied.
+test('secmod-main-full-queue', secmod_main_backpressure, args: ['--full-queue'],
+  env: test_env, timeout: 30)
+
+# Only this executable intercepts accept(). Never exhaust the host's file table.
+if cc.has_link_argument('-Wl,--wrap=accept')
+  secmod_accept = executable('secmod-accept',
+    ['secmod-accept.c', '../src/sec-mod-ipc.c', '../src/gnulib/cloexec.c'],
+    link_args: ['-Wl,--wrap=accept'],
+    dependencies: test_base_deps + [gnutls_dep, libev_dep, pcl_dep, gssapi_dep],
+    include_directories: test_inc,
+  )
+  # The sustained case leaves the soft limit lowered between callbacks.
+  foreach fault : ['emfile', 'emfile-sustained', 'enfile', 'shutdown']
+    test('secmod-accept-' + fault, secmod_accept, args: [fault],
+      env: test_env, timeout: 15)
+  endforeach
 endif
 
 # Verify that the initialized backend retains site dictionary additions.
@@ -222,6 +257,17 @@ if have_cwrap
 
   if have_cwrap_all
     cwrap_scripts += ['test-vhost']
+  endif
+
+  if radcli_dep.found()
+    secmod_async_ipc = executable('secmod-async-ipc', 'secmod-async-ipc.c',
+      dependencies: test_base_deps + [gnutls_dep],
+      include_directories: test_inc,
+    )
+    test_env.set('SECMOD_ASYNC_IPC', secmod_async_ipc.full_path())
+    # Exercise partial frames on a running sec-mod with a second worker.
+    test('radius-async-ipc', find_program('radius-async'),
+      args: ['--ipc'], env: test_env, timeout: 45, workdir: test_workdir)
   endif
 
   foreach s : cwrap_scripts

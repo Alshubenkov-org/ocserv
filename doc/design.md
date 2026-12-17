@@ -76,47 +76,52 @@ The main component consists of the process which is tasked to:
 
 ## The security module process
 
-The security module component consists of a process which keeps all
-sensitive data (e.g., private keys, PAM state), that should not be leaked to
-a worker process. It is separate from main to ensure that no such data are
-leaked during a fork(). It handles:
+The security module (sec-mod) keeps server private keys and authentication
+state in a separate process. Main can start workers without passing this
+state on to them. A worker asks sec-mod to sign or decrypt data for TLS.
 
- * TLS authentication (i.e., private key decryption and signing). That is
-   it operates as a 'software security module' for the worker processes to
-   use the private key used for TLS without accessing it. - See
-   SM_CMD_SIGN/DECRYPT message handling in sec-mod.c.
+During login, the worker reports the result of client certificate
+verification and passes the user's credentials to sec-mod. Sec-mod runs
+the configured authentication methods and issues a cookie on success.
 
- * Username/password authentication. That is a worker process needs to
-   communicate with the security module the client username/password and
-   get a cookie (ticket) to be considered as logged in by the main process.
-   The username/password authentication includes GSSAPI authentication.
-   For this exchange see the SM_CMD_AUTH_* message handling.
+When a worker presents a cookie, main asks sec-mod to open or resume the
+session. Sec-mod checks the session and returns the user's settings.
+Workers report traffic counters to sec-mod, which forwards usage to the
+configured accounting backend. Separately, each sec-mod periodically
+reports its own statistics to main, including authentication failures.
 
- * Partial certificate authentication. A user certificate received by the
-   worker process, is verified by it, and on its SM_CMD_AUTH_INIT message
-   it indicates the verification status. The security module approves,
-   and performs any other authentication method necessary.
+### IPC and the event loop
 
- * Gatekeeper for accounting information keeping and reporting. That is
-   currently closely related to radius accounting. The security module
-   receives periodically accounting data from the workers and forwards the
-   data to the radius accounting server. See the SM_CMD_CLI_STATS message
-   handling.
+Each security module process runs one libev event loop. It handles
+worker connections, two persistent channels to main, timers and signals.
+A partial message belongs to the connection that received it. The loop can
+serve a private-key request from another worker while the first worker is
+still sending its message.
 
- * Gatekeeper for new user sessions. The security module assigns a session
-   ID (SID) to all connecting users. When the main process receives a request
-   to resume a session with a SID from a worker process, it will notify the
-   security module which keeps the authentication state. The security module
-   will return any additional user configuration settings (received via radius
-   or per-user config file) - See SM_CMD_AUTH_SESSION_OPEN and SM_CMD_AUTH_SESSION_CLOSE
-   message handling.
+A worker opens a connection for one command. A handler can reply at once
+or keep the connection open while a backend works. If the worker leaves
+or its deadline expires, sec-mod cancels the pending operation before
+releasing the connection. A backend that makes a synchronous call still
+occupies the loop until that call returns.
 
-Currently it seems we require quite an amount of communication between the
-main process and the security module. That may affect scaling. If that
-occurs it may be possible to exec() the worker process, to ensure there
-is no shared memory with main, and transfer some of the sec-mod tasks
-directly to main (e.g., accounting information, and remove SESSION_OPEN
-and SESSION_CLOSE messages).
+The `max-clients` setting limits concurrent VPN clients across the server.
+A worker uses an IPC connection only while it needs a service. Each
+sec-mod accepts these connections within the available file descriptor
+limits. If the process or system runs out of descriptors, sec-mod pauses
+the worker listener for one second before trying again. Existing channels
+and backend operations continue to run. The kernel can queue new
+connections during the pause, subject to the listen backlog and client
+timeouts. Shutdown cancels the retry.
+
+Main uses one channel for synchronous exchanges and another for messages
+such as periodic statistics. Each channel sends queued frames in order.
+At 64 undelivered replies, sec-mod pauses reads on that channel. This
+allows short bursts while bounding the number of frames held for a slow
+reader. Reads resume as replies drain. The other channel and worker
+connections can still make progress.
+
+A shutdown signal stops the loop. After the active callbacks return,
+sec-mod closes IPC connections and releases the remaining session state.
 
 
 ## The worker processes

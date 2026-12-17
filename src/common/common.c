@@ -39,6 +39,52 @@
 #include "common/base64-helper.h"
 #include "log.h"
 
+/* Read one frame without waiting for further peer activity. This is the
+ * single decoder for async main/sec-mod channels; callers retain their own
+ * deadlines and command dispatch, including the larger session reply limit. */
+int ipc_frame_recv(void *pool, int fd, ipc_frame_st *frame,
+		   unsigned int (*limit)(uint8_t cmd))
+{
+	ssize_t size;
+	while (frame->header_read < sizeof(frame->header)) {
+		size = recv(fd, frame->header + frame->header_read,
+			    sizeof(frame->header) - frame->header_read,
+			    MSG_DONTWAIT);
+		if (size < 0 && errno == EINTR)
+			continue;
+		if (size < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+			return 0;
+		if (size <= 0)
+			return ERR_BAD_COMMAND;
+		frame->header_read += size;
+	}
+	/* Validate before allocation; an extra zero byte preserves callers
+	 * that inspect a decoded payload as a bounded string. */
+	if (frame->data == NULL) {
+		unsigned int max_size = limit(frame->header[0]);
+		memcpy(&frame->length, frame->header + 1,
+		       sizeof(frame->length));
+		if (!max_size || frame->length > max_size ||
+		    frame->length > INT_MAX)
+			return ERR_BAD_COMMAND;
+		frame->data = talloc_zero_size(pool, (size_t)frame->length + 1);
+		if (frame->data == NULL)
+			return ERR_MEM;
+	}
+	while (frame->received < frame->length) {
+		size = recv(fd, frame->data + frame->received,
+			    frame->length - frame->received, MSG_DONTWAIT);
+		if (size < 0 && errno == EINTR)
+			continue;
+		if (size < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+			return 0;
+		if (size <= 0)
+			return ERR_BAD_COMMAND;
+		frame->received += size;
+	}
+	return 1;
+}
+
 int saved_argc;
 char **saved_argv;
 

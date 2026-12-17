@@ -1,0 +1,47 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+srcdir=${srcdir:-.}
+SERV=${SERV:-../src/ocserv}
+NO_NEED_ROOT=1
+PIDFILE=radius-async.$$.pid
+RADIUSCLIENT_DIR="$(pwd)/radius-async.$$.tmp"
+SERVERLOG=radius-async.$$.log
+OCCTL_SOCKET=radius-async.$$.socket
+
+finish() {
+	cleanup_client_server
+	test -n "${SOCKDIR}" && rm -rf "${SOCKDIR}"
+	rm -rf "${RADIUSCLIENT_DIR}"
+	if test "${RESULT:-1}" != 0; then
+		cat "${SERVERLOG}" 2>/dev/null
+	fi
+	rm -f "${SERVERLOG}"
+	rm -f "${OCCTL_SOCKET}".*
+}
+trap finish EXIT
+. "${srcdir}/common.sh"
+. "${srcdir}/random-vpnnet.sh"
+mkdir -p "${RADIUSCLIENT_DIR}" || exit 1
+
+eval "${GETPORT}"
+RADIUS_PORT=${PORT}
+update_config radius-async-client.config
+mv "${CONFIG}" "${RADIUSCLIENT_DIR}/radius.conf"
+update_config radius-async-servers.config
+mv "${CONFIG}" "${RADIUSCLIENT_DIR}/servers"
+eval "${GETPORT}"
+update_config radius-async.config
+VERBOSE=1 launch_simple_sr_server -f -p "${PIDFILE}" -c "${CONFIG}" >"${SERVERLOG}" 2>&1
+PID=$!
+wait_file_contents "${SERVERLOG}" "sec-mod initialized" 15
+
+# IPC framing has its own fixture and does not share a daemon with logins.
+if test "${1:-}" = --ipc; then
+    "${SECMOD_ASYNC_IPC}" "${OCCTL_SOCKET}".*.0
+    RESULT=$?
+    exit "$RESULT"
+fi
+
+echo "FAIL: expected --ipc"
+exit 1

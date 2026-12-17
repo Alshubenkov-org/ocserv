@@ -236,7 +236,7 @@ ocserv_sources = core_sources + auth_sources + acct_sources + files(
   'main-worker-cmd.c',
   'proc-search.c',
   'route-add.c',
-  'sec-mod.c',
+  'sec-mod.c', 'sec-mod-ipc.c',
   'sec-mod-auth.c',
   'sec-mod-cookies.c',
   'sec-mod-db.c',

@@ -37,6 +37,7 @@
 #include "common/common.h"
 #include "main.h"
 #include "sec-mod.h"
+#include "sec-mod-acct.h"
 #include "tlslib.h"
 #include "ipc.pb-c.h"
 #include "sec-mod-sup-config.h"
@@ -184,9 +185,9 @@ static int handle_op(void *pool, int cfd, sec_mod_st *sec, uint8_t type,
 	msg.data.data = rep;
 	msg.data.len = rep_size;
 
-	ret = send_msg(pool, cfd, type, &msg,
-		       (pack_size_func)sec_op_msg__get_packed_size,
-		       (pack_func)sec_op_msg__pack);
+	ret = sec_mod_send_msg(sec, cfd, type, &msg,
+			       (pack_size_func)sec_op_msg__get_packed_size,
+			       (pack_func)sec_op_msg__pack);
 	if (ret < 0) {
 		seclog(sec, LOG_WARNING, "sec-mod error in sending reply");
 	}
@@ -238,9 +239,10 @@ static int process_worker_packet(void *pool, int cfd, pid_t pid,
 		pkm->pk = gnutls_privkey_get_pk_algorithm(vhost->key[i], &bits);
 		pkm->bits = bits;
 
-		ret = send_msg(pool, cfd, CMD_SEC_GET_PK, pkm,
-			       (pack_size_func)sec_get_pk_msg__get_packed_size,
-			       (pack_func)sec_get_pk_msg__pack);
+		ret = sec_mod_send_msg(
+			sec, cfd, CMD_SEC_GET_PK, pkm,
+			(pack_size_func)sec_get_pk_msg__get_packed_size,
+			(pack_func)sec_get_pk_msg__pack);
 
 		sec_get_pk_msg__free_unpacked(pkm, &pa);
 
@@ -477,8 +479,8 @@ static int process_worker_packet(void *pool, int cfd, pid_t pid,
 			msg.reply = SESSION_RESUME_REPLY_MSG__RESUME__REP__OK;
 		}
 
-		ret = send_msg(
-			pool, cfd, RESUME_FETCH_REP, &msg,
+		ret = sec_mod_send_msg(
+			sec, cfd, RESUME_FETCH_REP, &msg,
 			(pack_size_func)
 				session_resume_reply_msg__get_packed_size,
 			(pack_func)session_resume_reply_msg__pack);
@@ -519,8 +521,8 @@ static int process_packet_from_main(void *pool, int fd, sec_mod_st *sec,
 	case CMD_SECM_RELOAD:
 		reload_server(sec);
 
-		ret = send_msg(pool, fd, CMD_SECM_RELOAD_REPLY, NULL, NULL,
-			       NULL);
+		ret = sec_mod_send_msg(sec, fd, CMD_SECM_RELOAD_REPLY, NULL,
+				       NULL, NULL);
 		if (ret < 0) {
 			seclog(sec, LOG_ERR,
 			       "could not send reload reply to main!");
@@ -591,9 +593,8 @@ static int process_packet_from_main(void *pool, int fd, sec_mod_st *sec,
 			reply.result =
 				terminate_user_sessions(sec, msg->username);
 
-		ret = send_msg(
-			pool, fd, CMD_SECM_TERMINATE_USER_SESSIONS_REPLY,
-			&reply,
+		ret = sec_mod_send_msg(
+			sec, fd, CMD_SECM_TERMINATE_USER_SESSIONS_REPLY, &reply,
 			(pack_size_func)
 				secm_terminate_session_reply_msg__get_packed_size,
 			(pack_func)secm_terminate_session_reply_msg__pack);
@@ -626,8 +627,8 @@ static int process_packet_from_main(void *pool, int fd, sec_mod_st *sec,
 				sec, (const char *)msg->safe_id.data,
 				msg->safe_id.len);
 
-		ret = send_msg(
-			pool, fd, CMD_SECM_TERMINATE_SESSION_REPLY, &reply,
+		ret = sec_mod_send_msg(
+			sec, fd, CMD_SECM_TERMINATE_SESSION_REPLY, &reply,
 			(pack_size_func)
 				secm_terminate_session_reply_msg__get_packed_size,
 			(pack_func)secm_terminate_session_reply_msg__pack);
@@ -685,20 +686,22 @@ static void send_stats_to_main(sec_mod_st *sec)
 	msg.secmod_auth_failures = sec->auth_failures;
 	msg.secmod_avg_auth_time = sec->avg_auth_time;
 	msg.secmod_max_auth_time = sec->max_auth_time;
-	/* we only report the number of failures since last call */
-	sec->auth_failures = 0;
 
 	/* the following two are not resettable */
 	msg.secmod_client_entries = sec_mod_client_db_elems(sec);
 	msg.secmod_tlsdb_entries = sec->tls_db.entries;
 
-	ret = send_msg(sec, sec->cmd_fd, CMD_SECM_STATS, &msg,
-		       (pack_size_func)secm_stats_msg__get_packed_size,
-		       (pack_func)secm_stats_msg__pack);
+	ret = sec_mod_send_msg(sec, sec->cmd_fd, CMD_SECM_STATS, &msg,
+			       (pack_size_func)secm_stats_msg__get_packed_size,
+			       (pack_func)secm_stats_msg__pack);
 	if (ret < 0) {
 		seclog(sec, LOG_ERR, "error in sending statistics to main");
 		return;
 	}
+	/* The queue now owns this delta. Retain failures when enqueueing fails
+	 * so the next maintenance report catches up after IPC backpressure.
+	 * No backend callback can add failures during this synchronous call. */
+	sec->auth_failures = 0;
 }
 
 static void reload_server(sec_mod_st *sec)
@@ -718,27 +721,60 @@ static void reload_server(sec_mod_st *sec)
 	need_reload = 0;
 }
 
-static void check_other_work(sec_mod_st *sec)
+/* Release IPC and all backend contexts after loop callbacks unwind. */
+void sec_mod_shutdown(sec_mod_st *sec)
 {
 	vhost_cfg_st *vhost = NULL;
 
-	if (need_exit) {
-		unsigned int i;
-
-		list_for_each(sec->vconfig, vhost, list)
-		{
-			for (i = 0; i < vhost->key_size; i++) {
-				gnutls_privkey_deinit(vhost->key[i]);
-				vhost->key[i] = NULL;
-			}
-			vhost->key_size = 0;
+	/* Cancel worker operations before destroying their client entries. */
+	sec_mod_connections_close(sec);
+	sec_mod_client_db_deinit(sec);
+	sec->client_db = NULL;
+	list_for_each_off(sec->vconfig, vhost, offsetof(vhost_cfg_st, list))
+	{
+		/* Release authentication contexts after their sessions, so their
+		 * background transport watchers cannot run during teardown. */
+		for (unsigned int i = 0; i < vhost->static_config.auth_methods;
+		     i++) {
+			const auth_mod_st *module =
+				vhost->static_config.auth[i].amod;
+			void *ctx = vhost->static_config.auth[i].auth_ctx;
+			if (ctx && module && module->vhost_deinit)
+				module->vhost_deinit(ctx);
+			vhost->static_config.auth[i].auth_ctx = NULL;
 		}
+		for (unsigned int i = 0; i < vhost->key_size; i++) {
+			gnutls_privkey_deinit(vhost->key[i]);
+			vhost->key[i] = NULL;
+		}
+		vhost->key_size = 0;
+	}
 
-		sec_mod_client_db_deinit(sec);
-		tls_cache_deinit(&sec->tls_db);
-		talloc_free(sec->config_pool);
-		talloc_free(sec->sec_mod_pool);
-		exit(EXIT_SUCCESS);
+	/* The client database no longer holds any accounting contexts. */
+	list_for_each_off(sec->vconfig, vhost, offsetof(vhost_cfg_st, list))
+	{
+		const acct_mod_st *module = vhost->static_config.acct.amod;
+		void *ctx = vhost->static_config.acct.acct_ctx;
+		if (ctx && module && module->vhost_deinit)
+			module->vhost_deinit(ctx);
+		vhost->static_config.acct.acct_ctx = NULL;
+	}
+	tls_cache_deinit(&sec->tls_db);
+	ev_loop_destroy(sec->loop);
+	sec->loop = NULL;
+	talloc_free(sec->config_pool);
+	talloc_free(sec->sec_mod_pool);
+	exit(EXIT_SUCCESS);
+}
+
+static void check_other_work(sec_mod_st *sec)
+{
+	if (need_exit) {
+		/* Teardown and the bounded accounting drain run after this loop
+		 * unwinds, so no IPC callback retains a soon-to-be-freed entry. */
+		sec->shutdown_requested = true;
+		ev_break(sec->loop, EVBREAK_ALL);
+		return;
 	}
 
 	if (need_reload) {
@@ -757,102 +793,25 @@ static void check_other_work(sec_mod_st *sec)
 	}
 }
 
-static int serve_request_main(sec_mod_st *sec, int fd, uint8_t *buffer,
-			      unsigned int buffer_size)
+int sec_mod_dispatch(sec_mod_st *sec, int fd, pid_t pid, bool from_main,
+		     uint8_t cmd, uint8_t *buffer, size_t size)
 {
-	int ret, e;
-	uint8_t cmd;
-	size_t length;
-	void *pool = buffer;
-
-	/* read request */
-	ret = recv_msg_headers(fd, &cmd, MAIN_SEC_MOD_TIMEOUT);
-	if (ret < 0) {
-		seclog(sec, LOG_ERR, "error receiving msg head from main");
-		ret = ERR_BAD_COMMAND;
-		goto leave;
+	if (from_main) {
+		if (cmd <= MIN_SECM_CMD || cmd >= MAX_SECM_CMD)
+			return ERR_BAD_COMMAND;
+		return process_packet_from_main(buffer, fd, sec, cmd, buffer,
+						size);
 	}
-
-	length = ret;
-
-	seclog(sec, LOG_DEBUG, "received request %s", cmd_request_to_str(cmd));
-	if (cmd <= MIN_SECM_CMD || cmd >= MAX_SECM_CMD) {
-		seclog(sec, LOG_ERR,
-		       "received invalid message from main of %u bytes (cmd: %u)",
-		       (unsigned int)length, (unsigned int)cmd);
-		return ERR_BAD_COMMAND;
-	}
-
-	if (length > buffer_size) {
-		seclog(sec, LOG_ERR, "received too big message (%d)",
-		       (int)length);
-		ret = ERR_BAD_COMMAND;
-		goto leave;
-	}
-
-	/* read the body */
-	ret = force_read_timeout(fd, buffer, length, MAIN_SEC_MOD_TIMEOUT);
-	if (ret < 0) {
-		e = errno;
-		seclog(sec, LOG_ERR,
-		       "error receiving msg body of cmd %u with length %u: %s",
-		       cmd, (unsigned int)length, strerror(e));
-		ret = ERR_BAD_COMMAND;
-		goto leave;
-	}
-
-	ret = process_packet_from_main(pool, fd, sec, cmd, buffer, ret);
-	if (ret < 0) {
-		seclog(sec, LOG_ERR,
-		       "error processing data for '%s' command (%d)",
-		       cmd_request_to_str(cmd), ret);
-	}
-
-leave:
-	return ret;
+	return process_worker_packet(buffer, fd, pid, sec, cmd, buffer, size);
 }
 
-static int serve_request_worker(sec_mod_st *sec, int cfd, pid_t pid,
-				uint8_t *buffer, unsigned int buffer_size)
+void sec_mod_signal(sec_mod_st *sec, int signo)
 {
-	int ret, e;
-	uint8_t cmd;
-	size_t length;
-	void *pool = buffer;
-
-	/* read request */
-	ret = recv_msg_headers(cfd, &cmd, MAX_WAIT_SECS);
-	if (ret < 0) {
-		seclog(sec, LOG_DEBUG, "error receiving msg head from worker");
-		goto leave;
-	}
-
-	length = ret;
-
-	if (length > buffer_size) {
-		seclog(sec, LOG_INFO, "too big message (%d)", (int)length);
-		ret = -1;
-		goto leave;
-	}
-
-	/* read the body */
-	ret = force_read_timeout(cfd, buffer, length, MAX_WAIT_SECS);
-	if (ret < 0) {
-		e = errno;
-		seclog(sec, LOG_INFO, "error receiving msg body: %s",
-		       strerror(e));
-		ret = -1;
-		goto leave;
-	}
-
-	ret = process_worker_packet(pool, cfd, pid, sec, cmd, buffer, ret);
-	if (ret < 0) {
-		seclog(sec, LOG_DEBUG, "error processing '%s' command (%d)",
-		       cmd_request_to_str(cmd), ret);
-	}
-
-leave:
-	return ret;
+	if (signo == SIGALRM)
+		need_maintenance = 1;
+	else
+		need_exit = 1;
+	check_other_work(sec);
 }
 
 #define CHECK_LOOP_ERR(x)                                            \
@@ -1012,29 +971,17 @@ void sec_mod_server(void *main_pool, void *config_pool,
 		    unsigned int sec_mod_instance_index)
 {
 	struct sockaddr_un sa;
-	socklen_t sa_len;
-	int cfd, ret, e, n;
-	unsigned int buffer_size;
-	uid_t uid;
-	uint8_t *buffer;
+	int ret, e;
 	int sd;
 	sec_mod_st *sec = NULL;
 	void *sec_mod_pool;
 	vhost_cfg_st *vhost = NULL;
-	fd_set rd_set;
-	pid_t pid;
-#ifdef HAVE_PSELECT
-	struct timespec ts;
-#else
-	struct timeval ts;
-#endif
-	sigset_t emptyset, blockset;
+	sigset_t blockset;
 
 #ifdef DEBUG_LEAKS
 	talloc_enable_leak_report_full();
 #endif
 	sigemptyset(&blockset);
-	sigemptyset(&emptyset);
 	sigaddset(&blockset, SIGALRM);
 	sigaddset(&blockset, SIGTERM);
 	sigaddset(&blockset, SIGINT);
@@ -1134,108 +1081,5 @@ void sec_mod_server(void *main_pool, void *config_pool,
 	alarm(maintenance_time(sec));
 	seclog(sec, LOG_INFO, "sec-mod initialized (socket: %s)", SOCKET_FILE);
 
-	for (;;) {
-		check_other_work(sec);
-
-		FD_ZERO(&rd_set);
-		n = 0;
-
-		FD_SET(cmd_fd, &rd_set);
-		n = MAX(n, cmd_fd);
-
-		FD_SET(cmd_fd_sync, &rd_set);
-		n = MAX(n, cmd_fd_sync);
-
-		FD_SET(sd, &rd_set);
-		n = MAX(n, sd);
-
-#ifdef HAVE_PSELECT
-		ts.tv_nsec = 0;
-		ts.tv_sec = 120;
-		ret = pselect(n + 1, &rd_set, NULL, NULL, &ts, &emptyset);
-#else
-		ts.tv_usec = 0;
-		ts.tv_sec = 120;
-		sigprocmask(SIG_UNBLOCK, &blockset, NULL);
-		ret = select(n + 1, &rd_set, NULL, NULL, &ts);
-		sigprocmask(SIG_BLOCK, &blockset, NULL);
-#endif
-		if (ret == 0 || (ret == -1 && errno == EINTR))
-			continue;
-
-		if (ret < 0) {
-			e = errno;
-			seclog(sec, LOG_ERR, "Error in pselect(): %s",
-			       strerror(e));
-			exit(EXIT_FAILURE);
-		}
-
-		/* we do a new allocation, to also use it as pool for the
-		 * parsers to use */
-		buffer_size = MAX_MSG_SIZE;
-		buffer = talloc_size(sec, buffer_size);
-		if (buffer == NULL) {
-			seclog(sec, LOG_ERR, "error in memory allocation");
-			exit(EXIT_FAILURE);
-		}
-
-		/* we use two fds for communication with main. The synchronous is for
-		 * ping-pong communication where each request is answered immediately. The
-		 * async is for messages sent back and forth in no particular order */
-		if (FD_ISSET(cmd_fd_sync, &rd_set)) {
-			ret = serve_request_main(sec, cmd_fd_sync, buffer,
-						 buffer_size);
-			if (ret < 0 && ret == ERR_BAD_COMMAND) {
-				seclog(sec, LOG_ERR,
-				       "error processing sync command from main");
-				exit(EXIT_FAILURE);
-			}
-		}
-
-		if (FD_ISSET(cmd_fd, &rd_set)) {
-			ret = serve_request_main(sec, cmd_fd, buffer,
-						 buffer_size);
-			if (ret < 0 && ret == ERR_BAD_COMMAND) {
-				seclog(sec, LOG_ERR,
-				       "error processing async command from main");
-				exit(EXIT_FAILURE);
-			}
-		}
-
-		if (FD_ISSET(sd, &rd_set)) {
-			sa_len = sizeof(sa);
-			cfd = accept(sd, (struct sockaddr *)&sa, &sa_len);
-			if (cfd == -1) {
-				e = errno;
-				if (e != EINTR) {
-					seclog(sec, LOG_DEBUG,
-					       "sec-mod error accepting connection: %s",
-					       strerror(e));
-					goto cont;
-				}
-			}
-			set_cloexec_flag(cfd, 1);
-
-			/* do not allow unauthorized processes to issue commands
-			 */
-			ret = check_upeer_id("sec-mod",
-					     GETSCONFIG(sec)->log_level, cfd,
-					     GETSCONFIG(sec)->uid,
-					     GETSCONFIG(sec)->gid, &uid, &pid);
-			if (ret < 0) {
-				seclog(sec, LOG_INFO,
-				       "rejected unauthorized connection");
-			} else {
-				memset(buffer, 0, buffer_size);
-				serve_request_worker(sec, cfd, pid, buffer,
-						     buffer_size);
-			}
-			close(cfd);
-		}
-cont:
-		talloc_free(buffer);
-#ifdef DEBUG_LEAKS
-		talloc_report_full(sec, stderr);
-#endif
-	}
+	sec_mod_run(sec, sd);
 }

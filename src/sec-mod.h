@@ -30,9 +30,22 @@
 
 #include "vhost.h"
 #include "log.h"
+#include <ev.h>
+
+typedef struct sec_mod_conn_st sec_mod_conn_st;
 
 #define SESSION_STR "(session: %.6s)"
 #define MAX_GROUPS 512
+
+/* Pause reads per main channel after a burst of 64 undelivered frames.
+ * A slow reader can otherwise accumulate replies indefinitely. The limit
+ * counts frames, not sessions, and does not preallocate their payloads. */
+#define SECMOD_REPLY_HIGH_WATER 64
+
+/* Reserve space for one full RADIUS identifier window of deferred opens.
+ * The budget is shared across vhosts in this process. At capacity refuse
+ * new reservations but keep reading cancellations and other commands. */
+#define SECMOD_MAX_PENDING_OPENS 256
 
 /*
  * The key which authenticates the values handed to clients in a browser
@@ -52,9 +65,14 @@ typedef struct sec_mod_st {
 	struct htable *client_db;
 	int cmd_fd;
 	int cmd_fd_sync;
+	struct ev_loop *loop;
+	struct list_head connections;
+	/* Signal handling requests shutdown; teardown runs after callbacks unwind. */
+	bool shutdown_requested;
 
 	tls_sess_db_st tls_db;
-	uint64_t auth_failures; /* auth failures since the last update (SECM_CLI_STATS) we sent to main */
+	/* Failures since the last queued CMD_SECM_STATS or statistics reset. */
+	uint64_t auth_failures;
 	uint32_t max_auth_time; /* the maximum time spent in (successful) authentication */
 	uint32_t avg_auth_time; /* the average time spent in (successful) authentication */
 	uint32_t total_authentications; /* successful authentications: to calculate the average above */
@@ -112,6 +130,7 @@ typedef struct client_entry_st {
 	uint8_t sid[SID_SIZE];
 
 	void *auth_ctx; /* the context of authentication */
+	sec_mod_conn_st *pending_auth;
 	unsigned int session_is_open; /* whether open_session was done */
 	unsigned int in_use; /* counter of users of this structure */
 	unsigned int tls_auth_ok;
@@ -186,6 +205,22 @@ int terminate_session_by_sid(sec_mod_st *sec, const char *safe_id,
 			     size_t safe_id_len);
 void sec_auth_user_deinit(sec_mod_st *sec, client_entry_st *e,
 			  bool server_shutdown);
+
+int sec_mod_send_msg(sec_mod_st *sec, int fd, uint8_t cmd, const void *msg,
+		     pack_size_func get_size, pack_func pack);
+bool sec_mod_open_reserve(sec_mod_st *sec);
+void sec_mod_open_release(sec_mod_st *sec);
+sec_mod_conn_st *sec_mod_pending_begin(sec_mod_st *sec, int fd, double timeout,
+				       void (*cancel)(void *), void *data);
+void sec_mod_pending_complete(sec_mod_conn_st *conn);
+bool sec_mod_pending_alive(sec_mod_conn_st *conn);
+void sec_mod_pending_cancel(sec_mod_conn_st *conn);
+void sec_mod_run(sec_mod_st *sec, int fd);
+void sec_mod_shutdown(sec_mod_st *sec);
+void sec_mod_connections_close(sec_mod_st *sec);
+void sec_mod_signal(sec_mod_st *sec, int signo);
+int sec_mod_dispatch(sec_mod_st *sec, int fd, pid_t pid, bool from_main,
+		     uint8_t cmd, uint8_t *buffer, size_t size);
 
 void sec_mod_server(void *main_pool, void *config_pool,
 		    struct list_head *vconfig, const char *socket_file,

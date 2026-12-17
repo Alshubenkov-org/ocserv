@@ -106,9 +106,9 @@ static void sec_mod_add_score_to_ip(sec_mod_st *sec, client_entry_st *e,
 		return;
 	}
 
-	ret = send_msg(lpool, sec->cmd_fd, CMD_SECM_BAN_IP, &msg,
-		       (pack_size_func)ban_ip_msg__get_packed_size,
-		       (pack_func)ban_ip_msg__pack);
+	ret = sec_mod_send_msg(sec, sec->cmd_fd, CMD_SECM_BAN_IP, &msg,
+			       (pack_size_func)ban_ip_msg__get_packed_size,
+			       (pack_func)ban_ip_msg__pack);
 	if (ret < 0) {
 		err = errno;
 		seclog(sec, LOG_WARNING, "error in sending BAN IP message: %s",
@@ -168,8 +168,8 @@ static int send_sec_auth_reply(int cfd, sec_mod_st *sec, client_entry_st *entry,
 		msg.dtls_session_id.data = entry->dtls_session_id;
 		msg.dtls_session_id.len = sizeof(entry->dtls_session_id);
 
-		ret = send_msg(
-			entry, cfd, CMD_SEC_AUTH_REPLY, &msg,
+		ret = sec_mod_send_msg(
+			sec, cfd, CMD_SEC_AUTH_REPLY, &msg,
 			(pack_size_func)sec_auth_reply_msg__get_packed_size,
 			(pack_func)sec_auth_reply_msg__pack);
 	} else {
@@ -177,8 +177,8 @@ static int send_sec_auth_reply(int cfd, sec_mod_st *sec, client_entry_st *entry,
 
 		msg.reply = AUTH__REP__FAILED;
 
-		ret = send_msg(
-			entry, cfd, CMD_SEC_AUTH_REPLY, &msg,
+		ret = sec_mod_send_msg(
+			sec, cfd, CMD_SEC_AUTH_REPLY, &msg,
 			(pack_size_func)sec_auth_reply_msg__get_packed_size,
 			(pack_func)sec_auth_reply_msg__pack);
 	}
@@ -212,9 +212,10 @@ static int send_sec_auth_reply_msg(int cfd, sec_mod_st *sec, client_entry_st *e)
 	msg.sid.data = e->sid;
 	msg.sid.len = sizeof(e->sid);
 
-	ret = send_msg(e, cfd, CMD_SEC_AUTH_REPLY, &msg,
-		       (pack_size_func)sec_auth_reply_msg__get_packed_size,
-		       (pack_func)sec_auth_reply_msg__pack);
+	ret = sec_mod_send_msg(
+		sec, cfd, CMD_SEC_AUTH_REPLY, &msg,
+		(pack_size_func)sec_auth_reply_msg__get_packed_size,
+		(pack_func)sec_auth_reply_msg__pack);
 	if (ret < 0) {
 		seclog(sec, LOG_ERR, "send_auth_reply_msg error");
 	}
@@ -439,6 +440,8 @@ static int handle_sec_auth_res(int cfd, sec_mod_st *sec, client_entry_st *e,
 	} else {
 		e->status = PS_AUTH_FAILED;
 
+		/* Score the final failure once, including backend timeouts.
+		 * Transport retries belong to the same authentication attempt. */
 		sec_mod_add_score_to_ip(
 			sec, e, e->acct_info.remote_ip,
 			e->vhost->config->ban_points_wrong_password);
@@ -480,9 +483,10 @@ static int send_failed_session_open_reply(sec_mod_st *sec, int fd)
 		return ERR_BAD_COMMAND;
 	}
 
-	ret = send_msg(lpool, fd, CMD_SECM_SESSION_REPLY, &rep,
-		       (pack_size_func)secm_session_reply_msg__get_packed_size,
-		       (pack_func)secm_session_reply_msg__pack);
+	ret = sec_mod_send_msg(
+		sec, fd, CMD_SECM_SESSION_REPLY, &rep,
+		(pack_size_func)secm_session_reply_msg__get_packed_size,
+		(pack_func)secm_session_reply_msg__pack);
 	if (ret < 0) {
 		seclog(sec, LOG_WARNING, "error in sending session reply");
 		ret = ERR_BAD_COMMAND; /* we desynced */
@@ -607,9 +611,10 @@ int handle_secm_session_open_cmd(sec_mod_st *sec, int fd,
 		}
 	}
 
-	ret = send_msg(lpool, fd, CMD_SECM_SESSION_REPLY, &rep,
-		       (pack_size_func)secm_session_reply_msg__get_packed_size,
-		       (pack_func)secm_session_reply_msg__pack);
+	ret = sec_mod_send_msg(
+		sec, fd, CMD_SECM_SESSION_REPLY, &rep,
+		(pack_size_func)secm_session_reply_msg__get_packed_size,
+		(pack_func)secm_session_reply_msg__pack);
 	if (ret < 0) {
 		seclog(sec, LOG_ERR, "error in sending session reply");
 		return ERR_BAD_COMMAND; /* we desync */
@@ -646,9 +651,10 @@ int handle_secm_session_close_cmd(sec_mod_st *sec, int fd,
 	if (e == NULL) {
 		seclog(sec, LOG_INFO,
 		       "session close but with non-existing SID");
-		return send_msg(sec, fd, CMD_SECM_CLI_STATS, &rep,
-				(pack_size_func)cli_stats_msg__get_packed_size,
-				(pack_func)cli_stats_msg__pack);
+		return sec_mod_send_msg(
+			sec, fd, CMD_SECM_CLI_STATS, &rep,
+			(pack_size_func)cli_stats_msg__get_packed_size,
+			(pack_func)cli_stats_msg__pack);
 	}
 
 	if (e->status < PS_AUTH_COMPLETED) {
@@ -656,9 +662,10 @@ int handle_secm_session_close_cmd(sec_mod_st *sec, int fd,
 		       "session close received in unauthenticated client %s " SESSION_STR
 		       "!",
 		       e->acct_info.username, e->acct_info.safe_id);
-		return send_msg(e, fd, CMD_SECM_CLI_STATS, &rep,
-				(pack_size_func)cli_stats_msg__get_packed_size,
-				(pack_func)cli_stats_msg__pack);
+		return sec_mod_send_msg(
+			sec, fd, CMD_SECM_CLI_STATS, &rep,
+			(pack_size_func)cli_stats_msg__get_packed_size,
+			(pack_func)cli_stats_msg__pack);
 	}
 
 	/* Acct-Session-Time is the wall-clock lifetime of the logical session
@@ -683,9 +690,9 @@ int handle_secm_session_close_cmd(sec_mod_st *sec, int fd,
 	rep.has_discon_reason = 1;
 	rep.discon_reason = e->discon_reason;
 
-	ret = send_msg(e, fd, CMD_SECM_CLI_STATS, &rep,
-		       (pack_size_func)cli_stats_msg__get_packed_size,
-		       (pack_func)cli_stats_msg__pack);
+	ret = sec_mod_send_msg(sec, fd, CMD_SECM_CLI_STATS, &rep,
+			       (pack_size_func)cli_stats_msg__get_packed_size,
+			       (pack_func)cli_stats_msg__pack);
 	if (ret < 0) {
 		seclog(sec, LOG_ERR, "error in sending session stats");
 		return ERR_BAD_COMMAND;
@@ -785,6 +792,83 @@ int handle_sec_auth_stats_cmd(sec_mod_st *sec, const CliStatsMsg *req,
 	return 0;
 }
 
+typedef struct pending_auth_st {
+	sec_mod_st *sec;
+	client_entry_st *entry;
+	sec_mod_conn_st *conn;
+	int fd;
+	auth_async_st backend;
+} pending_auth_st;
+
+static void cancel_auth(void *data)
+{
+	pending_auth_st *op = data;
+	client_entry_st *e = op->entry;
+
+	/* The entry can be removed by maintenance as well as by worker EOF.
+	 * Stop backend callbacks while its auth context is still alive. */
+	e->module->auth_cancel(e->auth_ctx);
+	e->pending_auth = NULL;
+	e->status = PS_AUTH_FAILED;
+	talloc_free(op);
+}
+
+static void complete_auth(void *data, int result)
+{
+	pending_auth_st *op = data;
+	sec_mod_conn_st *conn = op->conn;
+
+	if (!sec_mod_pending_alive(conn)) {
+		sec_mod_pending_cancel(conn);
+		return;
+	}
+
+	op->entry->pending_auth = NULL;
+	handle_sec_auth_res(op->fd, op->sec, op->entry, result);
+	talloc_free(op);
+	/* Packing the reply above copies its fields, so both the backend
+	 * operation and the entry's pending reference can now be released. */
+	sec_mod_pending_complete(conn);
+}
+
+static int start_async_auth(int cfd, sec_mod_st *sec, client_entry_st *e,
+			    const char *password)
+{
+	pending_auth_st *op;
+	double timeout = 0.;
+	int ret;
+
+	if (e->vhost->config->auth_timeout != 0) {
+		timeout = e->vhost->config->auth_timeout -
+			  difftime(time(NULL), e->created);
+		if (timeout <= 0.)
+			return handle_sec_auth_res(cfd, sec, e,
+						   ERR_AUTH_UNAVAILABLE);
+	}
+	if (e->module->auth_cancel == NULL)
+		return handle_sec_auth_res(cfd, sec, e, ERR_AUTH_UNAVAILABLE);
+	op = talloc_zero(sec, pending_auth_st);
+	if (op == NULL)
+		return handle_sec_auth_res(cfd, sec, e, ERR_AUTH_UNAVAILABLE);
+	op->sec = sec;
+	op->entry = e;
+	op->fd = cfd;
+	op->backend.loop = sec->loop;
+	op->backend.complete = complete_auth;
+	op->backend.data = op;
+	op->conn = sec_mod_pending_begin(sec, cfd, timeout, cancel_auth, op);
+	if (op->conn == NULL) {
+		talloc_free(op);
+		return handle_sec_auth_res(cfd, sec, e, ERR_AUTH_UNAVAILABLE);
+	}
+	e->pending_auth = op->conn;
+	ret = e->module->auth_pass_async(e->auth_ctx, password,
+					 strlen(password), &op->backend);
+	if (ret != ERR_AUTH_PENDING)
+		complete_auth(op, ret);
+	return ERR_AUTH_PENDING;
+}
+
 int handle_sec_auth_cont(int cfd, sec_mod_st *sec, const SecAuthContMsg *req)
 {
 	client_entry_st *e;
@@ -802,6 +886,8 @@ int handle_sec_auth_cont(int cfd, sec_mod_st *sec, const SecAuthContMsg *req)
 		seclog(sec, LOG_ERR, "auth cont but with non-existing sid!");
 		return -1;
 	}
+	if (e->pending_auth != NULL)
+		return -1;
 
 	if (e->status != PS_AUTH_INIT && e->status != PS_AUTH_CONT) {
 		seclog(sec, LOG_ERR,
@@ -831,6 +917,8 @@ int handle_sec_auth_cont(int cfd, sec_mod_st *sec, const SecAuthContMsg *req)
 	}
 
 	e->status = PS_AUTH_CONT;
+	if (e->module->auth_pass_async != NULL)
+		return start_async_auth(cfd, sec, e, req->password);
 
 	ret = e->module->auth_pass(e->auth_ctx, req->password,
 				   strlen(req->password));
@@ -924,8 +1012,8 @@ int handle_sec_oidc_start(int cfd, sec_mod_st *sec, const SecOidcStartMsg *req)
 		rep.state = state;
 	}
 
-	ret = send_msg(
-		lpool, cfd, CMD_SEC_OIDC_START_REPLY, &rep,
+	ret = sec_mod_send_msg(
+		sec, cfd, CMD_SEC_OIDC_START_REPLY, &rep,
 		(pack_size_func)sec_oidc_start_reply_msg__get_packed_size,
 		(pack_func)sec_oidc_start_reply_msg__pack);
 	if (ret < 0)
@@ -933,6 +1021,19 @@ int handle_sec_oidc_start(int cfd, sec_mod_st *sec, const SecOidcStartMsg *req)
 
 	talloc_free(lpool);
 	return ret;
+}
+
+/* Adapt protobuf's typed functions to the IPC writer's callback contract
+ * without calling through incompatible function pointer types. */
+static size_t sso_reply_size(const void *reply)
+{
+	return sec_oidc_finish_reply_msg__get_packed_size(reply);
+}
+
+/* Write into the IPC queue's buffer before freeing the local reply pool. */
+static size_t sso_reply_pack(const void *reply, uint8_t *out)
+{
+	return sec_oidc_finish_reply_msg__pack(reply, out);
 }
 
 int handle_sec_oidc_finish(int cfd, sec_mod_st *sec,
@@ -962,10 +1063,8 @@ int handle_sec_oidc_finish(int cfd, sec_mod_st *sec,
 		rep.sso_token = sso_token;
 	}
 
-	ret = send_msg(
-		lpool, cfd, CMD_SEC_OIDC_FINISH_REPLY, &rep,
-		(pack_size_func)sec_oidc_finish_reply_msg__get_packed_size,
-		(pack_func)sec_oidc_finish_reply_msg__pack);
+	ret = sec_mod_send_msg(sec, cfd, CMD_SEC_OIDC_FINISH_REPLY, &rep,
+			       sso_reply_size, sso_reply_pack);
 	if (ret < 0)
 		seclog(sec, LOG_ERR, "could not send oidc finish reply");
 
@@ -1160,6 +1259,8 @@ void sec_auth_user_deinit(sec_mod_st *sec, client_entry_st *e,
 			  bool server_shutdown)
 {
 	vhost_cfg_st *vhost;
+
+	sec_mod_pending_cancel(e->pending_auth);
 
 	vhost = e->vhost;
 
