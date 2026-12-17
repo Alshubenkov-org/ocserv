@@ -90,6 +90,16 @@ if maxmind_dep.found() and python3.found()
     env: test_env, workdir: test_workdir, timeout: 30)
 endif
 
+# Verify that the initialized backend retains site dictionary additions.
+if radcli_dep.found()
+  radius_async_connect = executable('radius-async-connect',
+    ['radius-async-connect.c', '../src/auth/radius.c', '../src/auth/common.c', '../src/radius-async.c'],
+    dependencies: test_base_deps + [gnutls_dep, libev_dep, radcli_dep, radcli2_dep],
+    include_directories: test_inc,
+  )
+  test_env.set('RADIUS_ASYNC_CONNECT', radius_async_connect.full_path())
+endif
+
 # config-inherit: exercises vhost config inheritance (#705).
 # Textually includes config.c and its dependencies so that the static
 # parse_cfg_file() is accessible from the test.  Requires gnutls (for
@@ -97,7 +107,8 @@ endif
 # (for ini_parse).
 config_inherit_exe = executable('config-inherit', 'config-inherit.c',
   c_args: ['-DOCSERV_WORKER_PROCESS'],
-  dependencies: test_base_deps + [gnutls_dep, inih_dep, ipc_dep, pcl_dep],
+  dependencies: test_base_deps + [gnutls_dep, inih_dep, ipc_dep, pcl_dep,
+                                radcli_dep, radcli2_dep],
   include_directories: test_inc,
 )
 test('config-inherit', config_inherit_exe,
@@ -444,6 +455,16 @@ if get_option('root-tests')
   endif
 
   if radcli_dep.found()
+    # A silent primary must not prevent login or accounting on the backup.
+    test('radius-failover', find_program('radius'),
+      args: ['--failover'], env: test_env, timeout: 90,
+      workdir: test_workdir, depends: [raddb_chmod_stamp])
+    # A normal FreeRADIUS receiver reports the decoded Start and Stop.
+    foreach mode : ['extra', 'stop']
+      test('radius-dictionary-' + mode, find_program('radius'),
+        args: ['--dictionary', mode], env: test_env, timeout: 90,
+        workdir: test_workdir, depends: [raddb_chmod_stamp, radius_async_connect])
+    endforeach
     foreach s : ['radius', 'radius-group', 'radius-multi-group',
                  'radius-multi-group-comma', 'radius-otp', 'radius-config',
                  'radius-ipv6-prefix', 'radius-reconnect-acct']

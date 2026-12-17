@@ -181,6 +181,7 @@ auth_sources = files(
   'auth/pam.c',
   'auth/plain.c',
   'auth/radius.c',
+  'radius-async.c',
   'auth-unix.c',
 )
 
@@ -211,7 +212,7 @@ if pam_dep.found()
   core_deps += pam_dep
 endif
 if radcli_dep.found()
-  core_deps += radcli_dep
+  core_deps += [radcli_dep, radcli2_dep]
 endif
 if gssapi_dep.found()
   core_deps += [gssapi_dep, tasn1_dep]

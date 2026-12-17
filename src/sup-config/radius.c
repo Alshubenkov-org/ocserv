@@ -41,11 +41,14 @@
 static int get_sup_config(ReloadableConfig *cfg, client_entry_st *entry,
 			  SecmSessionReplyMsg *msg, void *pool)
 {
-	struct radius_st *pctx = entry->auth_ctx;
+	const struct radius_st *auth = entry->auth_ctx;
+	const struct radius_attrs_st *pctx;
 	unsigned int dns = 0, i;
 
-	if (pctx == NULL)
+	/* Only a fully validated Access-Accept supplies session settings. */
+	if ((auth == NULL) || (auth->accepted == NULL))
 		return 0;
+	pctx = auth->accepted;
 
 	msg->config->interim_update_secs = pctx->interim_interval_secs;
 	if (msg->config->interim_update_secs > 0)

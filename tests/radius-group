@@ -29,6 +29,7 @@ PATH=${PATH}:/usr/sbin
 IP=$(command -v ip)
 OUTFILE=traffic.$$.tmp
 RADIUSLOG=radius-group.$$.log
+SERVERLOG=radius-group-server.$$.log
 RADIUSD=$(command -v radiusd)
 
 if test -z "${RADIUSD}";then
@@ -64,6 +65,8 @@ function finish {
   rm -f ${OUTFILE} 2>&1
   test -f "${RADIUSLOG}" && cat "${RADIUSLOG}"
   rm -f "${RADIUSLOG}"
+  test -f "${SERVERLOG}" && cat "${SERVERLOG}"
+  rm -f "${SERVERLOG}"
 }
 trap finish EXIT
 
@@ -83,20 +86,40 @@ ${CMDNS2} ${RADIUSD} -d ${RADDB_DIR}/ -s -xx -l ${RADIUSLOG} &
 RADIUSPID=$!
 
 update_config radius-group.config
-if test "$VERBOSE" = 1;then
-DEBUG="-d 3"
-fi
-
-${CMDNS2} ${SERV} -p ${PIDFILE} -f -c ${CONFIG} ${DEBUG} & PID=$!
+# Observe only ocserv's debug log. FreeRADIUS logs the raw reply itself.
+${CMDNS2} ${SERV} -p ${PIDFILE} -f -c ${CONFIG} -d 3 >"${SERVERLOG}" 2>&1 & PID=$!
 
 wait_file_contents "${RADIUSLOG}" "Ready to process requests" 30
 wait_ns_port t ${PORT}
+
+# A rejected reply must not announce groups encountered before Service-Type.
+if echo test-service | ${CMDNS1} ${OPENCONNECT} "${ADDRESS}:${PORT}" \
+    --authgroup group2 -u test-service --non-inter --passwd-on-stdin \
+    --servercert=pin-sha256:xp3scfzy3rOQsv9NcOve/8YVVv+pHr4qNCXEXrNl5s8= \
+    --cookieonly >/dev/null; then
+	echo "FAIL: a non-Framed service was accepted"
+	exit 1
+fi
+if ! grep -Fq "unsupported Service-Type 1 for user 'test-service'" "${SERVERLOG}"; then
+	echo "FAIL: the reply did not reach Service-Type validation"
+	exit 1
+fi
+if grep -Fq "discarded-group" "${SERVERLOG}"; then
+	echo "FAIL: ocserv logged a group from a rejected reply"
+	exit 1
+fi
 
 echo " * Tests the radius group functionality"
 USERNAME=test-class
 ( echo "${USERNAME}" | ${CMDNS1} ${OPENCONNECT} ${ADDRESS}:${PORT} --authgroup group2 -u ${USERNAME} --servercert=pin-sha256:xp3scfzy3rOQsv9NcOve/8YVVv+pHr4qNCXEXrNl5s8= -s ${srcdir}/scripts/vpnc-script --pid-file=${CLIPID} --passwd-on-stdin -b )
 if test $? != 0;then
 	echo "Could not connect to server"
+	exit 1
+fi
+
+# The positive check also ensures debug messages are actually captured.
+if ! grep -Fq "radius-auth: found group group2" "${SERVERLOG}"; then
+	echo "FAIL: missing group2 in the accepted reply log"
 	exit 1
 fi
 

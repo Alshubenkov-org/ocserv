@@ -27,23 +27,16 @@
 #ifdef HAVE_RADIUS
 
 #include <radcli/radcli.h>
+#include <radcli/radcli2.h>
 
-struct radius_vhost_ctx {
-	rc_handle *rh;
-	char nas_identifier[64];
-	char group_separator[2]; /* separator used in OU= Class attributes */
-};
+#include "radius-async.h"
 
-struct radius_st {
-	char username[MAX_USERNAME_SIZE * 2];
-	char user_agent[MAX_AGENT_NAME];
-	char sid[SAFE_ID_SIZE]; /* session id, sent as Acct-Session-Id */
-
+/* Keep all Access-Accept settings under one owner so a late invalid
+ * Service-Type can discard the entire reply before a password retry. */
+struct radius_attrs_st {
 	char *groupnames[MAX_GROUPS];
 	unsigned int groupnames_size;
 
-	char remote_ip[MAX_IP_STR];
-	char our_ip[MAX_IP_STR];
 	unsigned int interim_interval_secs;
 	unsigned int session_timeout_secs;
 
@@ -64,6 +57,16 @@ struct radius_st {
 
 	char **routes;
 	unsigned int routes_size;
+};
+
+struct radius_st {
+	char username[MAX_USERNAME_SIZE * 2];
+	char user_agent[MAX_AGENT_NAME];
+	char sid[SAFE_ID_SIZE]; /* session id, sent as Acct-Session-Id */
+
+	char remote_ip[MAX_IP_STR];
+	char our_ip[MAX_IP_STR];
+	struct radius_attrs_st *accepted;
 
 	char pass_msg[PW_MAX_MSG_SIZE];
 	unsigned int retries;

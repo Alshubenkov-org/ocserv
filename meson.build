@@ -111,8 +111,20 @@ endif
 
 # RADIUS: radcli
 radcli_dep = dependency('', required: false)
+radcli2_dep = dependency('', required: false)
 if not opt_radius.disabled()
-  radcli_dep = dependency('radcli', version: '>= 1.2.5', required: opt_radius)
+  radcli_dep = dependency('radcli', version: '>= 2.0.4', required: opt_radius)
+  if radcli_dep.found()
+    radcli2_dep = dependency('radcli2', version: '>= 2.0.4', required: true)
+    if not cc.links('''
+      #include <radcli/radcli2.h>
+      int main(void) {
+        return radcli_request_set_timeout(NULL, 3000, 0) + RADCLI_REQUEST_SENDONLY_NONBLOCK;
+      }
+    ''', dependencies: radcli2_dep, name: 'radcli nonblocking and per-request timeout API')
+      error('RADIUS requires radcli >= 2.0.4 for NAS defaults and explicit zero Gigawords.')
+    endif
+  endif
 endif
 
 # Detect freeradius module directory (for test radiusd.conf generation)
@@ -345,6 +357,9 @@ cdata.set('HAVE_MAXMIND',                     maxmind_dep.found())
 cdata.set('HAVE_ORIG_READLINE',               have_orig_readline)
 cdata.set('HAVE_PAM',                         pam_dep.found())
 cdata.set('HAVE_RADIUS',                      radcli_dep.found())
+# NAS address selection still uses radcli.h for the transport, server
+# list and source address. radcli resolves shared secrets internally.
+cdata.set('RADCLI_SUPPRESS_LEGACY_WARNING',    radcli_dep.found())
 cdata.set('LINUX_NAMESPACES',                 get_option('namespaces').enabled())
 cdata.set('NETTLE_OLD_BASE64_API',            old_base64)
 cdata.set('PROC_FS_SUPPORTED',                proc_fs)
