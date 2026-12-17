@@ -4,7 +4,8 @@ To enforce isolation between clients and with the authenticating process,
 ocserv consists of 3 components; the main process, the security module and
 the worker processes. The following sections describe the purpose and tasks
 assigned to each component, and the last section describes the communication
-protocol between them.
+protocol between them. A virtual host that uses ACME adds a fourth,
+short-lived component, the `ocserv-acme` program.
 
 For normative, testable requirements derived from this design and from the
 current implementation, see [`doc/requirements/`](requirements/README.md).
@@ -138,6 +139,111 @@ device and the client. The tasks handled are:
    establishes a DTLS channel over that.
 
  * Bridge the tun device with the TLS and DTLS channels.
+
+
+## The ACME helper (ocserv-acme)
+
+A virtual host that sets `acme-url` has its first `server-cert` obtained
+and renewed from an ACME certificate authority (RFC 8555). The name is
+validated with the tls-alpn-01 challenge (RFC 8737), which the workers
+answer on the server's own TCP port, so no other port or web server is
+involved.
+
+Everything that is specific to ACME is in a separate program,
+`ocserv-acme`. Main starts it, tells it what to do in one message and
+waits for it to end. Main neither reads what the certificate authority
+returns nor writes any file for it, and needs neither the HTTP nor the
+JSON library for it. A run of `ocserv-acme` handles one vhost and consists
+of two processes:
+
+ * The installer is the process main starts, and it keeps the privileges
+   of main. It never opens a network connection. It:
+
+   * receives the ACME settings of the vhost from main (`ACME_STARTUP`);
+
+   * reads the vhost's `server-cert` and ends at once unless a certificate
+     is due: the present one is self-signed, lacks a name of
+     `acme-requested-domain`, or is in the last third of its lifetime;
+
+   * creates `acme-state-dir` when it is missing, and reads or creates the
+     ACME account key in it;
+
+   * starts the client (below) and serves the only two requests it can
+     make: to put in place or remove a tls-alpn-01 challenge certificate,
+     and to install the issued certificate chain;
+
+   * removes any challenge certificate once the client has ended, and
+     reports the outcome to main with its exit status.
+
+ * The client is forked by the installer and is the only process that
+   talks to the certificate authority. Before it does, it changes to
+   `run-as-user` and `run-as-group`, gives up the ability to create
+   processes and to be traced and, with `isolate-workers`, confines its
+   system calls as a worker does. It is given the account key and the
+   public key of the present certificate, never `server-key`: the
+   signatures on the certificate request and on the challenge certificate
+   are made by the security module over its signing socket, the way a
+   worker's TLS handshake is signed. A `server-key` kept in PKCS #11 or a
+   TPM therefore works unchanged.
+
+The installer treats the client as untrusted, since the client parses the
+answers of a remote server. A challenge certificate is stored only if it
+is a single certificate for a name of `acme-requested-domain`, has the
+public key of the present certificate and carries the acmeIdentifier
+extension. An issued chain is installed only if it loads the way the
+server loads `server-cert`, has that same public key and names every
+`acme-requested-domain`. The files are owned by the user ocserv was
+started as, so neither the client nor a worker, which share
+`run-as-user`, can alter them.
+
+`server-cert` has to be a file for this: the chain is written to a
+temporary file in the same directory, with the mode and owner of the file
+it replaces, and moved over it, following a symbolic link to its target.
+`acme-url` together with a `server-cert` that is a PKCS #11 or TPM URL is
+refused when the configuration is checked.
+
+The remaining tasks of the other processes are:
+
+ * Main runs `ocserv-acme` for each vhost with `acme-url` at start and
+   every 15 minutes, one at a time, and kills a run that exceeds its time
+   limit. When a run reports a new certificate main reloads its
+   configuration, as on SIGHUP, so that new workers use it. When a run
+   fails, the next one for that vhost is delayed (one hour, doubled up to
+   a day).
+
+ * A worker loads a pending challenge certificate together with the
+   server's certificates when it starts. Only then it offers the ALPN
+   protocol `acme-tls/1`; a handshake that selects it is answered with
+   the challenge certificate and closed, and carries no HTTP request.
+
+```mermaid
+sequenceDiagram
+    participant m as main
+    participant i as acme installer
+    participant c as acme client
+    participant sm as sec-mod
+    participant ca as ACME server
+    participant w as worker
+
+    m->>i: fork + exec, ACME_STARTUP
+    Note over i: certificate due?<br>read or create the account key
+    i->>c: fork (account key, public key)
+    Note over c: drop privileges, confine
+    c->>ca: account, order, authorization
+    c->>sm: sign the challenge certificate
+    c->>i: ACME_CHALLENGE (certificate)
+    Note over i: verify, store in acme-state-dir
+    c->>ca: challenge is ready
+    ca->>w: TLS handshake, ALPN acme-tls/1
+    w->>ca: challenge certificate
+    c->>i: ACME_CHALLENGE (remove)
+    c->>sm: sign the certificate request
+    c->>ca: finalize, download
+    c->>i: ACME_CERT (chain)
+    Note over i: verify, replace server-cert
+    i->>m: exit status
+    Note over m: reload the configuration
+```
 
 
 ## IPC Communication
