@@ -706,9 +706,8 @@ authentication attempt. `vctx->group_separator` is set from
 `config->group_separator` or defaults to `";"` (REQ-AUTH-AUTH-022).
 Server selection and redundancy MUST remain radcli responsibilities. ocserv
 MUST NOT reject a configuration solely because it lists multiple servers.
-With radcli 2.0.4, asynchronous authentication uses only the first
-configured server. Ordinary accounting still uses failover on timeout.
-Shutdown follows REQ-AUTH-ACCT-009.
+With radcli 2.0.4, asynchronous authentication and accounting each use
+only the first entry in the selected server list.
 **Strength:** MUST
 **Status:** DERIVED
 **Source:** `radius_context_new()` in src/radius-async.c and
@@ -720,9 +719,6 @@ fail initialization. Verify a site attribute and a successful login
 with a compatible dictionary extension. At the accounting
 peer verify receipt of Stop for the admitted session when the external file
 omits Acct-Terminate-Cause (`radius-dictionary-extra`, `radius-dictionary-stop`).
-With an unresponsive first accounting server,
-verify a login and one matching Start and Stop at the live server
-(`radius-failover`).
 **Links:** REQ-AUTH-AUTH-022
 
 ### REQ-AUTH-AUTH-024 — Usernames without `@` get `default_realm` appended (if configured in the radcli config)
@@ -781,7 +777,8 @@ attributes are present with expected values, that a configured
 present and equals the session id reported in the matching Accounting-Request.
 With PROXY v2, route authentication and accounting to different UDP peers.
 Without `nas-ip`, check that Access, Start, Interim-Update and Stop carry
-only the configured identifier or, if unset, the system hostname.
+only the configured identifier or, if unset, the system hostname
+(`radius-nas-proxy`, `radius-nas-proxy-unset`).
 Repeat with explicit IPv4 and IPv6 NAS settings and with only one option
 per backend. Each configured value must take precedence independently,
 without losing the other attribute or adding duplicates.
@@ -1384,6 +1381,9 @@ request is answered. An independent Access-Accept MUST yield a cookie;
 the held request MUST yield no cookie before its own Access-Accept.
 Configuration with `-Dradius=enabled` MUST accept radcli 2.0.4 and MUST
 reject the 2.0.3 release without NAS defaults or explicit zero Gigawords.
+With two Accounting Starts outstanding, send malformed peer datagrams before
+and after one valid response. Verify that the answered Start completes once
+and the other remains pending until its own response (`radius-acct-async`).
 **Links:** REQ-AUTH-AUTH-027, REQ-GEN-TEST-001
 
 ### REQ-AUTH-AUTH-045 — Cancelling a pending authentication prevents late completion
@@ -1551,17 +1551,19 @@ attributes, open a session and confirm the Start Accounting-Request contains
 assigned an IPv4 address) `Framed-IP-Address`. Confirm a Stop request
 additionally contains `Acct-Input-Octets`/`Acct-Output-Octets` and
 `Acct-Input-Gigawords`/`Acct-Output-Gigawords` (the latter present and `0`
-for a session under 4 GiB).
+for a session under 4 GiB). In `radius-async-counters`, verify both
+directions in Interim-Update and Stop at 0, 2^32 − 1, 2^32 and 2^64 − 1 octets.
+Each low word and each Gigawords attribute must occur exactly once.
 **Links:** REQ-AUTH-ACCT-001, REQ-AUTH-AUTH-022, REQ-AUTH-ACCT-003,
 REQ-AUTH-ACCT-004
 
 ### REQ-AUTH-ACCT-003 — Accounting-Request lifecycle: Start/Interim-Update/Stop map to session open/periodic-stats/close
 
-**Requirement:** `radius_acct_funcs.open_session` MUST send a
+**Requirement:** The RADIUS accounting open operation MUST attempt to send a
 `PW_STATUS_START` Accounting-Request when sec-mod first opens the session
 (`e->session_is_open == 0` on `SECM_SESSION_OPEN`, gated so a roaming
 re-open does not re-send Start), including `Connect-Info` (the client's
-User-Agent) if non-empty. `radius_acct_funcs.session_stats` MUST send a
+User-Agent) if non-empty. The accounting stats operation MUST attempt a
 `PW_STATUS_ALIVE` (Interim-Update) Accounting-Request whenever sec-mod
 receives `CMD_SEC_CLI_STATS` from the worker; the worker sends this
 periodically based on `ws->user_config->interim_update_secs`
@@ -1569,15 +1571,16 @@ periodically based on `ws->user_config->interim_update_secs`
 `stats-report-time` (`src/main-sec-mod-cmd.c:373-376`) unless a RADIUS
 `Acct-Interim-Interval` was received during authentication AND
 `groupconfig=true` is set (REQ-AUTH-AUTH-026(g)).
-`radius_acct_funcs.close_session` MUST send a `PW_STATUS_STOP`
-Accounting-Request on `CMD_SECM_SESSION_CLOSE`, with
+The accounting close operation MUST attempt a `PW_STATUS_STOP`
+Accounting-Request when the logical session is permanently closed, with
 `Acct-Terminate-Cause` set from `e->discon_reason`:
 `REASON_USER_DISCONNECT`→`User-Request`,
 `REASON_SERVER_DISCONNECT`→`Admin-Reset`,
 `REASON_IDLE_TIMEOUT`→`Idle-Timeout`,
 `REASON_SESSION_TIMEOUT`→`Session-Timeout`,
 `REASON_DPD_TIMEOUT`→`Lost-Carrier`, `REASON_ERROR`→`User-Error`, and any
-other/unset reason→`Lost-Service`.
+other/unset reason→`Lost-Service`. All RADIUS operations follow ACCT-010 through
+ACCT-013, including skipped busy Interims and immediate capacity failures.
 **Strength:** MUST
 **Status:** DERIVED
 **Source:** src/acct/radius.c:178-375 (`radius_acct_session_stats`,
@@ -1689,27 +1692,137 @@ previous segment's `User-Request`. Allow the current worker to report
 **Links:** REQ-AUTH-ACCT-003, REQ-AUTH-ACCT-007, REQ-AUTH-ACCT-009,
 REQ-IPC-032
 
-### REQ-AUTH-ACCT-009 — sec-mod shutdown sends one non-blocking RADIUS Stop per open session to the first configured server
+### REQ-AUTH-ACCT-009 — Shutdown attempts final Stops within one bounded interval
 
-**Requirement:** When sec-mod terminates, it MUST close every open accounting
-session through the shutdown-specific path. Each close MUST issue exactly one
-`PW_STATUS_STOP` Accounting-Request to the first configured server
-(`acctserver` for UDP, otherwise `authserver`) without waiting for a reply
-or retrying. It MUST NOT call the blocking `radcli_aaa()` path or send
-the same Stop to later configured servers.
-**Strength:** MUST
-**Status:** DERIVED
-**Source:** src/sec-mod-db.c (`sec_mod_client_db_deinit`),
-src/acct/radius.c (`acct_send`, `radius_acct_close_session`)
-**Acceptance:** positive, local (`tests/radius`, root/full stack) — configure
-two accounting-server entries that reach the same local RADIUS receiver,
-retain one disconnected session, leave another active, and terminate ocserv;
-confirm the receiver observes exactly one new Stop for each logical session
-and ocserv exits without waiting for an Accounting-Response. Negative, CI —
-repeat with an unavailable RADIUS server; confirm shutdown does not wait for
-`radius_timeout` or execute retry processing.
+**Requirement:** On shutdown sec-mod MUST cancel outstanding authentication
+and non-final accounting operations, stop accepting new operations, and attempt
+one Accounting Stop per open session using the same nonblocking radcli path
+as normal operation. No new Interim-Update or accounting retransmission may
+be emitted during shutdown. Stops MUST own their final snapshots until a
+response, failure, cancellation, or the single three-second shutdown deadline.
+The deadline is shared across all vhosts/sessions in the sec-mod instance,
+not restarted for each request. Shutdown MUST finish early when no Stops remain.
+Each newly submitted shutdown request MUST use the remaining deadline in milliseconds and zero
+RADIUS retries, independently of the configured timeout (in seconds) and retries.
+An expired deadline MUST prevent submission rather than fall back to defaults.
+Requests MUST be cancelled and watchers stopped before contexts are destroyed.
+Server selection remains radcli policy; no persistence or extra queue is added.
+**Strength:** MUST / MUST NOT
+**Status:** REVIEW
+**Source:** issue #648; contributor shutdown design, 2026-11-05;
+`src/sec-mod.c`, `src/acct/radius.c`
+**Acceptance:** positive and negative, local — for UDP/TCP/TLS/DTLS verify
+final counters and early completion with an answering peer. With a silent
+peer, configured retries and a delayed connection, verify bounded shutdown,
+at most one Stop per admitted exchange, no Interim, and no late callbacks.
+Also close a session immediately before shutdown, while its first Stop is
+still queued for the transport, and verify that the peer receives it once
+(`radius-stop-before-shutdown`). Withhold a normal Stop response and verify
+zero repeats. With a two-second timeout the Stop must still be pending
+after one second and expire after two. Cross shutdown after a Stop
+reaches the wire and acknowledge
+the original request after its normal timeout (`radius-stop-oneshot`).
 **Links:** REQ-AUTH-ACCT-002, REQ-AUTH-ACCT-003, REQ-AUTH-ACCT-007,
-REQ-AUTH-ACCT-008
+REQ-AUTH-ACCT-008, REQ-AUTH-ACCT-013
+
+## ACCT — asynchronous RADIUS accounting
+
+### REQ-AUTH-ACCT-010 — RADIUS accounting does not block sec-mod or main
+
+**Requirement:** UDP/TCP/TLS/DTLS Accounting Start, Interim-Update and Stop MUST use
+radcli's asynchronous transport. A delayed Start MUST NOT block main's
+accept loop or another worker's authentication. Session admission MUST
+wait for a successful Accounting-Response; timeout or submission failure
+MUST deny admission. Concurrent session-open replies MUST be correlated
+by a main-generated request identifier, never by arrival order or PID.
+**Strength:** MUST / MUST NOT
+**Status:** REVIEW
+**Source:** issue #648; stage 2 design; `src/main-sec-mod-cmd.c`
+(`session_open`), `src/sec-mod-auth.c`, `src/acct/radius.c`
+**Acceptance:** negative and positive, local — hold Accounting Start for
+one client and authenticate another client in the same server. The latter
+MUST complete before the held Accounting-Response. Exercise independently
+completed Starts and a Start timeout; only successful Starts permit admission.
+**Links:** REQ-AUTH-ACCT-003, REQ-AUTH-AUTH-044
+
+### REQ-AUTH-ACCT-011 — Accounting operations own their data and preserve session order
+
+**Requirement:** Accounting operations MUST copy their session information
+and counters before the originating client entry can be freed. No Interim
+may precede successful Start. At most one network exchange per logical
+accounting session may be outstanding. If an Interim is still outstanding,
+a new Interim MAY be skipped; Stop MUST cancel its retries before sending
+the final snapshot. Reconnecting under the same live cookie MUST reuse the
+accounting session without another Start. Reload MUST preserve in-flight
+operations without references to the replaced configuration allocation.
+A reconnect arriving while Start is pending MUST reuse that exchange and
+transfer admission to the newest request as specified by REQ-IPC-025.
+**Strength:** MUST / MUST NOT / MAY
+**Status:** REVIEW
+**Source:** stage 2 design; `src/sec-mod-db.c`, `src/acct/radius.c`
+**Acceptance:** local — hold an Interim, request Stop, free the originating
+session data, and verify final counters and Acct-Session-Id at the receiver.
+Verify no Interim retransmission after Stop and no duplicate Start on reconnect.
+**Links:** REQ-AUTH-ACCT-002, REQ-AUTH-ACCT-003, REQ-AUTH-ACCT-007
+
+### REQ-AUTH-ACCT-012 — Cancelled admission and shutdown release outstanding accounting
+
+**Requirement:** Worker removal or the session-open deadline MUST cancel
+the matching pending admission. Cancellation of a superseded request MUST NOT
+cancel the newer request that took over the same Start (REQ-IPC-025).
+A late successful reply MUST NOT admit another worker or
+leave an extra session reference. Cancelling an outstanding Start that may
+already have reached RADIUS MUST attempt a compensating Stop. If Start has
+succeeded and a successful session-open reply crosses cancellation, main
+MUST release that reference under the normal cookie and accounting lifetime
+rules (REQ-IPC-025). Shutdown MUST cancel existing
+retries before sending the final best-effort Stops described by ACCT-009;
+it MUST obey the common shutdown deadline and MUST NOT persist operations on disk.
+**Strength:** MUST / MUST NOT
+**Status:** REVIEW
+**Source:** stage 2 design; issue #648; upstream shutdown contract
+**Acceptance:** negative and positive, local — remove a worker with Start
+pending, deliver its late response, and verify cancellation and a compensating
+Stop. Shutdown with outstanding Interim/Stop exchanges and a silent receiver
+MUST finish without waiting for the configured RADIUS timeout.
+**Links:** REQ-AUTH-ACCT-009, REQ-AUTH-ACCT-010, REQ-AUTH-ACCT-011
+
+### REQ-AUTH-ACCT-014 — Delayed accounting admission revalidates authentication
+
+**Requirement:** Before granting a session reference after an asynchronous
+Accounting Start response, sec-mod MUST verify that the entry remains
+authenticated and its cookie has not expired. An expired or revoked entry
+MUST be denied and its sent Start balanced with Stop, without refreshing
+the cookie or admitting the worker.
+**Strength:** MUST / MUST NOT
+**Status:** REVIEW
+**Source:** `src/sec-mod-auth.c` (`handle_secm_session_open_cmd`,
+`complete_acct_open`)
+**Acceptance:** negative, local (`tests/radius-async`) — start admission
+before cookie expiry, hold Accounting-Response until after expiry, then
+release it. Verify admission fails and Stop is sent. The ordinary timely
+Start response in the same test MUST still admit its session.
+**Links:** REQ-AUTH-ACCT-010, REQ-AUTH-ACCT-012
+
+### REQ-AUTH-ACCT-013 — Accounting capacity is bounded without a waiting queue
+
+**Requirement:** Each RADIUS accounting context MUST have at most 256 outstanding
+network requests, independently of authentication capacity. No additional
+waiting queue is permitted. If submission has no free slot, Start MUST fail
+admission; Interim and Stop MUST be dropped and the failure logged with the
+event type and session identifier. A dropped Stop MUST NOT be retained for
+later submission. A successfully submitted Stop MUST retain its own data for
+one response interval. All Stops MUST use zero retransmissions, including
+ordinary disconnects. A pending Stop MUST keep its original request and
+Identifier across shutdown and inherit the shared deadline (ACCT-009).
+**Strength:** MUST / MUST NOT
+**Status:** REVIEW
+**Source:** agreed stage 2 overload policy; `src/acct/radius.c`
+**Acceptance:** local — occupy all 256 slots with unanswered requests. Attempt
+a new Start, Interim and Stop; verify immediate failure/drop and no new
+datagram. Free a slot and verify the dropped Stop is not later submitted,
+while a newly requested Start succeeds.
+**Links:** REQ-AUTH-ACCT-010, REQ-AUTH-ACCT-011, REQ-AUTH-ACCT-012
 
 ## ACCT — PAM accounting (`acct = pam`)
 

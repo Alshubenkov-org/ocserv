@@ -541,6 +541,8 @@ void clear_lists(main_server_st *s)
 	if (main_loop) {
 		ev_io_stop(main_loop, &ctl_watcher);
 		for (i = 0; i < s->sec_mod_instance_count; i++) {
+			/* Drop inherited commands before the worker starts, or main exits. */
+			main_secmod_output_clear(&s->sec_mod_instances[i]);
 			ev_io_stop(main_loop,
 				   &sec_mod_watchers[i].sec_mod_watcher);
 			ev_child_stop(main_loop,

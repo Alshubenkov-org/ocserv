@@ -192,8 +192,8 @@ static int accept_user(main_server_st *s, struct proc_st *proc,
  * @cmd: the command received
  * @result: the auth result
  */
-static int handle_cookie_auth_res(main_server_st *s, struct proc_st *proc,
-				  unsigned int cmd, int result)
+int handle_cookie_auth_res(main_server_st *s, struct proc_st *proc,
+			   unsigned int cmd, int result)
 {
 	int ret;
 
@@ -470,6 +470,11 @@ int handle_worker_commands(main_server_st *s, struct proc_st *proc)
 
 		auth_cookie_request_msg__free_unpacked(auth_cookie_req, &pa);
 
+		if (result == ERR_AUTH_PENDING) {
+			/* The correlated sec-mod reply will finish admission. Accept
+			 * this command through the common successful-dispatch exit. */
+			break;
+		}
 		ret = handle_cookie_auth_res(s, proc, cmd, result);
 		if (ret < 0) {
 			goto cleanup;

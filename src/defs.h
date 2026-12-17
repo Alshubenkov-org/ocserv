@@ -94,7 +94,7 @@ typedef enum {
 
 	/* from main to sec-mod and vice versa */
 	MIN_SECM_CMD = 239,
-	CMD_SECM_SESSION_OPEN, /* sync: reply is CMD_SECM_SESSION_REPLY */
+	CMD_SECM_SESSION_OPEN, /* async: correlated CMD_SECM_SESSION_REPLY */
 	CMD_SECM_SESSION_CLOSE, /* sync: reply is CMD_SECM_CLI_STATS */
 	CMD_SECM_SESSION_REPLY,
 	CMD_SECM_BAN_IP,

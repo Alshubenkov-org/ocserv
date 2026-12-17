@@ -131,6 +131,8 @@ typedef struct client_entry_st {
 
 	void *auth_ctx; /* the context of authentication */
 	sec_mod_conn_st *pending_auth;
+	struct pending_acct_st *pending_acct;
+	void *acct_session;
 	unsigned int session_is_open; /* whether open_session was done */
 	unsigned int in_use; /* counter of users of this structure */
 	unsigned int tls_auth_ok;

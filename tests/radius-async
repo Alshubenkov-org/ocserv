@@ -4,19 +4,26 @@
 srcdir=${srcdir:-.}
 SERV=${SERV:-../src/ocserv}
 NO_NEED_ROOT=1
-# Ban enforcement needs a non-local client.
-if test "${1:-}" = --timeout-ban; then
+# Admission needs real TUN ioctls. Ban enforcement needs a non-local client.
+if test "${1:-}" = --nas || test "${1:-}" = --pending-open || test "${1:-}" = --timeout-ban; then
     NO_NEED_ROOT=
 fi
 PIDFILE=radius-async.$$.pid
 RADIUSCLIENT_DIR="$(pwd)/radius-async.$$.tmp"
 SERVERLOG=radius-async.$$.log
 OCCTL_SOCKET=radius-async.$$.socket
+HAPID=
 
 finish() {
+	# Stop the optional proxy before cleaning up the test configuration.
+	if test -n "$HAPID"; then
+		kill "$HAPID" 2>/dev/null
+		wait "$HAPID" 2>/dev/null
+	fi
 	cleanup_client_server
 	test -n "${SOCKDIR}" && rm -rf "${SOCKDIR}"
 	rm -rf "${RADIUSCLIENT_DIR}"
+	test -n "${CONFIG_PER_USER_DIR}" && rm -rf "${CONFIG_PER_USER_DIR}"
 	if test "${RESULT:-1}" != 0; then
 		cat "${SERVERLOG}" 2>/dev/null
 	fi
@@ -26,15 +33,28 @@ finish() {
 trap finish EXIT
 . "${srcdir}/common.sh"
 require_oc_client
-# Only the ban test needs separate client and server namespaces.
+# Python coordinates the standard command with delayed RADIUS replies.
+export -f oc_client
+export srcdir SOCKDIR
 if test -z "$NO_NEED_ROOT"; then
+    # Only the admission tests create tunnels.
+    test "$1" = --timeout-ban || test -c /dev/net/tun || { echo 'SKIP: /dev/net/tun is unavailable'; RESULT=77; exit 77; }
     . "${srcdir}/random-net.sh"
+    . "${srcdir}/random-net2.sh"
     . "${srcdir}/ns.sh"
+    # Both source addresses belong to the isolated server namespace.
+    export ROAM_ADDRESS="$ADDRESS2"
     RAW_OPENCONNECT="${OPENCONNECT}"
 else
     . "${srcdir}/random-vpnnet.sh"
 fi
 mkdir -p "${RADIUSCLIENT_DIR}" || exit 1
+update_config_dir radius-async-users
+# A session reply uses the same configuration contract as before the move
+# to the asynchronous main channel, including replies larger than 16 KiB.
+awk '{for (i=0; i<1200; i++) print}' "${CONFIG_PER_USER_DIR}/challenge" \
+	> "${CONFIG_PER_USER_DIR}/challenge.large" || exit 1
+mv "${CONFIG_PER_USER_DIR}/challenge.large" "${CONFIG_PER_USER_DIR}/challenge"
 
 eval "${GETPORT}"
 RADIUS_PORT=${PORT}
@@ -47,6 +67,10 @@ if test "${2:-}" = realm; then
 fi
 update_config radius-async-servers.config
 mv "${CONFIG}" "${RADIUSCLIENT_DIR}/servers"
+# Preserve the peer's fixture so the test can restore it after a failed login.
+if test "${1:-}" = --secret && test "${2:-}" = restore; then
+    mv "${RADIUSCLIENT_DIR}/servers" "${RADIUSCLIENT_DIR}/servers.saved" || exit 1
+fi
 # Native fixtures use private sockets and never need an ocserv process.
 case "${1:-}" in
     --limit)
@@ -56,9 +80,83 @@ case "${1:-}" in
             "${RADIUSCLIENT_DIR}/radius.conf" "${ADDRESS}" "${RADIUS_PORT}"
         RESULT=$?
         exit "$RESULT" ;;
+    --acct|--oneshot|--counters)
+        # Distinguish the configured Stop timeout from its one-second minimum.
+        interval=1
+        if test "$1" = --oneshot; then interval=2; fi
+        sed -i "s/^radius_timeout .*/radius_timeout $interval/" "${RADIUSCLIENT_DIR}/radius.conf" || exit 1
+        args=()
+        if test "$1" != --acct; then args+=("$1"); fi
+        LD_PRELOAD=libsocket_wrapper.so python3 "${srcdir}/radius_peer.py" udp \
+            "${RADIUS_ACCT_ASYNC}" "${RADIUSCLIENT_DIR}/radius.conf" \
+            "${ADDRESS}" "${RADIUS_PORT}" "${args[@]}"
+        RESULT=$?
+        exit "$RESULT" ;;
+    --tcp|--builtin)
+        # TCP setup must progress with an external or built-in dictionary.
+        if test "$1" = --builtin; then
+            sed -i '/^dictionary[[:space:]]/d' "${RADIUSCLIENT_DIR}/radius.conf" || exit 1
+        fi
+        echo 'serv-type tcp' >> "${RADIUSCLIENT_DIR}/radius.conf" || exit 1
+        LD_PRELOAD=libsocket_wrapper.so "${RADIUS_ASYNC_CONNECT}" \
+            "${RADIUSCLIENT_DIR}/radius.conf" "${ADDRESS}" "${RADIUS_PORT}"
+        RESULT=$?
+        exit "$RESULT" ;;
 esac
+# Exercise shutdown while radcli still owns a queued regular Stop.
+if test "${1:-}" = --close-first; then
+    echo 'serv-type tcp' >> "${RADIUSCLIENT_DIR}/radius.conf" || exit 1
+    LD_PRELOAD=libsocket_wrapper.so "${RADIUS_ASYNC_CONNECT}" \
+        "${RADIUSCLIENT_DIR}/radius.conf" "${ADDRESS}" "${RADIUS_PORT}" --close-first
+    RESULT=$?
+    exit "${RESULT}"
+fi
 eval "${GETPORT}"
 update_config radius-async.config
+# Give the backends independent NAS options. Request an
+# Interim-Update while the admitted tunnel is still carrying the session.
+if test "${1:-}" = --nas; then
+    auth_conf="${RADIUSCLIENT_DIR}/radius.conf"
+    acct_conf="${RADIUSCLIENT_DIR}/acct.conf"
+    cp "$auth_conf" "$acct_conf" || exit 1
+    sed -i '/^acct =/s|/radius.conf]|/acct.conf]|' "${CONFIG}" || exit 1
+    echo 'stats-report-time = 2' >> "${CONFIG}" || exit 1
+
+    # Leave the application identifier unset for the radcli-only and
+    # completely unconfigured proxy cases.
+    case "$2" in
+        nas-partial|nas-proxy-unset) ;;
+        *) sed -i '/^auth =/s/]/,nas-identifier=ocserv-auth]/' "${CONFIG}" || exit 1 ;;
+    esac
+    case "$2" in
+        nas-configured|nas-proxy-configured)
+            # radcli's identifier must override ocserv's without duplication.
+            printf '%s\n' 'nas-ip 192.0.2.37' 'nas-identifier radcli-auth' >> "$auth_conf" || exit 1
+            printf '%s\n' 'nas-ip 2001:db8::37' 'nas-identifier radcli-acct' >> "$acct_conf" || exit 1 ;;
+        nas-partial)
+            # Each backend has just one of the two radcli options.
+            echo 'nas-identifier radcli-auth' >> "$auth_conf" || exit 1
+            echo 'nas-ip 192.0.2.37' >> "$acct_conf" || exit 1 ;;
+        nas-mixed|nas-proxy-mixed)
+            # Combine radcli's address with ocserv's authentication identifier.
+            echo 'nas-ip 192.0.2.37' >> "$auth_conf" || exit 1
+            echo 'nas-identifier radcli-acct' >> "$acct_conf" || exit 1 ;;
+    esac
+    # Exercise the same precedence rules without a session-local address.
+    case "$2" in
+        nas-proxy|nas-proxy-*)
+            # Give the bind address, route and PROXY destination distinct
+            # values so the peer can detect any inferred NAS address.
+            command -v haproxy >/dev/null || { echo 'SKIP: HAProxy is unavailable'; RESULT=77; exit 77; }
+            sed -i 's/^bindaddr .*/bindaddr 127.0.0.3/' "$auth_conf" || exit 1
+            # Keep authserver on the veth address in both configurations.
+            # Only the accounting route selects the loopback source.
+            export TEST_ACCT_PEER=127.0.0.7
+            sed -i "s/^acctserver .*/acctserver $TEST_ACCT_PEER:$RADIUS_PORT/" "$acct_conf" || exit 1
+            echo "$TEST_ACCT_PEER testing123" >> "${RADIUSCLIENT_DIR}/servers" || exit 1
+            echo 'listen-proxy-proto = true' >> "${CONFIG}" || exit 1 ;;
+    esac
+fi
 # Both score and statistics checks observe main through its control socket.
 if test "${1:-}" = --stats || test "${1:-}" = --timeout-ban; then
     printf '\nuse-occtl = true\nocctl-socket-file = %s\nserver-stats-reset-time = 0\n' "${RADIUSCLIENT_DIR}/occtl" >> "${CONFIG}" || exit 1
@@ -69,6 +167,24 @@ if test "${1:-}" = --timeout-ban; then
     sed -i 's/^max-ban-score = .*/max-ban-score = 30/' "${CONFIG}" || exit 1
     printf '\nban-points-connection = 0\nban-points-wrong-password = 10\n' >> "${CONFIG}" || exit 1
     sed -i 's/^radius_timeout .*/radius_timeout 1/' "${RADIUSCLIENT_DIR}/radius.conf" || exit 1
+fi
+# A silent Start must expire without retransmission, so each packet can be
+# counted as a distinct Start or Stop in the replacement regression.
+if test "${1:-}" = --pending-open; then
+    sed -i -e 's/^radius_timeout .*/radius_timeout 2/' \
+        -e 's/^radius_retries .*/radius_retries 0/' "${RADIUSCLIENT_DIR}/radius.conf" || exit 1
+    # Exercise effective policy, including a per-user override in each
+    # direction. These files use the production supplemental-config reader.
+    case "${2:-}" in
+        pending-roaming-global)
+            echo 'deny-roaming = true' >> "${CONFIG}" || exit 1 ;;
+        pending-roaming-user)
+            echo 'deny-roaming = false' >> "${CONFIG}" || exit 1
+            echo 'deny-roaming = true' > "${CONFIG_PER_USER_DIR}/$2" || exit 1 ;;
+        pending-roaming-allow)
+            echo 'deny-roaming = true' >> "${CONFIG}" || exit 1
+            echo 'deny-roaming = false' > "${CONFIG_PER_USER_DIR}/$2" || exit 1 ;;
+    esac
 fi
 # Run network namespace fixtures on the server side of the veth pair.
 if test -z "$NO_NEED_ROOT"; then
@@ -88,6 +204,29 @@ if test "${1:-}" = --timeout-ban; then
     RESULT=$?
     exit "${RESULT}"
 fi
+# Run HAProxy in the same private namespace as ocserv and the UDP peer.
+# The frontend must be listening before OpenConnect starts authentication.
+case "${2:-}" in
+    nas-proxy|nas-proxy-*)
+        backend_port=$PORT
+        while test "$PORT" = "$backend_port"; do eval "${GETPORT}"; done
+        sed -e "s|@HAPORT@|$PORT|g" -e "s|@PORT@|$backend_port|g" \
+            -e "s|bind \*:$PORT|bind 127.0.0.4:$PORT|" -e "s|@ADDRESS@|$ADDRESS|g" \
+            "${srcdir}/data/haproxy-auth.cfg" > "${RADIUSCLIENT_DIR}/haproxy.cfg" || exit 1
+        ${CMDNS2} haproxy -d -f "${RADIUSCLIENT_DIR}/haproxy.cfg" >>"${SERVERLOG}" 2>&1 &
+        HAPID=$!
+        wait_ns_port t "$PORT" 10 ;;
+esac
+
+# The UDP peer, VPN client and daemon share only this private namespace.
+if test "${1:-}" = --pending-open || test "${1:-}" = --nas; then
+    ${CMDNS2} python3 "${srcdir}/radius-async.py" \
+        "${RAW_OPENCONNECT}" "${ADDRESS}" "${PORT}" "${RADIUS_PORT}" \
+        "${PID}" "${SERVERLOG}" "$2"
+    RESULT=$?
+    exit "${RESULT}"
+fi
+
 # Run the first login only after both backend contexts have been initialized.
 if test "${1:-}" = --stats; then
     LD_PRELOAD=libsocket_wrapper.so python3 "${srcdir}/radius-async.py" \
@@ -96,6 +235,14 @@ if test "${1:-}" = --stats; then
     RESULT=$?
     exit "${RESULT}"
 fi
+if test "${1:-}" = --secret; then
+    LD_PRELOAD=libsocket_wrapper.so python3 "${srcdir}/radius-async.py" \
+        "${RAW_OPENCONNECT}" "${ADDRESS}" "${PORT}" "${RADIUS_PORT}" \
+        "${PID}" "${SERVERLOG}" "secret-$2" "${RADIUSCLIENT_DIR}"
+    RESULT=$?
+    exit "${RESULT}"
+fi
+
 # IPC framing has its own fixture and does not share a daemon with logins.
 if test "${1:-}" = --ipc; then
     "${SECMOD_ASYNC_IPC}" "${OCCTL_SOCKET}".*.0
@@ -103,9 +250,9 @@ if test "${1:-}" = --ipc; then
     exit "$RESULT"
 fi
 
-# Each authentication scenario owns a fresh daemon.
+# Every scenario gets a fresh daemon and a private per-user directory.
 LD_PRELOAD=libsocket_wrapper.so python3 "${srcdir}/radius-async.py" \
     "${RAW_OPENCONNECT}" "${ADDRESS}" "${PORT}" "${RADIUS_PORT}" \
-    "${PID}" "${SERVERLOG}" "$2"
+    "${PID}" "${SERVERLOG}" "${2:-late-open}" "${CONFIG_PER_USER_DIR}"
 RESULT=$?
 exit "${RESULT}"

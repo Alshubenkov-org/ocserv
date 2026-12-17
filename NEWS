@@ -24,6 +24,17 @@
 - The client profile (user-profile) is advertised by its file name rather
   than by its path on the server. Clients store the profile under the name
   advertised, so the name they show changes.
+- RADIUS authentication and accounting now run asynchronously, so other
+  users can log in while ocserv waits for a RADIUS reply (#648). On
+  shutdown, each sec-mod process allows up to three seconds in total for
+  final Accounting Stop requests. RADIUS support now requires radcli
+  2.0.4 or later. With radcli 2.0.4, asynchronous requests use only the
+  first entry in each configured server list. RADIUS now always uses the
+  built-in radcli dictionary. Remove conflicting definitions from legacy
+  dictionaries before upgrading (see doc/README-radius.md).
+  With listen-proxy-proto enabled and no nas-ip, ocserv now sends only
+  NAS-Identifier (the configured value or the system hostname). Set
+  nas-ip for authentication and accounting if a NAS address is required.
 
 
 * Version 1.6.1 (released 2026-12-05)

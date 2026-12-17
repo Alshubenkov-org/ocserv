@@ -363,6 +363,8 @@ message sec_get_pk_msg
 message secm_session_open_msg
 {
 	required bytes sid = 1; /* cookie */
+	optional uint64 request_id = 8; /* main-generated, nonzero, async channel */
+	optional string remote_ip = 9; /* normalized by main for pending takeover */
 	optional string ipv4 = 6;
 	optional string ipv6 = 7;
 }
@@ -379,6 +381,8 @@ message secm_session_close_msg
 	optional string ipv4 = 6;
 	optional string ipv6 = 7;
 	required bool server_disconnected = 8 [default = false];
+	optional uint64 cancel_request_id = 9; /* cancel a pending open only */
+	optional bool no_reply = 10 [default = false];
 }
 
 /* SECM_STATS */
@@ -409,6 +413,7 @@ message secm_session_reply_msg
 	optional string device_platform = 13;
 	optional string device_type = 14;
 	required int64 session_start_time = 15;
+	optional uint64 request_id = 16; /* echoes session-open request_id */
 }
 
 /* internal struct */

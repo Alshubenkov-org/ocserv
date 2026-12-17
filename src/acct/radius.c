@@ -71,7 +71,7 @@ static void acct_radius_vhost_deinit(void *_vctx)
 	struct radius_vhost_ctx *vctx = _vctx;
 
 	if (vctx->rh != NULL)
-		radcli_ctx_free(vctx->rh);
+		radius_async_deinit(vctx);
 }
 
 /* The built-in dictionary pairs each octet counter with its Gigawords
@@ -113,16 +113,80 @@ static void append_acct_standard(struct radius_vhost_ctx *vctx,
 	radcli_avp_add_uint32_by_num(send, rh, PW_ACCT_AUTHENTIC, 0, PW_RADIUS);
 }
 
-/* Keep the accounting hooks synchronous during the radcli2 migration. */
-static int acct_send(struct radius_vhost_ctx *vctx,
-		     const common_acct_info_st *info, stats_st *stats,
-		     uint32_t status, unsigned int reason, bool shutdown)
+typedef struct radius_acct_vhost_st {
+	struct radius_vhost_ctx *transport;
+	struct list_head sessions;
+	bool shutting_down;
+} radius_acct_vhost_st;
+
+typedef struct radius_acct_session_st {
+	struct list_node node;
+	radius_acct_vhost_st *vhost;
+	struct ev_loop *loop;
+	radius_request_st *request;
+	common_acct_info_st info;
+	void (*complete)(void *, int);
+	void *data;
+	unsigned int status;
+	bool closing;
+	/* Only a regular Stop needs a deadline that can move at shutdown. */
+	ev_timer stop_timer;
+} radius_acct_session_st;
+
+/* A session owns its outstanding exchange. Use talloc's void-pointer
+ * callback signature, including when its implementation is instrumented. */
+static int acct_session_destroy(void *data)
 {
-	radcli_code reply_code;
+	radius_acct_session_st *session = data;
+	ev_timer_stop(session->loop, &session->stop_timer);
+	radius_async_cancel(session->request);
+	list_del(&session->node);
+	return 0;
+}
+
+static void acct_complete(void *data, int result, radcli_code code,
+			  radcli_avp_list *pairs)
+{
+	radius_acct_session_st *session = data;
+	void (*complete)(void *, int) = session->complete;
+	void *complete_data = session->data;
+	int outcome = 0;
+
+	session->request = NULL;
+	session->complete = NULL;
+	session->data = NULL;
+	radcli_avp_list_free(pairs);
+	/* Only an Accounting-Response acknowledges this request. */
+	if ((result != RADCLI_OK) ||
+	    (code != RADCLI_CODE_ACCOUNTING_RESPONSE)) {
+		outcome = ERR_AUTH_UNAVAILABLE;
+		oc_syslog(
+			LOG_NOTICE,
+			"radius-acct: type %u failed for session %s: status %d, code %d",
+			session->status, session->info.safe_id, result, code);
+	}
+	if (session->closing) {
+		talloc_free(session);
+		return;
+	}
+	/* Completion may close and free this session. Do not touch it again. */
+	if (complete != NULL)
+		complete(complete_data, outcome);
+}
+
+static int acct_send(radius_acct_session_st *session,
+		     const common_acct_info_st *info, stats_st *stats,
+		     uint32_t status, unsigned int reason)
+{
+	struct radius_vhost_ctx *vctx = session->vhost->transport;
 	radcli_avp_list *send = radcli_avp_list_new();
 	uint32_t cause;
-	int ret = -1;
+	int ret = ERR_AUTH_UNAVAILABLE;
 
+	/* The final snapshot must survive the client entry and its reloadable
+	 * configuration. radcli copies encoded attributes into the request. */
+	session->info = *info;
+	session->status = status;
 	if (send == NULL)
 		goto cleanup;
 	radcli_avp_add_uint32_by_num(send, vctx->rh, PW_ACCT_STATUS_TYPE, 0,
@@ -164,71 +228,189 @@ static int acct_send(struct radius_vhost_ctx *vctx,
 	/* Never emit a partial accounting event after an attribute error. */
 	if (radcli_avp_list_error(send))
 		goto cleanup;
-	/* A shutdown Stop goes to the first peer exactly once. Waiting for
-	 * failover here would delay every other session's shutdown. */
-	if (shutdown) {
-		radcli_request *stop = radcli_request_new(
-			vctx->rh, RADCLI_CODE_ACCOUNTING_REQUEST, send);
-		if (stop == NULL)
-			goto cleanup;
-		ret = radcli_request_perform(stop, RADCLI_REQUEST_SENDONLY);
-		radcli_request_free(stop);
-	} else {
-		/* Let radcli advance Acct-Delay-Time across server attempts.
-		 * Only an Accounting-Response acknowledges the exchange. */
-		ret = radcli_aaa(vctx->rh, RADCLI_CODE_ACCOUNTING_REQUEST, send,
-				 &reply_code, NULL);
-		if (ret == RADCLI_OK &&
-		    reply_code != RADCLI_CODE_ACCOUNTING_RESPONSE)
-			ret = RADCLI_ERROR;
-	}
+	ret = radius_async_submit(vctx, session, session->loop,
+				  RADCLI_CODE_ACCOUNTING_REQUEST,
+				  status == PW_STATUS_STOP, send, acct_complete,
+				  session, &session->request);
 cleanup:
 	radcli_avp_list_free(send);
-	if (ret != RADCLI_OK)
-		oc_syslog(LOG_ERR,
-			  "radius-acct: accounting request failed (%d)", ret);
+	if (ret != ERR_AUTH_PENDING)
+		oc_syslog(
+			LOG_ERR,
+			"radius-acct: cannot send type %u for session %s (no slot or transport error): %d",
+			status, info->safe_id, ret);
 	return ret;
 }
 
-/* Interim updates carry cumulative counters for this session. */
-static void radius_acct_session_stats(void *_vctx, unsigned int auth_method,
-				      const common_acct_info_st *ai,
-				      stats_st *stats)
+static void acct_async_vhost_init(void **ctx, void *pool, void *additional)
 {
-	(void)acct_send(_vctx, ai, stats, PW_STATUS_ALIVE, 0, false);
+	radius_acct_vhost_st *vhost = talloc_zero(pool, radius_acct_vhost_st);
+	if (vhost == NULL)
+		exit(EXIT_FAILURE);
+	acct_radius_vhost_init((void **)&vhost->transport, vhost, additional);
+	list_head_init(&vhost->sessions);
+	*ctx = vhost;
 }
 
-/* Keep session admission dependent on an acknowledged Start. */
-static int radius_acct_open_session(void *_vctx, unsigned int auth_method,
-				    const common_acct_info_st *ai,
-				    const void *sid, unsigned int sid_size)
+static void acct_async_vhost_deinit(void *ctx)
 {
-	if (sid_size != SID_SIZE) {
-		oc_syslog(LOG_DEBUG, "radius-auth: incorrect sid size");
-		return -1;
+	radius_acct_vhost_st *vhost = ctx;
+	radius_acct_session_st *session;
+	while ((session = list_top(&vhost->sessions, radius_acct_session_st,
+				   node)))
+		talloc_free(session);
+	acct_radius_vhost_deinit(vhost->transport);
+}
+
+static int acct_async_open(void *ctx, struct ev_loop *loop,
+			   const common_acct_info_st *info, const void *sid,
+			   unsigned int sid_size, void (*complete)(void *, int),
+			   void *data, void **out)
+{
+	radius_acct_vhost_st *vhost = ctx;
+	radius_acct_session_st *session;
+	int ret;
+	/* Once shutdown begins, no new admission may consume final Stop slots. */
+	if (vhost->shutting_down)
+		return ERR_AUTH_UNAVAILABLE;
+	if (sid_size != SID_SIZE || sid == NULL)
+		return ERR_AUTH_UNAVAILABLE;
+	session = talloc_zero(vhost, radius_acct_session_st);
+	if (session == NULL)
+		return ERR_AUTH_UNAVAILABLE;
+	session->vhost = vhost;
+	session->loop = loop;
+	session->info = *info;
+	list_add_tail(&vhost->sessions, &session->node);
+	talloc_set_destructor((void *)session, acct_session_destroy);
+	/* Keep Start pending on all transports until the server accepts it. */
+	session->complete = complete;
+	session->data = data;
+	ret = acct_send(session, info, NULL, PW_STATUS_START, 0);
+
+	if (ret != 0 && ret != ERR_AUTH_PENDING) {
+		talloc_free(session);
+		return ret;
 	}
-	return acct_send(_vctx, ai, NULL, PW_STATUS_START, 0, false);
+	*out = session;
+	return ret;
 }
 
-/* Send the last snapshot before the caller releases the session. */
-static void radius_acct_close_session(void *_vctx, unsigned int auth_method,
-				      const common_acct_info_st *ai,
-				      stats_st *stats,
-				      unsigned int discon_reason,
-				      bool server_shutdown)
+static void acct_async_stats(void *ctx, const common_acct_info_st *info,
+			     stats_st *stats)
 {
-	(void)acct_send(_vctx, ai, stats, PW_STATUS_STOP, discon_reason,
-			server_shutdown);
+	radius_acct_session_st *session = ctx;
+	/* Shutdown and pending admission cannot start another Interim, even
+	 * while the caller still owns its accounting session handle. */
+	if (session == NULL || session->vhost->shutting_down ||
+	    session->closing || session->complete != NULL)
+		return;
+	/* Do not queue periodic snapshots behind a slow response. The next
+	 * report still contains cumulative counters for the same session. */
+	if (session->request != NULL) {
+		oc_syslog(LOG_DEBUG,
+			  "radius-acct: skipping busy Interim for session %s",
+			  info->safe_id);
+		return;
+	}
+	acct_send(session, info, stats, PW_STATUS_ALIVE, 0);
+}
+
+/* Release the unanswered one-shot Stop and its Identifier. Its snapshot
+ * belongs to this session even after the client DB entry is gone. */
+static void stop_timeout(EV_P_ ev_timer *timer, int revents)
+{
+	radius_acct_session_st *session = timer->data;
+	oc_syslog(LOG_NOTICE, "radius-acct: Stop timed out for session %s",
+		  session->info.safe_id);
+	talloc_free(session);
+}
+
+static void acct_async_close(void *ctx, const common_acct_info_st *info,
+			     stats_st *stats, unsigned int reason,
+			     bool shutdown)
+{
+	radius_acct_session_st *session = ctx;
+	int ret;
+	if (session == NULL)
+		return;
+	/* A final Stop supersedes the old exchange. In particular a cancelled
+	 * Start can no longer call back into an entry that is being deleted. */
+	session->complete = NULL;
+	session->data = NULL;
+	radius_async_cancel(session->request);
+	session->request = NULL;
+	session->closing = true;
+	ret = acct_send(session, info, stats, PW_STATUS_STOP, reason);
+	if (ret != ERR_AUTH_PENDING) {
+		talloc_free(session);
+	} else if (!session->vhost->shutting_down) {
+		/* Enforce one configured response interval for a regular close.
+		 * Shutdown may move this timer without replacing the wire request. */
+		long seconds;
+
+		/* Preserve the one-second minimum if the option is unavailable. */
+		if (radcli_ctx_get_opt_int(session->vhost->transport->rh,
+					   RADCLI_OPT_RADIUS_TIMEOUT,
+					   &seconds) < 0 ||
+		    seconds < 1)
+			seconds = 1;
+		ev_now_update(session->loop);
+		ev_timer_init(&session->stop_timer, stop_timeout, seconds, 0.);
+		session->stop_timer.data = session;
+		ev_timer_start(session->loop, &session->stop_timer);
+	}
+}
+
+static void acct_async_shutdown(void *ctx, ev_tstamp deadline)
+{
+	radius_acct_vhost_st *vhost = ctx;
+	radius_acct_session_st *session, *next;
+	/* The first shutdown sets the deadline for existing Stops and those
+	 * created during client teardown. A second call cannot extend it. */
+	if (vhost->shutting_down)
+		return;
+	vhost->shutting_down = true;
+	vhost->transport->shutdown_deadline = deadline;
+	list_for_each_safe_off(&vhost->sessions, session, next,
+			       offsetof(radius_acct_session_st, node))
+	{
+		if (session->closing) {
+			/* A previous close may still be waiting for a connection.
+			 * Keep that attempt (and its Identifier) even if it already
+			 * reached the peer. Only its local deadline changes. */
+			ev_now_update(session->loop);
+			ev_timer_stop(session->loop, &session->stop_timer);
+			ev_timer_set(&session->stop_timer,
+				     MAX(0., deadline - ev_now(session->loop)),
+				     0.);
+			ev_timer_start(session->loop, &session->stop_timer);
+			continue;
+		}
+		/* Starts and Interims release their slots before DB teardown. */
+		radius_async_cancel(session->request);
+		session->request = NULL;
+	}
+}
+
+/* Pending Starts/Interims were cancelled before final Stops were submitted.
+ * Idle session handles do not keep the shutdown window open. */
+static bool acct_async_shutdown_pending(void *ctx)
+{
+	radius_acct_vhost_st *vhost = ctx;
+	return vhost->transport->inflight != 0;
 }
 
 const struct acct_mod_st radius_acct_funcs = {
 	.type = ACCT_TYPE_RADIUS,
 	.auth_types = ALL_AUTH_TYPES,
-	.vhost_init = acct_radius_vhost_init,
-	.vhost_deinit = acct_radius_vhost_deinit,
-	.open_session = radius_acct_open_session,
-	.close_session = radius_acct_close_session,
-	.session_stats = radius_acct_session_stats
+	.vhost_init = acct_async_vhost_init,
+	.vhost_deinit = acct_async_vhost_deinit,
+	.open_session_async = acct_async_open,
+	.close_session_async = acct_async_close,
+	.session_stats_async = acct_async_stats,
+	.shutdown = acct_async_shutdown,
+	.shutdown_pending = acct_async_shutdown_pending
 };
 
 #endif

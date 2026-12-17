@@ -721,19 +721,58 @@ static void reload_server(sec_mod_st *sec)
 	need_reload = 0;
 }
 
-/* Release IPC and all backend contexts after loop callbacks unwind. */
+/* Only accounting exchanges keep the drain alive. Idle transport watchdogs
+ * and retained backend session handles must not delay process termination. */
+static bool shutdown_accounting_pending(sec_mod_st *sec)
+{
+	vhost_cfg_st *vhost = NULL;
+	list_for_each_off(sec->vconfig, vhost, offsetof(vhost_cfg_st, list))
+	{
+		const acct_mod_st *module = vhost->static_config.acct.amod;
+		void *ctx = vhost->static_config.acct.acct_ctx;
+		if (ctx && module && module->shutdown_pending &&
+		    module->shutdown_pending(ctx))
+			return true;
+	}
+	return false;
+}
+
+/* Break before lower-priority transport work can extend an expired drain. */
+static void shutdown_timeout(EV_P_ ev_timer *timer, int revents)
+{
+	bool *expired = timer->data;
+	*expired = true;
+	ev_break(EV_A_ EVBREAK_ALL);
+}
+
+/* Replace normal service with bounded final accounting, then release backend
+ * contexts and process-owned storage. The normal event loop has unwound. */
 void sec_mod_shutdown(sec_mod_st *sec)
 {
 	vhost_cfg_st *vhost = NULL;
+	ev_timer timer;
+	bool expired = false;
 
-	/* Cancel worker operations before destroying their client entries. */
+	/* All vhosts use one deadline, including time spent preparing final
+	 * snapshots. Library timeouts cannot extend this independent bound. */
+	ev_now_update(sec->loop);
+	ev_tstamp deadline = ev_now(sec->loop) + 3.;
+	list_for_each_off(sec->vconfig, vhost, offsetof(vhost_cfg_st, list))
+	{
+		const acct_mod_st *module = vhost->static_config.acct.amod;
+		void *ctx = vhost->static_config.acct.acct_ctx;
+		if (ctx && module && module->shutdown)
+			module->shutdown(ctx, deadline);
+	}
+	/* Close IPC and cancel authentication before deleting entries. The
+	 * accounting backend retains copied Stop data independently of the DB. */
 	sec_mod_connections_close(sec);
 	sec_mod_client_db_deinit(sec);
 	sec->client_db = NULL;
 	list_for_each_off(sec->vconfig, vhost, offsetof(vhost_cfg_st, list))
 	{
 		/* Release authentication contexts after their sessions, so their
-		 * background transport watchers cannot run during teardown. */
+		 * background transport watchers cannot run during the Stop drain. */
 		for (unsigned int i = 0; i < vhost->static_config.auth_methods;
 		     i++) {
 			const auth_mod_st *module =
@@ -750,7 +789,21 @@ void sec_mod_shutdown(sec_mod_st *sec)
 		vhost->key_size = 0;
 	}
 
-	/* The client database no longer holds any accounting contexts. */
+	/* Wait only while final exchanges remain, with one independent timer.
+	 * No listener, IPC or maintenance watcher survives into this phase. */
+	ev_now_update(sec->loop);
+	ev_timer_init(&timer, shutdown_timeout,
+		      MAX(0., deadline - ev_now(sec->loop)), 0.);
+	timer.data = &expired;
+	ev_set_priority(&timer, EV_MAXPRI);
+	ev_timer_start(sec->loop, &timer);
+	while (!expired && ev_now(sec->loop) < deadline &&
+	       shutdown_accounting_pending(sec))
+		ev_run(sec->loop, EVRUN_ONCE);
+	ev_timer_stop(sec->loop, &timer);
+
+	/* Cancel unfinished Stops and stop transport watchers before freeing
+	 * contexts or the loop; no completion may observe a destroyed owner. */
 	list_for_each_off(sec->vconfig, vhost, offsetof(vhost_cfg_st, list))
 	{
 		const acct_mod_st *module = vhost->static_config.acct.amod;

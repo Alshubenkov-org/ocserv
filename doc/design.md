@@ -125,7 +125,7 @@ sec-mod closes IPC connections and releases the remaining session state.
 
 ### RADIUS request lifecycle
 
-The same event loop monitors RADIUS authentication sockets and deadlines. Each
+The same event loop monitors the RADIUS sockets and deadlines. Each
 virtual host has separate radcli contexts for authentication and accounting.
 The following steps apply to UDP, TCP, TLS and DTLS.
 
@@ -155,6 +155,44 @@ freeing its state. A late RADIUS response cannot complete that operation.
 On reload, pending requests on surviving contexts keep their original
 deadlines and own the data they still need.
 
+### Session admission and accounting
+
+When a worker presents a cookie, main sends `SECM_SESSION_OPEN` to sec-mod
+on the asynchronous channel. Each request has a nonzero ID unique within
+that sec-mod instance. If RADIUS Accounting Start is needed, sec-mod holds
+admission pending until the server acknowledges Start and the cookie is
+rechecked. Replies may arrive out of order. Main matches the instance and
+request ID before giving the worker its session configuration.
+
+A deferred open needs room for its eventual reply even if main stops
+reading. Each sec-mod can reserve 256 such replies across all virtual
+hosts, enough for one full RADIUS identifier space. A request that needs
+a new reservation when all are in use fails immediately. Cancellations
+can still release reservations. The ordinary queue threshold still
+applies to reading commands, so main must keep draining replies.
+
+Worker removal or the 120-second admission timeout makes main cancel the
+matching open. If Start was pending, sec-mod attempts a compensating Stop
+because the server may already have recorded it. If a successful open reply
+crosses the cancellation, main releases the session reference with a
+no-reply close, preserving a valid cookie for reconnection. Ordinary
+session-close still uses the synchronous channel to return final statistics.
+
+Each accounting session allows one outstanding exchange. A busy session
+skips an Interim-Update because the next report contains cumulative
+counters. A Stop supersedes an outstanding exchange and owns its final
+counters independently of the client entry until completion or timeout.
+
+Every Stop uses a single RADIUS attempt. On shutdown sec-mod keeps pending
+Stops, stops accepting work, cancels outstanding Starts and Interims and
+closes its client entries. It submits final Stops with zero retries and
+services their replies concurrently. All vhosts in that sec-mod share one
+three-second deadline, including time spent reconnecting. No Interim-Updates
+are submitted. Sec-mod finishes when all Stops complete or cancels those
+still pending at the deadline. See the [RADIUS guide](README-radius.md)
+for capacity limits and delivery behavior.
+
+PAM and OIDC continue to use their synchronous backend calls.
 
 ## The worker processes
 
@@ -195,8 +233,8 @@ sequenceDiagram
     sm->>w: SEC_AUTH_REP
 
     w->>m: AUTH_COOKIE_REQ
-    m->>sm: SECM_SESSION_OPEN
-    sm->>m: SECM_SESSION_REPLY
+    m->>sm: SECM_SESSION_OPEN (SID, request_id)
+    sm->>m: SECM_SESSION_REPLY (request_id)
     Note right of sm: contains additional config for client
     m->>w: AUTH_COOKIE_REP
     Note right of m: forwards additional config for client
@@ -242,8 +280,8 @@ sequenceDiagram
     Note over m,w: client/worker may disconnect and reconnect,<br>using SID cookie to resume the authenticated session
 
     w->>m: AUTH_COOKIE_REQ (SID)
-    m->>sm: SECM_SESSION_OPEN (SID)
-    sm->>m: SECM_SESSION_REPLY
+    m->>sm: SECM_SESSION_OPEN (SID, request_id)
+    sm->>m: SECM_SESSION_REPLY (request_id)
     Note right of sm: contains additional config for client
     m->>w: AUTH_COOKIE_REP
     Note right of m: forwards additional config for client

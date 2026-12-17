@@ -8,10 +8,7 @@ In `ocserv.conf`, the `config=` argument of `auth = "radius[...]"` or
 `acctserver`), credentials, `radius_timeout` (seconds) and `radius_retries`
 in that file. Select the transport with `serv-type` (`udp`, `tcp`, `tls`
 or `dtls`). With radcli 2.0.4,
-asynchronous authentication requests use only the first entry in the selected server list.
-
-Synchronous accounting still uses radcli server-list failover. Shutdown
-sends Stop only to the first server.
+asynchronous requests use only the first entry in the selected server list.
 
 Set `nas-ip` and `nas-identifier` independently in each radcli configuration.
 A radcli identifier takes precedence over ocserv's `nas-identifier=`.
@@ -71,25 +68,41 @@ stats-report-time = 360
 That value will be overridden by Acct-Interim-Interval if sent
 by the server.
 
-## Authentication capacity
+## Capacity and accounting delivery
 
-Each virtual host in each sec-mod process has 256 authentication slots. A
+Each virtual host in each sec-mod process has separate limits of 256
+outstanding requests for RADIUS authentication and 256 for accounting. A
 login fails immediately if all authentication slots are busy. With IP
 banning enabled, a failed login adds `ban-points-wrong-password` even
 when RADIUS times out, the transport fails or all slots are busy. RADIUS
 retransmissions do not add extra points. Established VPN sessions and users
 entering a second factor between challenges leave those slots available.
 
-Note that the accounting session is reported as terminated as soon as
-possible when the user disconnects explicitly. When the disconnection
-is due to timeout or other network reasons, the users have their connection
-remain valid until the `cookie-timeout` value expires.
-When sec-mod terminates, shutdown never waits for individual RADIUS responses.
-With radcli, it sends a best-effort Accounting Stop for every open session to
-the first configured RADIUS server only.
-An existing terminate cause for the current connection is preserved; a
-successful reconnect clears the cause from the previous connection. Sessions
-without a current cause use `Lost-Service` for server shutdown.
+When RADIUS accounting is enabled, a new session needs an acknowledged
+Accounting Start before admission. Each sec-mod can wait for up to 256
+session opens across all virtual hosts combined. At that limit a new
+Start fails admission even if its virtual host has free RADIUS slots.
+If all accounting slots for the virtual host are busy, Start also
+fails admission, and ocserv drops and logs any Interim-Update or Stop it
+cannot submit. Interim reports carry cumulative counters. A dropped Stop
+has no later report to replace it, and ocserv does not queue it for delivery.
+Each Stop is attempted once, including on ordinary client disconnect.
+During normal operation ocserv waits one configured RADIUS timeout for its reply.
+
+On shutdown each sec-mod process gives all its open sessions a shared
+three-second window for final Stops, including connection setup or recovery.
+It sends no Interim-Updates or RADIUS retries during that window. A Stop
+can be lost if the server is unreachable, the deadline expires or no slot
+is available.
+
+## Session lifetime
+
+With persistent cookies disabled, an explicit user disconnect ends the
+accounting session when the last connection closes. A network disconnect
+can leave a session available for reconnection until
+`cookie-timeout` expires. On shutdown, sec-mod preserves the recorded
+termination cause for a retained session. A successful reconnect clears the
+previous cause. If there is no current cause, shutdown reports `Lost-Service`.
 
 The `Acct-Session-Time` reported is the wall-clock lifetime of the logical
 session: the time from the initial authentication to the last activity of

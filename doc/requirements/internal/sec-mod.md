@@ -481,6 +481,9 @@ At capacity, verify
 that an excess open is refused, cancellation still works and a new open
 can use the released capacity (`secmod-main-pending-replies`,
 `secmod-main-open-ceiling`).
+With main unable to send, expire an unsent open and cancel a partially
+sent one. Verify that only the transmitted open reaches sec-mod and its
+`request_id` matches `cancel_request_id` (`main-open-backpressure`).
 **Links:** REQ-IPC-001, REQ-IPC-002
 
 ### REQ-SECMOD-STATS-001 — Retain authentication failures across IPC backpressure

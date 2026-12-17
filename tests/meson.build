@@ -91,6 +91,24 @@ if maxmind_dep.found() and python3.found()
     env: test_env, workdir: test_workdir, timeout: 30)
 endif
 
+# Exercise admission correlation, replacement and session-reference ownership.
+secmod_session_open = executable('secmod-session-open',
+  ['secmod-session-open.c', '../src/sec-mod-auth.c', '../src/sec-mod-db.c'],
+  c_args: ['-ffunction-sections'], link_args: ['-Wl,--gc-sections'],
+  dependencies: test_base_deps + [gnutls_dep, libev_dep, pcl_dep, gssapi_dep],
+  include_directories: test_inc,
+)
+test('secmod-session-open', secmod_session_open, env: test_env, timeout: 30)
+
+# Drive main's real admission and cancellation code against a paused sec-mod.
+main_open_pressure = executable('main-open-backpressure',
+  ['main-open-backpressure.c', '../src/main-sec-mod-cmd.c', '../src/ip-util.c'],
+  c_args: ['-ffunction-sections'], link_args: ['-Wl,--gc-sections'],
+  dependencies: test_base_deps + [gnutls_dep, libev_dep, pcl_dep, gssapi_dep],
+  include_directories: test_inc,
+)
+test('main-open-backpressure', main_open_pressure, env: test_env, timeout: 10)
+
 # Exercise both persistent main channels in the production sec-mod event loop.
 # Fill the production queue while a large first frame blocks the socket.
 secmod_main_backpressure = executable('secmod-main-backpressure',
@@ -125,10 +143,11 @@ if cc.has_link_argument('-Wl,--wrap=accept')
   endforeach
 endif
 
-# Verify that the initialized backend retains site dictionary additions.
+# Both the wrapper-based TCP tests and the FreeRADIUS dictionary tests
+# use the public backend to inspect the initialized radcli dictionary.
 if radcli_dep.found()
   radius_async_connect = executable('radius-async-connect',
-    ['radius-async-connect.c', '../src/auth/radius.c', '../src/auth/common.c', '../src/radius-async.c'],
+    ['radius-async-connect.c', '../src/acct/radius.c', '../src/auth/radius.c', '../src/auth/common.c', '../src/radius-async.c'],
     dependencies: test_base_deps + [gnutls_dep, libev_dep, radcli_dep, radcli2_dep],
     include_directories: test_inc,
   )
@@ -290,21 +309,52 @@ if have_cwrap
       include_directories: test_inc,
     )
     test_env.set('RADIUS_ASYNC_LIMIT', radius_async_limit.full_path())
+    radius_acct_async = executable('radius-acct-async',
+      ['radius-acct-async.c', '../src/acct/radius.c', '../src/radius-async.c'],
+      dependencies: test_base_deps + [gnutls_dep, libev_dep, radcli_dep, radcli2_dep],
+      include_directories: test_inc,
+    )
+    test_env.set('RADIUS_ACCT_ASYNC', radius_acct_async.full_path())
+    # Cover a regular Stop whose TCP connection is still being established.
+    test('radius-stop-before-shutdown', find_program('radius-async'),
+      args: ['--close-first'], env: test_env, timeout: 15, workdir: test_workdir)
+    # An unacknowledged ordinary UDP Stop also uses exactly one attempt.
+    test('radius-stop-oneshot', find_program('radius-async'),
+      args: ['--oneshot'], env: test_env, timeout: 15, workdir: test_workdir)
     # Select a single protocol scenario per process and per server.
     test('radius-async', find_program('radius-async'),
       args: ['--case', 'out-of-order'], env: test_env, timeout: 45, workdir: test_workdir)
-    foreach mode : ['reject', 'service-type', 'cancel', 'timeout', 'realm', 'challenge']
+    foreach mode : ['reject', 'service-type', 'cancel', 'timeout', 'realm', 'challenge',
+                    'start-held', 'start-cancel', 'start-timeout', 'start-expired']
       test('radius-async-' + mode, find_program('radius-async'),
         args: ['--case', mode], env: test_env, timeout: 90, workdir: test_workdir)
     endforeach
     # Isolate native backend tests from each other and from the IPC fixture.
-    foreach mode : ['ipc', 'limit']
+    foreach mode : ['ipc', 'limit', 'acct', 'counters', 'tcp', 'builtin']
       test('radius-async-' + mode, find_program('radius-async'),
         args: ['--' + mode], env: test_env, timeout: 45, workdir: test_workdir)
     endforeach
     # Retain failed authentication deltas until main can accept another report.
     test('radius-stats-backpressure', find_program('radius-async'),
       args: ['--stats'], env: test_env, timeout: 90, workdir: test_workdir)
+    # Exercise loss of the servers file both at startup and after a login.
+    foreach mode : ['removed', 'restore']
+      test('radius-secret-' + mode, find_program('radius-async'),
+        args: ['--secret', mode], env: test_env, timeout: 45, workdir: test_workdir)
+    endforeach
+    # Cross a successful admission reply with the loss of its CONNECT worker.
+    test('radius-late-open', find_program('radius-async'), args: ['--late-open'],
+      env: test_env, timeout: 45, workdir: test_workdir)
+    # Both peers use the existing wrapper fixture: one withholds Stop
+    # responses, the other confirms that successful drain finishes early.
+    foreach response : ['silent', 'answer']
+      test('radius-shutdown-' + response, find_program('radius-async'),
+        args: ['--shutdown', response],
+        env: test_env,
+        timeout: 30,
+        workdir: test_workdir,
+      )
+    endforeach
   endif
 
   foreach s : cwrap_scripts
@@ -538,19 +588,34 @@ if get_option('root-tests')
   endif
 
   if radcli_dep.found()
-    # A silent primary must not prevent login or accounting on the backup.
-    test('radius-failover', find_program('radius'),
-      args: ['--failover'], env: test_env, timeout: 90,
-      workdir: test_workdir, depends: [raddb_chmod_stamp])
     # A normal FreeRADIUS receiver reports the decoded Start and Stop.
     foreach mode : ['extra', 'stop']
       test('radius-dictionary-' + mode, find_program('radius'),
         args: ['--dictionary', mode], env: test_env, timeout: 90,
         workdir: test_workdir, depends: [raddb_chmod_stamp, radius_async_connect])
     endforeach
+    # NAS checks need successful CONNECT and live interim accounting on a real TUN.
+    foreach mode : ['configured', 'fallback', 'partial', 'mixed', 'proxy', 'proxy-unset',
+                    'proxy-configured', 'proxy-mixed']
+      test('radius-nas-' + mode, find_program('radius-async'),
+        args: ['--nas', 'nas-' + mode], env: test_env, timeout: 60, workdir: test_workdir)
+    endforeach
     # Use a remote client because ocserv exempts local subnets from bans.
     test('radius-timeout-ban', find_program('radius-async'),
       args: ['--timeout-ban'], env: test_env, timeout: 45, workdir: test_workdir)
+    # Replace the first CONNECT while its single Accounting Start is pending.
+    foreach mode : ['pending-open', 'pending-open-timeout',
+                    'pending-roaming-global', 'pending-roaming-user',
+                    'pending-roaming-allow']
+      test('radius-' + mode, find_program('radius-async'),
+        args: ['--pending-open', mode], env: test_env, timeout: 30,
+        workdir: test_workdir)
+    endforeach
+    # The load fixture creates hundreds of workers and needs its own
+    # time slot in sanitizer jobs. Only the ordinary cases need FreeRADIUS.
+    test('radius-load', find_program('radius-load'),
+      env: test_env, timeout: 300, workdir: test_workdir,
+      is_parallel: _heavy_parallel)
     foreach s : ['radius', 'radius-group', 'radius-multi-group',
                  'radius-multi-group-comma', 'radius-otp', 'radius-config',
                  'radius-ipv6-prefix', 'radius-reconnect-acct']

@@ -102,6 +102,13 @@ void remove_proc(main_server_st *s, struct proc_st *proc, unsigned int flags)
 	if ((flags & RPROC_KILL) && proc->pid != -1 && proc->pid != 0)
 		kill(proc->pid, SIGTERM);
 
+	if (flags & RPROC_QUIT) {
+		ev_timer_stop(main_loop, &proc->session_timer);
+		proc->session_request_id = 0;
+	} else {
+		session_open_cancel(s, proc);
+	}
+
 	/* close any pending sessions */
 	if (proc->active_sid && !(flags & RPROC_QUIT)) {
 		if (session_close(

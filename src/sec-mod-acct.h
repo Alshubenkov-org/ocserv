@@ -30,6 +30,27 @@ typedef struct acct_mod_st {
 		auth_types; /* or of the AUTH_TYPEs which are compatible with this */
 	void (*vhost_init)(void **vctx, void *pool, void *additional);
 	void (*vhost_deinit)(void *vctx);
+	/* The backend owns the returned session, including after the client
+	 * entry disappears. close_session_async consumes it. A pending open
+	 * completes once; closing it cancels that completion first. */
+	int (*open_session_async)(void *vctx, struct ev_loop *loop,
+				  const common_acct_info_st *ai,
+				  const void *sid, unsigned int sid_size,
+				  void (*complete)(void *, int), void *data,
+				  void **session);
+	void (*session_stats_async)(void *session,
+				    const common_acct_info_st *ai,
+				    stats_st *stats);
+	void (*close_session_async)(void *session,
+				    const common_acct_info_st *ai,
+				    stats_st *stats, unsigned int reason,
+				    bool shutdown);
+	/* Cancel existing exchanges and reject new Starts/Interims. Subsequent
+	 * final Stops share this absolute libev deadline and disable retries. */
+	void (*shutdown)(void *vctx, ev_tstamp deadline);
+	/* Report remaining final exchanges; sec-mod destroys the context when
+	 * none remain or the shared deadline expires, cancelling any leftovers. */
+	bool (*shutdown_pending)(void *vctx);
 
 	/* The context provided below is of the authentication method */
 	int (*open_session)(void *vctx, unsigned int auth_method,

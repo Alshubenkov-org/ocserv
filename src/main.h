@@ -127,6 +127,9 @@ typedef struct proc_st {
 	/* The SID which acts as a cookie */
 	uint8_t sid[SID_SIZE];
 	unsigned int active_sid;
+	uint64_t session_request_id;
+	ev_timer session_timer;
+	struct main_server_st *session_server;
 
 	time_t session_start_time;
 
@@ -259,6 +262,13 @@ typedef struct sec_mod_instance_st {
 	unsigned int secmod_addr_len;
 
 	int sec_mod_fd; /* messages are sent and received async */
+	uint64_t session_request_sequence;
+	/* A sec-mod reply may arrive in pieces while its output is backpressured. */
+	ipc_frame_st reply_frame;
+	/* Main's async channel owns these frames independently of each worker. */
+	struct list_head commands;
+	ev_io command_writer;
+	unsigned int command_count;
 	int sec_mod_fd_sync; /* messages are send in a sync order (ping-pong). Only main sends. */
 	/* updated on the cli_stats_msg from sec-mod.
 	 * Holds the number of entries in secmod list of users */
@@ -343,6 +353,11 @@ int send_udp_fd(main_server_st *s, struct proc_st *proc, int fd);
 int session_open(sec_mod_instance_st *sec_mod_instance, struct proc_st *proc,
 		 const uint8_t *cookie, unsigned int cookie_size);
 int session_close(sec_mod_instance_st *sec_mod_instance, struct proc_st *proc);
+void main_secmod_output_clear(sec_mod_instance_st *instance);
+void session_open_cancel(main_server_st *s, proc_st *proc);
+int complete_auth_cookie_req(main_server_st *s, proc_st *proc);
+int handle_cookie_auth_res(main_server_st *s, proc_st *proc, unsigned int cmd,
+			   int result);
 
 int open_tun(main_server_st *s, struct proc_st *proc);
 void close_tun(main_server_st *s, struct proc_st *proc);

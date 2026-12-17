@@ -123,15 +123,6 @@ if test "$1" = --dictionary; then
 	else
 		sed -i "/^acct =/s|$RADIUSCLIENT_DIR/radiusclient.conf|$RADIUSCLIENT_CONFIG|" "$CONFIG" || exit 1
 	fi
-elif test "$1" = --failover; then
-	# Only the second endpoint answers in this private namespace.
-	# Exercise the lists still handled by the synchronous radcli API.
-	RADIUSCLIENT_CONFIG="$RADDB_DIR/radcli.conf"
-	sed -e 's/^radius_timeout[[:space:]].*/radius_timeout 1/' \
-	    -e 's/^radius_retries[[:space:]].*/radius_retries 1/' \
-	    -e 's/^acctserver[[:space:]].*/acctserver localhost:18181,localhost/' \
-	    "$RADIUSCLIENT_DIR/radiusclient.conf" > "$RADIUSCLIENT_CONFIG" || exit 1
-	sed -i "s|$RADIUSCLIENT_DIR/radiusclient.conf|$RADIUSCLIENT_CONFIG|" "$CONFIG" || exit 1
 else
 	# Point both configured entries at the same receiver so a shutdown broadcast
 	# is observable as duplicate Stops (REQ-AUTH-ACCT-009).
@@ -156,11 +147,11 @@ wait_ns_port t ${PORT}
 
 # Exercise one ordinary login and disconnect. Check the server's decoded
 # accounting records so a missing Stop attribute cannot pass unnoticed.
-if test "$1" = --dictionary || test "$1" = --failover; then
+if test "$1" = --dictionary; then
 	echo test | ${CMDNS1} ${OPENCONNECT} "${ADDRESS}:${PORT}" -u test \
 		--passwd-on-stdin --disable-ipv6 -s /bin/true --pid-file="$CLIPID" -b \
 		--servercert=pin-sha256:xp3scfzy3rOQsv9NcOve/8YVVv+pHr4qNCXEXrNl5s8= ||
-		fail "$PID" "FAIL: could not establish RADIUS session for $1 $2"
+		fail "$PID" "FAIL: could not establish dictionary test session"
 	kill "$(cat "$CLIPID")" || exit 1
 	rm -f "$CLIPID"
 	wait_file_contents "$RADIUSLOG" "Acct-Terminate-Cause" 20

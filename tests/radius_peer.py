@@ -7,6 +7,8 @@ import socket
 import struct
 import subprocess
 import sys
+import threading
+import time
 
 SECRET = b"testing123"
 PIN = "pin-sha256:xp3scfzy3rOQsv9NcOve/8YVVv+pHr4qNCXEXrNl5s8="
@@ -89,6 +91,83 @@ def udp_peer(address, port):
     peer.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024 * 1024)
     peer.bind((address, int(port)))
     return peer
+
+
+class LoadPeer:
+    """Collect concurrent sessions and release their replies in test order."""
+    def __init__(self, address, port):
+        self.socket = udp_peer(address, port)
+        self.socket.settimeout(0.1)
+        self.hold_auth = True
+        self.hold_start = True
+        self.drop_accounting = False
+        # A fresh login below deliberately loses its first reply, independently
+        # of scheduler-dependent packet loss during the 256-response burst.
+        self.retry_requests = 0
+        self.auth = {}
+        self.starts = {}
+        self.stops = {}
+        self.interims = set()
+        self.errors = []
+        self.ended = threading.Event()
+        self.thread = threading.Thread(target=self.receive, daemon=True)
+        self.thread.start()
+
+    def reply(self, packet, remote):
+        """Release one held datagram through the common responder."""
+        respond(self.socket, packet, remote, 2 if packet[0] == 1 else 5)
+
+    def receive(self):
+        """Track every wire request and honor the configured hold and loss policy."""
+        try:
+            while not self.ended.is_set():
+                try:
+                    packet, remote = self.socket.recvfrom(4096)
+                except socket.timeout:
+                    continue
+                verify_request(packet)
+                attrs = dict(attributes(packet))
+                user = attrs[1].decode()
+                if packet[0] == 1:
+                    self.auth[user] = (packet, remote)
+                    # Force real radcli retransmission without changing the
+                    # server's timeout or relying on kernel queue overflow.
+                    if user == "retry-once":
+                        self.retry_requests += 1
+                        if self.retry_requests == 1:
+                            continue
+                    if not self.hold_auth and user != "unavailable":
+                        self.reply(packet, remote)
+                else:
+                    status = int.from_bytes(attrs[40], "big")
+                    sid = attrs[44]
+                    if status == 1:
+                        self.starts[user] = (packet, remote)
+                    elif status == 2:
+                        self.stops[sid] = self.stops.get(sid, 0) + 1
+                    elif status == 3:
+                        self.interims.add(user)
+                    if not self.drop_accounting and not (status == 1 and self.hold_start):
+                        self.reply(packet, remote)
+        except Exception as error:
+            self.errors.append(error)
+
+    def wait(self, condition, description, timeout=15):
+        """Surface receiver failures while waiting for a specific event."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.errors:
+                raise AssertionError(f"RADIUS receiver: {self.errors[0]}")
+            if condition():
+                return
+            time.sleep(0.02)
+        raise AssertionError(f"timed out: {description}")
+
+    def close(self):
+        """Stop the receiver before releasing its UDP socket."""
+        self.ended.set()
+        self.thread.join(timeout=2)
+        self.socket.close()
 
 
 def run_adapter(transport, command):
