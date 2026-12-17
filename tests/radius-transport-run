@@ -1,0 +1,23 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+srcdir=${srcdir:-.}
+NO_NEED_ROOT=1
+
+# common.sh owns wrapper setup and the sanitizer skip policy. Install cleanup
+# first because that helper may skip before returning to this script.
+finish() {
+    test -z "${SOCKDIR}" || rm -rf -- "${SOCKDIR}"
+}
+trap finish EXIT
+. "${srcdir}/common.sh"
+
+# Every Meson invocation has its own wrapper directory, including parallel
+# transport variants. Only this child receives the preload library.
+require_oc_client
+LD_PRELOAD=libsocket_wrapper.so python3 "${srcdir}/radius_peer.py" "$2" "$@"
+result=$?
+if test "$result" != 0 && test "$result" != 77; then
+    echo "FAIL: RADIUS transport peer test returned $result: $*" >&2
+fi
+exit "$result"

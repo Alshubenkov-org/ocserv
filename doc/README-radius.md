@@ -7,10 +7,11 @@ In `ocserv.conf`, the `config=` argument of `auth = "radius[...]"` or
 `/etc/radcli/radiusclient.conf`. Set the server addresses (`authserver` and
 `acctserver`), credentials, `radius_timeout` (seconds) and `radius_retries`
 in that file. Select the transport with `serv-type` (`udp`, `tcp`, `tls`
-or `dtls`).
+or `dtls`). With radcli 2.0.4,
+asynchronous authentication requests use only the first entry in the selected server list.
 
-The synchronous backends use radcli server-list failover for authentication
-and ordinary accounting. Shutdown sends Stop only to the first server.
+Synchronous accounting still uses radcli server-list failover. Shutdown
+sends Stop only to the first server.
 
 Set `nas-ip` and `nas-identifier` independently in each radcli configuration.
 A radcli identifier takes precedence over ocserv's `nas-identifier=`.
@@ -69,6 +70,15 @@ stats-report-time = 360
 
 That value will be overridden by Acct-Interim-Interval if sent
 by the server.
+
+## Authentication capacity
+
+Each virtual host in each sec-mod process has 256 authentication slots. A
+login fails immediately if all authentication slots are busy. With IP
+banning enabled, a failed login adds `ban-points-wrong-password` even
+when RADIUS times out, the transport fails or all slots are busy. RADIUS
+retransmissions do not add extra points. Established VPN sessions and users
+entering a second factor between challenges leave those slots available.
 
 Note that the accounting session is reported as terminated as soon as
 possible when the user disconnects explicitly. When the disconnection

@@ -79,7 +79,7 @@ static void radius_vhost_deinit(void *_vctx)
 	struct radius_vhost_ctx *vctx = _vctx;
 
 	if (vctx->rh != NULL)
-		radcli_ctx_free(vctx->rh);
+		radius_async_deinit(vctx);
 }
 
 static int radius_auth_init(void **ctx, void *pool, void *_vctx,
@@ -426,6 +426,7 @@ static int radius_auth_result(struct radius_st *pctx, int status,
 		oc_syslog(LOG_NOTICE,
 			  "radius-auth: no reply for user '%s' (%s)",
 			  pctx->username, reason);
+		return ERR_AUTH_UNAVAILABLE;
 	} else if (code == RADCLI_CODE_ACCESS_ACCEPT) {
 		/* An unsupported service follows the normal rejection policy. */
 		int ret = apply_accept_attrs(pctx, attrs);
@@ -439,6 +440,7 @@ static int radius_auth_result(struct radius_st *pctx, int status,
 		oc_syslog(LOG_NOTICE,
 			  "radius-auth: unexpected reply %d for user '%s'",
 			  code, pctx->username);
+		return ERR_AUTH_UNAVAILABLE;
 	}
 
 	/* Only prompts and unsuccessful replies can reach the client here.
@@ -488,18 +490,42 @@ static int radius_auth_result(struct radius_st *pctx, int status,
 	return ERR_AUTH_FAIL;
 }
 
+/* The transport hands over a detached reply list. Finish parsing before
+ * calling sec-mod, since completing the operation can destroy pctx. */
+static void radius_auth_complete(void *data, int status, radcli_code code,
+				 radcli_avp_list *pairs)
+{
+	struct radius_st *pctx = data;
+	const auth_async_st *operation = pctx->operation;
+	int result;
+
+	pctx->request = NULL;
+	pctx->operation = NULL;
+	result = radius_auth_result(pctx, status, code, pairs);
+	radcli_avp_list_free(pairs);
+	operation->complete(operation->data, result);
+}
+
+static void radius_auth_cancel(void *ctx)
+{
+	struct radius_st *pctx = ctx;
+
+	radius_async_cancel(pctx->request);
+	pctx->request = NULL;
+	pctx->operation = NULL;
+}
+
 /* Build one Access-Request. Attribute errors remain sticky in radcli, so
  * a missing dictionary attribute or allocation failure cannot send a
  * partially constructed credential packet. State is consumed only on submit. */
-static int radius_auth_pass(void *ctx, const char *pass, unsigned int pass_len)
+static int radius_auth_pass_async(void *ctx, const char *pass,
+				  unsigned int pass_len,
+				  const auth_async_st *operation)
 {
 	struct radius_st *pctx = ctx;
 	radcli_ctx *rh = pctx->vctx->rh;
 	radcli_avp_list *send = radcli_avp_list_new();
-	radcli_avp_list *pairs = NULL;
-	/* radcli_aaa only writes the packet code on a successful exchange. */
-	radcli_code reply_code = 0;
-	int ret = ERR_AUTH_FAIL;
+	int ret = ERR_AUTH_UNAVAILABLE;
 	if (send == NULL) {
 		/* No request exists to deliver a later completion error. */
 		oc_syslog(LOG_ERR,
@@ -534,19 +560,25 @@ static int radius_auth_pass(void *ctx, const char *pass, unsigned int pass_len)
 			pctx->username);
 		goto cleanup;
 	}
-	/* Keep server selection and failover inside radcli. All attempts
-	 * share this challenge State. Consume it before processing a new
-	 * Access-Challenge, which may supply its replacement. */
-	ret = radcli_aaa(rh, RADCLI_CODE_ACCESS_REQUEST, send, &reply_code,
-			 &pairs);
-	talloc_free(pctx->state);
-	pctx->state = NULL;
-	pctx->state_len = 0;
-	/* Keep the reply alive until all session-owned values are copied.
-	 * A failed exchange carries no RADIUS packet code. */
-	ret = radius_auth_result(pctx, ret, reply_code, pairs);
+	/* All transports return pending; only completion may advance auth. */
+	pctx->pass_msg[0] = 0;
+	pctx->operation = operation;
+	ret = radius_async_submit(pctx->vctx, pctx, operation->loop,
+				  RADCLI_CODE_ACCESS_REQUEST, false, send,
+				  radius_auth_complete, pctx, &pctx->request);
+	if (ret != ERR_AUTH_PENDING) {
+		/* Submission failed synchronously, so no callback will log it. */
+		oc_syslog(
+			LOG_NOTICE,
+			"radius-auth: cannot submit Access-Request for user '%s'",
+			pctx->username);
+		pctx->operation = NULL;
+	} else {
+		talloc_free(pctx->state);
+		pctx->state = NULL;
+		pctx->state_len = 0;
+	}
 cleanup:
-	radcli_avp_list_free(pairs);
 	radcli_avp_list_free(send);
 	return ret;
 }
@@ -579,6 +611,8 @@ static void radius_auth_deinit(void *ctx)
 {
 	struct radius_st *pctx = ctx;
 
+	radius_auth_cancel(ctx);
+
 	talloc_free(pctx);
 }
 
@@ -590,7 +624,8 @@ const struct auth_mod_st radius_auth_funcs = {
 	.auth_init = radius_auth_init,
 	.auth_deinit = radius_auth_deinit,
 	.auth_msg = radius_auth_msg,
-	.auth_pass = radius_auth_pass,
+	.auth_pass_async = radius_auth_pass_async,
+	.auth_cancel = radius_auth_cancel,
 	.auth_user = radius_auth_user,
 	.auth_group = radius_auth_group,
 	.group_list = NULL

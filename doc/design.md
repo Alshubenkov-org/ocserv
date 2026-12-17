@@ -123,6 +123,38 @@ connections can still make progress.
 A shutdown signal stops the loop. After the active callbacks return,
 sec-mod closes IPC connections and releases the remaining session state.
 
+### RADIUS request lifecycle
+
+The same event loop monitors RADIUS authentication sockets and deadlines. Each
+virtual host has separate radcli contexts for authentication and accounting.
+The following steps apply to UDP, TCP, TLS and DTLS.
+
+1. **Submit.** When a worker submits credentials, sec-mod keeps its IPC
+   connection open. If `auth-timeout` is enabled, the operation uses the
+   time remaining since authentication began. The backend builds an
+   Access-Request and asks radcli to start it without waiting for a
+   connection or a reply.
+   If there is no slot, sec-mod reports the backend as unavailable immediately.
+   A successful submission returns `ERR_AUTH_PENDING` and occupies one slot
+   until completion or cancellation.
+2. **Wait.** The backend registers the socket events and next timeout reported
+   by radcli with libev. When a socket is ready or the timer fires, sec-mod
+   lets radcli advance the transport and checks each pending request for its
+   own result. This also drives handshakes and retries. Configuration reads
+   and name resolution can still block.
+3. **Complete.** The backend copies the reply attributes and releases the
+   request and its slot before handing the result to sec-mod. An Access-Accept
+   or Access-Reject goes through the usual authentication checks. On
+   Access-Challenge, the backend returns `ERR_AUTH_CONTINUE` and the worker
+   prompts the user. The next answer starts a new exchange with the saved
+   RADIUS State. A radcli timeout completes the exchange as a backend failure.
+
+If the worker disconnects, its authentication deadline expires or the
+session entry is deleted, sec-mod cancels the pending operation before
+freeing its state. A late RADIUS response cannot complete that operation.
+On reload, pending requests on surviving contexts keep their original
+deadlines and own the data they still need.
+
 
 ## The worker processes
 

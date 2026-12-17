@@ -60,6 +60,8 @@ struct radius_attrs_st {
 };
 
 struct radius_st {
+	radius_request_st *request;
+	const auth_async_st *operation;
 	char username[MAX_USERNAME_SIZE * 2];
 	char user_agent[MAX_AGENT_NAME];
 	char sid[SAFE_ID_SIZE]; /* session id, sent as Acct-Session-Id */

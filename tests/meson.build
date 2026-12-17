@@ -135,6 +135,24 @@ if radcli_dep.found()
   test_env.set('RADIUS_ASYNC_CONNECT', radius_async_connect.full_path())
 endif
 
+# Peers exercise real radcli/GnuTLS state machines inside the standard
+# socket-wrapper sandbox, without binding a host network interface.
+if radcli_dep.found() and have_cwrap
+  radius_transport = executable('radius-transport',
+    ['radius-transport.c', '../src/radius-async.c'],
+    dependencies: test_base_deps + [gnutls_dep, libev_dep, radcli_dep, radcli2_dep],
+    include_directories: test_inc,
+  )
+  foreach transport : ['udp', 'tcp', 'tls', 'dtls']
+    foreach behavior : ['reply', 'silent', 'shutdown']
+      test('radius-' + transport + '-' + behavior, find_program('radius-transport-run'),
+        args: [radius_transport.full_path(), transport, behavior],
+        depends: radius_transport, env: test_env,
+        workdir: test_workdir, timeout: 20)
+    endforeach
+  endforeach
+endif
+
 # config-inherit: exercises vhost config inheritance (#705).
 # Textually includes config.c and its dependencies so that the static
 # parse_cfg_file() is accessible from the test.  Requires gnutls (for
@@ -265,9 +283,28 @@ if have_cwrap
       include_directories: test_inc,
     )
     test_env.set('SECMOD_ASYNC_IPC', secmod_async_ipc.full_path())
-    # Exercise partial frames on a running sec-mod with a second worker.
-    test('radius-async-ipc', find_program('radius-async'),
-      args: ['--ipc'], env: test_env, timeout: 45, workdir: test_workdir)
+    radius_async_limit = executable('radius-async-limit',
+      ['radius-async-limit.c', '../src/radius-async.c'],
+      dependencies: test_base_deps + [gnutls_dep, libev_dep,
+                                     radcli_dep, radcli2_dep],
+      include_directories: test_inc,
+    )
+    test_env.set('RADIUS_ASYNC_LIMIT', radius_async_limit.full_path())
+    # Select a single protocol scenario per process and per server.
+    test('radius-async', find_program('radius-async'),
+      args: ['--case', 'out-of-order'], env: test_env, timeout: 45, workdir: test_workdir)
+    foreach mode : ['reject', 'service-type', 'cancel', 'timeout', 'realm', 'challenge']
+      test('radius-async-' + mode, find_program('radius-async'),
+        args: ['--case', mode], env: test_env, timeout: 90, workdir: test_workdir)
+    endforeach
+    # Isolate native backend tests from each other and from the IPC fixture.
+    foreach mode : ['ipc', 'limit']
+      test('radius-async-' + mode, find_program('radius-async'),
+        args: ['--' + mode], env: test_env, timeout: 45, workdir: test_workdir)
+    endforeach
+    # Retain failed authentication deltas until main can accept another report.
+    test('radius-stats-backpressure', find_program('radius-async'),
+      args: ['--stats'], env: test_env, timeout: 90, workdir: test_workdir)
   endif
 
   foreach s : cwrap_scripts
@@ -511,6 +548,9 @@ if get_option('root-tests')
         args: ['--dictionary', mode], env: test_env, timeout: 90,
         workdir: test_workdir, depends: [raddb_chmod_stamp, radius_async_connect])
     endforeach
+    # Use a remote client because ocserv exempts local subnets from bans.
+    test('radius-timeout-ban', find_program('radius-async'),
+      args: ['--timeout-ban'], env: test_env, timeout: 45, workdir: test_workdir)
     foreach s : ['radius', 'radius-group', 'radius-multi-group',
                  'radius-multi-group-comma', 'radius-otp', 'radius-config',
                  'radius-ipv6-prefix', 'radius-reconnect-acct']

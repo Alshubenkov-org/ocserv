@@ -510,6 +510,10 @@ asan/clang/Fedora:
   - CC=clang CFLAGS="-fsanitize=address -fno-optimize-sibling-calls -fno-omit-frame-pointer -g -O1" meson setup build -Dradius=enabled -Dpam=disabled -Db_lundef=false -Dserial-heavy-tests=true
   - ninja -C build -j$JOBS
   - DISABLE_ASAN_BROKEN_TESTS=1 meson test -C build --num-processes $JOBS --no-rebuild
+  # Exercise the RADIUS wrapper fixtures omitted by the general ASan run.
+  - export ISOLATE_WORKERS=false SOCKET_WRAPPER_DISABLE_DEEPBIND=1 UID_WRAPPER_DISABLE_DEEPBIND=1
+  - meson test -C build --no-rebuild --logbase radius-asan radius-async radius-udp-reply
+  - python3 -c 'import json; r=[json.loads(s) for s in open("build/meson-logs/radius-asan.json")]; assert len(r)==2 and all(t["result"]=="OK" for t in r), "RADIUS ASan tests did not all run"'
   tags:
   - saas-linux-medium-amd64
   except:

@@ -706,7 +706,8 @@ authentication attempt. `vctx->group_separator` is set from
 `config->group_separator` or defaults to `";"` (REQ-AUTH-AUTH-022).
 Server selection and redundancy MUST remain radcli responsibilities. ocserv
 MUST NOT reject a configuration solely because it lists multiple servers.
-Authentication and ordinary accounting use radcli failover on timeout.
+With radcli 2.0.4, asynchronous authentication uses only the first
+configured server. Ordinary accounting still uses failover on timeout.
 Shutdown follows REQ-AUTH-ACCT-009.
 **Strength:** MUST
 **Status:** DERIVED
@@ -719,7 +720,7 @@ fail initialization. Verify a site attribute and a successful login
 with a compatible dictionary extension. At the accounting
 peer verify receipt of Stop for the admitted session when the external file
 omits Acct-Terminate-Cause (`radius-dictionary-extra`, `radius-dictionary-stop`).
-With an unresponsive first authentication and accounting server,
+With an unresponsive first accounting server,
 verify a login and one matching Start and Stop at the live server
 (`radius-failover`).
 **Links:** REQ-AUTH-AUTH-022
@@ -771,7 +772,8 @@ concurrent sessions of the same user from the same client do not collide on a
 single IP lease).
 **Strength:** MUST
 **Status:** DERIVED
-**Source:** src/auth/radius.c (`radius_auth_pass`, `radcli_aaa`)
+**Source:** src/auth/radius.c (`radius_auth_pass_async`),
+src/radius-async.c (`radius_async_submit`)
 **Acceptance:** unit, local — capture the RADIUS request (e.g. via a test
 FreeRADIUS server with `auth_log`) for a normal login; confirm all listed
 attributes are present with expected values, that a configured
@@ -865,7 +867,7 @@ must not depend on libc providing `strlcat`.
 
 ### REQ-AUTH-AUTH-028 — `Access-Reject` is retried (up to `MAX_PASSWORD_TRIES - 1`) only at the first stage
 
-**Requirement:** On `Access-Reject` or no reply, `radius_auth_result()` MUST return
+**Requirement:** On `Access-Reject`, `radius_auth_result()` MUST return
 `ERR_AUTH_CONTINUE` with `pass_msg_failed` (allowing the client to retry the
 *initial* password) only if `pctx->passwd_counter == 0` AND
 `pctx->retries++ < MAX_PASSWORD_TRIES - 1`; otherwise (a reject occurring after
@@ -874,17 +876,27 @@ return `ERR_AUTH_FAIL`. `radius_auth_funcs.allows_retries == 1`.
 Log a rejection or transport failure before deciding whether to retry.
 Distinguish a timeout from other transport errors without logging the
 password, challenge state or reply text.
+Asynchronous RADIUS transport failures, timeouts and capacity exhaustion
+MUST NOT prompt for a password retry. They MUST end the attempt with
+`ERR_AUTH_UNAVAILABLE`. With banning enabled, sec-mod MUST apply
+`ban-points-wrong-password` once per failed attempt, regardless of how
+many times radcli retransmitted the request.
 **Strength:** MUST
 **Status:** DERIVED
 **Source:** src/auth/radius.c (`radius_auth_result`),
+src/sec-mod-auth.c (`handle_sec_auth_res`),
 src/auth/common.h (`MAX_PASSWORD_TRIES == 3`)
 **Acceptance:** negative, local — `Access-Reject` on the first attempt, twice;
 confirm both yield `ERR_AUTH_CONTINUE`/`pass_msg_failed` (2 retries allowed),
 and a 3rd `Access-Reject` yields `ERR_AUTH_FAIL`. Negative — a multi-factor
 RADIUS flow (one `Access-Challenge` round, `passwd_counter > 0`) followed by
 `Access-Reject`; confirm immediate `ERR_AUTH_FAIL` (no retry), even though the
-overall `pctx->retries` count is `0`.
-**Links:** REQ-AUTH-AUTH-027, REQ-AUTH-AUTH-003
+overall `pctx->retries` count is `0`. With connection points disabled,
+let successive RADIUS requests time out. Verify the score after each
+attempt and confirm that the banned IP cannot reach RADIUS again until
+unbanned. After unbanning, an Access-Accept MUST yield a cookie
+(`radius-timeout-ban`).
+**Links:** REQ-AUTH-AUTH-027, REQ-AUTH-AUTH-003, REQ-SECMOD-SEC-003
 
 ### REQ-AUTH-AUTH-029 — `radius_auth_group` validates against RADIUS-supplied groups; `radius_auth_user` and `radius_group_list` are no-ops
 
@@ -1342,6 +1354,129 @@ with each credential encoded separately before HTTP Basic assembly. A rejected
 code exchange MUST produce exactly one token endpoint request and no login
 token, including a wrong method or client ID.
 **Links:** REQ-AUTH-AUTH-043
+
+## AUTH — asynchronous RADIUS operations
+
+### REQ-AUTH-AUTH-044 — A pending RADIUS exchange does not block other workers
+
+**Requirement:** During UDP/TCP/TLS/DTLS connection establishment, handshake, transmission,
+and while waiting for a RADIUS authentication reply,
+sec-mod MUST NOT block processing another worker's IPC request. It MUST
+continue private-key operations and independent authentication exchanges
+in the same sec-mod instance. An outstanding network exchange MUST NOT
+be reported as an authentication success or as an Access-Challenge.
+RADIUS-enabled builds MUST require radcli 2.0.4 or later, including its
+nonblocking transport, per-request timeouts, shared secret lookup before
+encoding, configured NAS defaults and explicit zero Gigawords.
+For both authentication and accounting, a negative `radcli_ctx_dispatch()`
+result MUST be logged. When dispatching completions, the adapter MUST report
+only the terminal result of each request's own `radcli_request_done()` call.
+A request reporting `RADCLI_AGAIN` MUST remain pending with its existing deadline.
+**Strength:** MUST / MUST NOT
+**Status:** REVIEW
+**Source:** issue #648 (asynchronous sec-mod design discussion);
+`src/sec-mod.c` (`serve_request_worker`);
+`src/auth/radius.c` (`radius_auth_pass`)
+**Acceptance:** negative and positive, local (`tests/radius-async`) — with
+`sec-mod-scale = 1`, hold one Access-Request at a test RADIUS server. A
+second authentication MUST receive its Access-Reject before the held
+request is answered. An independent Access-Accept MUST yield a cookie;
+the held request MUST yield no cookie before its own Access-Accept.
+Configuration with `-Dradius=enabled` MUST accept radcli 2.0.4 and MUST
+reject the 2.0.3 release without NAS defaults or explicit zero Gigawords.
+**Links:** REQ-AUTH-AUTH-027, REQ-GEN-TEST-001
+
+### REQ-AUTH-AUTH-045 — Cancelling a pending authentication prevents late completion
+
+**Requirement:** When the worker's authentication IPC connection closes,
+or the pending operation's deadline expires, sec-mod MUST cancel the
+associated backend operation before freeing its state. A cancelled
+operation MUST NOT issue a later reply, authenticate the session, or use
+the state of a subsequent connection that reuses its file descriptor.
+The operation MUST retain its original deadline across config reload.
+Destroying a RADIUS context MUST stop its watchers and detach outstanding
+requests without callbacks. A request handle still held by its owner MUST
+remain safely cancellable after that context has been destroyed.
+**Strength:** MUST / MUST NOT
+**Status:** REVIEW
+**Source:** issue #648 (pending-operation lifetime and cancellation);
+`src/sec-mod-auth.c` (`handle_sec_auth_cont`)
+**Acceptance:** negative, local — disconnect a worker with an outstanding
+Access-Request, then deliver its delayed Access-Accept after another
+worker connects. The new worker MUST NOT receive that result. Repeat with
+a timeout and with a config reload during the exchange; verify resource
+release and that an independent authentication still succeeds.
+Also tear down a context before cancelling an outstanding owner-held handle;
+verify that cancellation and subsequent owner cleanup do not access freed memory.
+**Links:** REQ-AUTH-AUTH-044
+
+### REQ-AUTH-AUTH-046 — RADIUS authentication overload fails without a waiting queue
+
+**Requirement:** When the authentication context has 256 outstanding
+RADIUS requests, sec-mod MUST NOT submit or queue another authentication
+exchange on that context or cancel existing operations. It MUST fail the
+new operation and apply the normal failure score per REQ-AUTH-AUTH-028.
+An authentication context's capacity MUST be independent of accounting
+capacity. Established VPN sessions and time spent waiting for user input
+between Access-Challenge rounds MUST NOT consume network request slots.
+**Strength:** MUST / MUST NOT
+**Status:** REVIEW
+**Source:** issue #648, note 4009636023 (overload alternatives); initial
+implementation scope: immediate failure without an application queue;
+radcli 2.0.1 `RADCLI_CTX_MAX_INFLIGHT`
+**Acceptance:** negative and positive, local — hold 256 authentication
+exchanges, verify that the next fails promptly with no additional RADIUS
+packet; release one exchange and verify that a new authentication succeeds.
+Accounting MUST remain independently usable.
+The load regression MUST allow the configured RADIUS retry interval when
+collecting cookies after a UDP reply burst, using a bounded shared deadline.
+It MUST also discard one authentication reply deliberately and verify that
+a retransmission completes authentication; a permanently silent peer MUST
+still fail within the configured request lifetime.
+**Links:** REQ-AUTH-AUTH-003, REQ-AUTH-AUTH-028, REQ-AUTH-AUTH-044, REQ-AUTH-ACCT-003
+
+### REQ-AUTH-AUTH-047 — Asynchronous requests preserve configured shared secrets
+
+**Requirement:** UDP and TCP authentication and accounting MUST use the shared secret
+selected by radcli for the corresponding server, including when it is stored
+in the legacy `servers` file. The secret MUST be available before request
+encoding; the two server types MUST NOT overwrite each other's secret.
+For secrets configured only in `servers`, radcli MUST resolve the secret
+when sending the request, including after a change in file availability.
+A missing `servers` file MUST NOT prevent sec-mod from starting. Until the
+secret is available, requests using that context MUST fail without sending a
+packet. The first request after the file is restored MUST retry the lookup.
+**Strength:** MUST / MUST NOT
+**Status:** REVIEW
+**Source:** `src/radius-async.c`; compatibility with the existing
+`tests/data/radiusclient/servers` configuration
+**Acceptance:** positive and negative, local (`tests/radius-async`) — verify
+the Message-Authenticator of Access-Requests and the Request Authenticator
+of Accounting-Requests against the configured secret. Reject a packet with
+an invalid authenticator. `tests/radius` MUST authenticate and account with
+FreeRADIUS using a separate `servers` file. Test both a missing file at
+startup and a file removed after a successful login. In each case verify
+that the login fails locally without a packet, restore the file and verify
+that authentication and accounting succeed on the same sec-mod.
+**Links:** REQ-AUTH-AUTH-044, REQ-AUTH-ACCT-010
+
+### REQ-AUTH-AUTH-048 — Site dictionaries preserve User-Password protection
+
+**Requirement:** Access-Request attribute 2 MUST retain RFC 2865 password
+hiding with the built-in dictionary alone or with compatible extensions,
+including a redeclaration of User-Password without `encrypt=User-Password`.
+The asynchronous backend MUST NOT transmit the cleartext password.
+**Strength:** MUST / MUST NOT
+**Status:** REVIEW
+**Source:** compatibility with `rc_aaa()` password encoding;
+`tests/data/radiusclient/dictionary`
+**Acceptance:** negative and positive, local (`tests/radius-async`) — the
+test peer MUST reject unpadded or cleartext attribute 2, decrypt its value
+with the shared secret and request authenticator, and compare it with the
+submitted test password. `tests/radius` MUST accept the correct password
+and reject an incorrect one. `radius-dictionary-extra` MUST also
+authenticate with a compatible User-Password redeclaration.
+**Links:** REQ-AUTH-AUTH-047
 
 ## ACCT — accounting method selection
 

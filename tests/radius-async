@@ -4,6 +4,10 @@
 srcdir=${srcdir:-.}
 SERV=${SERV:-../src/ocserv}
 NO_NEED_ROOT=1
+# Ban enforcement needs a non-local client.
+if test "${1:-}" = --timeout-ban; then
+    NO_NEED_ROOT=
+fi
 PIDFILE=radius-async.$$.pid
 RADIUSCLIENT_DIR="$(pwd)/radius-async.$$.tmp"
 SERVERLOG=radius-async.$$.log
@@ -21,21 +25,77 @@ finish() {
 }
 trap finish EXIT
 . "${srcdir}/common.sh"
-. "${srcdir}/random-vpnnet.sh"
+require_oc_client
+# Only the ban test needs separate client and server namespaces.
+if test -z "$NO_NEED_ROOT"; then
+    . "${srcdir}/random-net.sh"
+    . "${srcdir}/ns.sh"
+    RAW_OPENCONNECT="${OPENCONNECT}"
+else
+    . "${srcdir}/random-vpnnet.sh"
+fi
 mkdir -p "${RADIUSCLIENT_DIR}" || exit 1
 
 eval "${GETPORT}"
 RADIUS_PORT=${PORT}
 update_config radius-async-client.config
 mv "${CONFIG}" "${RADIUSCLIENT_DIR}/radius.conf"
+# Use a long default realm to exercise User-Name beyond the old local buffer.
+if test "${2:-}" = realm; then
+    export TEST_RADIUS_REALM=research.department.engineering.infrastructure.integration.example.test
+    echo "default_realm $TEST_RADIUS_REALM" >> "${RADIUSCLIENT_DIR}/radius.conf" || exit 1
+fi
 update_config radius-async-servers.config
 mv "${CONFIG}" "${RADIUSCLIENT_DIR}/servers"
+# Native fixtures use private sockets and never need an ocserv process.
+case "${1:-}" in
+    --limit)
+        # Both raw contexts bypass sec-mod, so give each a NAS identity.
+        echo 'nas-identifier test-nas' >> "${RADIUSCLIENT_DIR}/radius.conf" || exit 1
+        LD_PRELOAD=libsocket_wrapper.so "${RADIUS_ASYNC_LIMIT}" \
+            "${RADIUSCLIENT_DIR}/radius.conf" "${ADDRESS}" "${RADIUS_PORT}"
+        RESULT=$?
+        exit "$RESULT" ;;
+esac
 eval "${GETPORT}"
 update_config radius-async.config
-VERBOSE=1 launch_simple_sr_server -f -p "${PIDFILE}" -c "${CONFIG}" >"${SERVERLOG}" 2>&1
+# Both score and statistics checks observe main through its control socket.
+if test "${1:-}" = --stats || test "${1:-}" = --timeout-ban; then
+    printf '\nuse-occtl = true\nocctl-socket-file = %s\nserver-stats-reset-time = 0\n' "${RADIUSCLIENT_DIR}/occtl" >> "${CONFIG}" || exit 1
+fi
+# Count only failed logins. Keep one UDP retry so the test can distinguish
+# a failed attempt from individual unanswered packets.
+if test "${1:-}" = --timeout-ban; then
+    sed -i 's/^max-ban-score = .*/max-ban-score = 30/' "${CONFIG}" || exit 1
+    printf '\nban-points-connection = 0\nban-points-wrong-password = 10\n' >> "${CONFIG}" || exit 1
+    sed -i 's/^radius_timeout .*/radius_timeout 1/' "${RADIUSCLIENT_DIR}/radius.conf" || exit 1
+fi
+# Run network namespace fixtures on the server side of the veth pair.
+if test -z "$NO_NEED_ROOT"; then
+    ${CMDNS2} "${SERV}" -f -d 3 -p "${PIDFILE}" -c "${CONFIG}" >"${SERVERLOG}" 2>&1 &
+else
+    VERBOSE=1 launch_simple_sr_server -f -p "${PIDFILE}" -c "${CONFIG}" >"${SERVERLOG}" 2>&1
+fi
 PID=$!
 wait_file_contents "${SERVERLOG}" "sec-mod initialized" 15
 
+# Keep the UDP peer beside ocserv and run OpenConnect in the client namespace.
+if test "${1:-}" = --timeout-ban; then
+    export NSNAME1 CLI_ADDRESS
+    ${CMDNS2} python3 "${srcdir}/radius-async.py" \
+        "${RAW_OPENCONNECT}" "${ADDRESS}" "${PORT}" "${RADIUS_PORT}" \
+        "${PID}" "${SERVERLOG}" timeout-ban "${RADIUSCLIENT_DIR}/occtl"
+    RESULT=$?
+    exit "${RESULT}"
+fi
+# Run the first login only after both backend contexts have been initialized.
+if test "${1:-}" = --stats; then
+    LD_PRELOAD=libsocket_wrapper.so python3 "${srcdir}/radius-async.py" \
+        "${RAW_OPENCONNECT}" "${ADDRESS}" "${PORT}" "${RADIUS_PORT}" \
+        "${PID}" "${SERVERLOG}" stats "${RADIUSCLIENT_DIR}/occtl"
+    RESULT=$?
+    exit "${RESULT}"
+fi
 # IPC framing has its own fixture and does not share a daemon with logins.
 if test "${1:-}" = --ipc; then
     "${SECMOD_ASYNC_IPC}" "${OCCTL_SOCKET}".*.0
@@ -43,5 +103,9 @@ if test "${1:-}" = --ipc; then
     exit "$RESULT"
 fi
 
-echo "FAIL: expected --ipc"
-exit 1
+# Each authentication scenario owns a fresh daemon.
+LD_PRELOAD=libsocket_wrapper.so python3 "${srcdir}/radius-async.py" \
+    "${RAW_OPENCONNECT}" "${ADDRESS}" "${PORT}" "${RADIUS_PORT}" \
+    "${PID}" "${SERVERLOG}" "$2"
+RESULT=$?
+exit "${RESULT}"

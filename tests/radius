@@ -129,7 +129,6 @@ elif test "$1" = --failover; then
 	RADIUSCLIENT_CONFIG="$RADDB_DIR/radcli.conf"
 	sed -e 's/^radius_timeout[[:space:]].*/radius_timeout 1/' \
 	    -e 's/^radius_retries[[:space:]].*/radius_retries 1/' \
-	    -e 's/^authserver[[:space:]].*/authserver localhost:18180,localhost/' \
 	    -e 's/^acctserver[[:space:]].*/acctserver localhost:18181,localhost/' \
 	    "$RADIUSCLIENT_DIR/radiusclient.conf" > "$RADIUSCLIENT_CONFIG" || exit 1
 	sed -i "s|$RADIUSCLIENT_DIR/radiusclient.conf|$RADIUSCLIENT_CONFIG|" "$CONFIG" || exit 1
