@@ -485,4 +485,11 @@ void cookie_authenticate_or_exit(worker_st *ws);
 
 int add_owasp_headers(worker_st *ws);
 
+#ifdef OCSERV_WORKER_VPN_TEST
+void worker_vpn_test_apply_tcp_pmtu(worker_st *ws, unsigned int max);
+int worker_vpn_test_mtu_not_ok(worker_st *ws, struct dtls_st *dtls);
+ssize_t worker_vpn_test_send_dtls_dpd(worker_st *ws, struct dtls_st *dtls,
+				      unsigned int data_mtu);
+#endif /* OCSERV_WORKER_VPN_TEST */
+
 #endif

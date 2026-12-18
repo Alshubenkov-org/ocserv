@@ -743,6 +743,44 @@ unchanged; a later DTLS record may reactivate DTLS. Framing validation does
 not imply successful decompression or IP-payload validation.
 **Links:** REQ-WORKER-NET-009, REQ-WORKER-NET-010, REQ-WORKER-NET-011
 
+### REQ-WORKER-NET-013 — TCP PMTU reduction is preserved, IPv6 PATHMTU never exceeds `adv_link_mtu`, and DTLS DPD handles `GNUTLS_E_LARGE_PACKET`
+
+**Requirement:** Path MTU discovery (RFC 1191, RFC 8201, RFC 8899) in the
+worker MUST preserve and bound link MTU monotonically:
+  - In `connect_handler()`, `calc_mtu_values()` MUST compute protocol and
+    crypto overheads and initialize `ws->link_mtu = ws->vinfo.mtu` and
+    `ws->adv_link_mtu = ws->link_mtu` **before** applying any TCP PMTU
+    reduction (`get_pmtu_approx()`). When `get_pmtu_approx()` returns a value
+    `max` satisfying `MIN_MTU(ws) <= max < ws->link_mtu`, `connect_handler()`
+    MUST apply `link_mtu_set(ws, DTLS_ACTIVE(ws), max)` and update
+    `ws->adv_link_mtu = ws->link_mtu`, so the reduced MTU is not overwritten
+    by `calc_mtu_values()` and is advertised in `X-CSTP-MTU`/`X-DTLS-MTU`.
+  - In `mtu_not_ok()` (IPv6 `IPV6_PATHMTU` branch), if the kernel reports
+    `mtuinfo.ip6m_mtu > ws->adv_link_mtu`, the worker MUST call
+    `disable_mtu_disc(ws, dtls)` and return without calling `link_mtu_set()`
+    with the oversized value, preserving `ws->link_mtu <= ws->adv_link_mtu`.
+  - In `mtu_discovery_init()`, the `"Initializing MTU discovery"` debug log
+    MUST be emitted only when `WSRCONFIG(ws)->try_mtu != 0`.
+  - In `periodic_check()`, when the padded DTLS DPD probe
+    (`dtls_send(DTLS_ACTIVE(ws), ws->buffer, data_mtu + 1)`) returns
+    `GNUTLS_E_LARGE_PACKET`, the worker MUST call `mtu_not_ok(ws,
+    DTLS_ACTIVE(ws))` and retry with a 1-byte DPD probe
+    (`dtls_send(DTLS_ACTIVE(ws), ws->buffer, 1)`) before passing `ret` to
+    `dtls_fail()`.
+**Strength:** MUST
+**Status:** DERIVED
+**Source:** src/worker-vpn.c (`connect_handler()`, `calc_mtu_values()`,
+`mtu_not_ok()`, `mtu_discovery_init()`, `periodic_check()`)
+**Acceptance:** unit, local — `tests/pmtud-bounds.c`:
+  - Positive: TCP PMTU reduction `< vinfo.mtu` and `>= MIN_MTU(ws)` is
+    preserved in both `ws->link_mtu` and `ws->adv_link_mtu`; IPv6
+    `IPV6_PATHMTU` `<= adv_link_mtu` lowers `ws->link_mtu`.
+  - Negative: IPv6 `IPV6_PATHMTU > adv_link_mtu` disables `try_mtu` and does
+    not raise `ws->link_mtu` above `ws->adv_link_mtu`; DTLS DPD
+    `GNUTLS_E_LARGE_PACKET` triggers `mtu_not_ok()` and retries a 1-byte DPD
+    probe instead of failing UDP immediately.
+**Links:** REQ-WORKER-NET-003, REQ-WORKER-NET-009
+
 ## Completeness notes
 
 - **`worker-vpn.c` main loops** (`tls_mainloop`, `dtls_mainloop`,
