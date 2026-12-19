@@ -743,6 +743,20 @@ unchanged; a later DTLS record may reactivate DTLS. Framing validation does
 not imply successful decompression or IP-payload validation.
 **Links:** REQ-WORKER-NET-009, REQ-WORKER-NET-010, REQ-WORKER-NET-011
 
+### REQ-WORKER-NET-013 — CONNECT unconditionally replies X-CSTP-TCP-Keepalive: false
+
+**Requirement:** In `connect_handler()`, the worker MUST reply
+`X-CSTP-TCP-Keepalive: false` on every accepted CONNECT request. ocserv does
+not enable `SO_KEEPALIVE` on the client socket, and advertising `true` does not
+match server behavior.
+**Strength:** MUST
+**Status:** DERIVED
+**Source:** src/worker-vpn.c `connect_handler()`
+**Acceptance:** `tests/test-cstp-tcp-keepalive.py` — positive
+(`X-CSTP-TCP-Keepalive: false` present in CONNECT reply) and negative
+(`X-CSTP-TCP-Keepalive: true` absent from CONNECT reply). CI (tun-tests).
+**Links:** REQ-WORKER-NET-002
+
 ## Completeness notes
 
 - **`worker-vpn.c` main loops** (`tls_mainloop`, `dtls_mainloop`,

@@ -1,4 +1,7 @@
 * Version 1.6.2 (unreleased)
+- The CONNECT response now always sends X-CSTP-TCP-Keepalive: false.
+  ocserv does not enable SO_KEEPALIVE on the client socket, and advertising
+  true caused mobile Cisco Secure Client to close the tunnel on suspend.
 - The legacy DTLS negotiation no longer offers DES-CBC3-SHA; a client
   offering only that ciphersuite stays on TLS (#799).
 - Enforce RFC 5280 Extended Key Usage extension when present.

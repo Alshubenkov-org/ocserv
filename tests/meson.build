@@ -337,6 +337,15 @@ if get_option('tun-tests')
       workdir: test_workdir,
     )
   endforeach
+
+  if python3.found()
+    test('test-cstp-tcp-keepalive', python3,
+      args:    [files('test-cstp-tcp-keepalive.py')],
+      env:     test_env,
+      timeout: 60,
+      workdir: test_workdir,
+    )
+  endif
 endif
 
 if have_cwrap_pam
