@@ -143,8 +143,9 @@ device and the client. The tasks handled are:
 
 ## The ACME helper (ocserv-acme)
 
-A virtual host that sets `acme-url` has its first `server-cert` obtained
-and renewed from an ACME certificate authority (RFC 8555).
+A virtual host that sets `acme-url` has its certificate obtained and
+renewed from an ACME certificate authority (RFC 8555). Such a vhost sets
+no `server-cert`: its certificate is kept in `acme-state-dir`.
 
 The name is validated with the tls-alpn-01 challenge (RFC 8737). In it the
 certificate authority itself opens a TLS connection to port 443 of the
@@ -164,14 +165,17 @@ Everything else that is specific to ACME is in two programs outside main:
    of that time. It keeps the privileges of main, never opens a network
    connection and is not linked with the HTTP and JSON libraries. It:
 
-   * looks at the `server-cert` of each of its vhosts when it starts and
-     every 15 minutes after that, and requests a certificate for a vhost
-     when the present one is self-signed (the one a new vhost is started
-     with), lacks a name of `acme-requested-domain`, or is in the last
-     third of its lifetime;
-
    * creates `acme-state-dir` when it is missing, and reads or creates the
      ACME account key in it;
+
+   * asks the security module for the public key of the `server-key` of
+     each of its vhosts;
+
+   * looks at the certificate stored for each of its vhosts when it
+     starts and every 15 minutes after that, and requests a certificate
+     for a vhost when none is stored yet, or the stored one is for
+     another key, lacks a name of `acme-requested-domain`, or is in the
+     last third of its lifetime;
 
    * runs the acme client (below) to request a certificate, one request
      at a time, and serves the only two things the acme client can ask
@@ -191,7 +195,7 @@ Everything else that is specific to ACME is in two programs outside main:
    `run-as-user` and `run-as-group`, gives up the ability to create
    processes and to be traced and, with `isolate-workers`, confines its
    system calls as a worker does. It is given the account key and the
-   public key of the present certificate, never `server-key`: the
+   public key of the vhost, never `server-key`: the
    signatures on the certificate request and on the challenge certificate
    are made by the security module over its signing socket, the way a
    worker's TLS handshake is signed. A `server-key` kept in PKCS #11 or a
@@ -200,25 +204,26 @@ Everything else that is specific to ACME is in two programs outside main:
 The acme installer treats the acme client as untrusted, since the acme
 client parses the answers of a remote server. A challenge certificate is
 stored only if it is a single certificate for a name of
-`acme-requested-domain`, has the public key of the present certificate
-and carries the acmeIdentifier extension. An issued chain is installed
-only if it loads the way the server loads `server-cert`, has that same
-public key and names every `acme-requested-domain`. The files are owned
-by the user ocserv was started as, so neither the acme client nor a
-worker, which share `run-as-user`, can alter them.
+`acme-requested-domain`, has the public key of the vhost and carries the
+acmeIdentifier extension. An issued chain is installed only if it loads
+the way the server loads a certificate chain, has that same public key
+and names every `acme-requested-domain`. It is written to a temporary
+file in `acme-state-dir` and moved into place. The files are owned by the
+user ocserv was started as, so neither the acme client nor a worker,
+which share `run-as-user`, can alter them.
 
-`server-cert` has to be a file for this: the chain is written to a
-temporary file in the same directory, with the mode and owner of the file
-it replaces, and moved over it, following a symbolic link to its target.
-`acme-url` together with a `server-cert` that is a PKCS #11 or TPM URL is
-refused when the configuration is checked.
+The administrator provides the `server-key` of such a vhost as for any
+other, as a file or as a PKCS #11 or TPM URL, and nothing else: there is
+no certificate to create before the first start. `acme-url` together with
+`server-cert`, or with more than one `server-key`, is refused when the
+configuration is checked.
 
-The server does not start without a `server-cert`, so a vhost that is new
-to ACME is started with a self-signed certificate for its `server-key`,
-which the administrator creates. `server-cert` is the only place where
-the certificate of a vhost is kept; there is no second store. A
-self-signed certificate in it therefore is how the acme installer knows
-that none has been issued yet.
+Until its first certificate is issued the vhost has none. The server
+starts nevertheless: main and the workers load such a vhost without a
+certificate, and a TLS handshake for it fails, except the one of the
+validation, which is answered with the challenge certificate. Other
+vhosts are not affected. No placeholder certificate is made meanwhile, as
+a client could only be asked to accept a certificate it cannot verify.
 
 The other processes do the following for ACME:
 
@@ -228,7 +233,8 @@ The other processes do the following for ACME:
    Main neither reads what the certificate authority returns nor writes
    any file for it, and keeps no timer or state per vhost.
 
- * The security module signs for the acme client as it does for a worker.
+ * The security module signs for the acme client as it does for a worker,
+   and tells the acme installer the public key of a vhost's `server-key`.
 
  * A worker loads the challenge certificate the acme installer has
    stored, if there is one, together with the server's certificates when
@@ -255,6 +261,8 @@ sequenceDiagram
     participant w as worker
 
     m->>i: fork + exec at startup, ACME_STARTUP
+    i->>sm: ask for the public key of server-key
+    sm->>i: public key
     Note over i: sleeps until a certificate is due
     i->>c: fork + exec (settings of the vhost, account key)
     Note over c: drop privileges, confine
@@ -276,7 +284,7 @@ sequenceDiagram
     c->>ca: finalize, download
     ca->>c: certificate chain
     c->>i: ACME_CERT (chain)
-    Note over i: verify, replace server-cert
+    Note over i: verify, store in acme-state-dir
     i->>m: ACME_INSTALLED
     Note over m: reload the configuration
 ```
