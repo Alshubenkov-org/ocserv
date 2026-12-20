@@ -213,6 +213,13 @@ it replaces, and moved over it, following a symbolic link to its target.
 `acme-url` together with a `server-cert` that is a PKCS #11 or TPM URL is
 refused when the configuration is checked.
 
+The server does not start without a `server-cert`, so a vhost that is new
+to ACME is started with a self-signed certificate for its `server-key`,
+which the administrator creates. `server-cert` is the only place where
+the certificate of a vhost is kept; there is no second store. A
+self-signed certificate in it therefore is how the acme installer knows
+that none has been issued yet.
+
 The other processes do the following for ACME:
 
  * Main starts the acme installer as described and starts it again should
@@ -229,6 +236,14 @@ The other processes do the following for ACME:
    it is answered with the challenge certificate and closed. This is the
    whole part of the worker: it does not contact the certificate
    authority, and such a connection carries no HTTP request.
+
+   A challenge certificate is stored only for the seconds a validation
+   takes. At any other time a worker does not use ALPN at all and its
+   handshake is the one of a server without ACME, also when a client
+   offers `acme-tls/1`. During a validation a client that does not offer
+   `acme-tls/1` sees no difference either, and one that does gets what RFC
+   8737 prescribes for any server. ACME thus adds no way to tell an ocserv
+   server from another TLS server.
 
 ```mermaid
 sequenceDiagram
