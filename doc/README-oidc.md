@@ -11,7 +11,14 @@ kind of client is accepted:
 ```
 auth = "oidc[config=/etc/ocserv/oidc.json]"               # bearer tokens
 auth = "oidc[config=/etc/ocserv/oidc.json,mode=browser]"  # browser login
+auth = "oidc[config=/etc/ocserv/oidc.json,mode=browser,provider-ca=/etc/ocserv/provider-ca.pem]"
 ```
+
+When the OIDC provider uses a private CA, pass a PEM CA bundle with the
+`provider-ca` suboption or the `ca_file` field in `oidc.json`. Setting both
+to different paths is a configuration error. When set, `provider-ca` /
+`ca_file` replaces the default CA bundle and disables ambient CA directories
+and native trust stores for OIDC provider HTTPS requests.
 
 Only one OIDC method can be configured on a virtual host, whether in 'auth'
 or in 'enable-auth'. A virtual host without an 'auth' of its own inherits the
@@ -239,6 +246,11 @@ other audiences as well must carry an 'azp' claim, and 'azp', when present,
 must be the 'client_id'. As the issuer is compared exactly, the provider must be
 reached at the address it announces as its issuer; with Keycloak behind a
 proxy, set its hostname accordingly.
+
+The optional 'ca_file' field (a non-empty JSON string) names a readable PEM CA
+bundle for HTTPS requests to the OIDC provider in either mode. It replaces the
+default CA bundle, clears ambient CA directories and native trust stores, and
+must not conflict with the `provider-ca` suboption.
 
 The remaining fields are only used with `mode=browser`; 'client_id' and
 'redirect_uri' are required there, and ocserv does not start without them:

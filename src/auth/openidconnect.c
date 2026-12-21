@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/stat.h>
 #include "vpn.h"
 #include <ctype.h>
 #include "auth/plain.h"
@@ -182,6 +183,7 @@ typedef struct oidc_vctx_st {
 	bool client_secret_post;
 	const char *redirect_uri;
 	const char *groups_claim;
+	char *provider_ca;
 } oidc_vctx_st;
 
 typedef struct oidc_st {
@@ -637,12 +639,41 @@ static int oidc_config_limit(json_t *config, const char *name, int def)
 	return (int)json_integer_value(v);
 }
 
+static void oidc_set_provider_ca(struct oidc_vctx_st *vc, const char *path,
+				 const char *opt_name)
+{
+	struct stat st;
+
+	if ((stat(path, &st) != 0) || !S_ISREG(st.st_mode) ||
+	    (st.st_size <= 0) || (access(path, R_OK) != 0)) {
+		oc_syslog(LOG_ERR,
+			  "ocserv-oidc: %s is not a readable non-empty "
+			  "file: %s",
+			  opt_name, path);
+		exit(EXIT_FAILURE);
+	}
+	if (vc->provider_ca != NULL) {
+		if (strcmp(vc->provider_ca, path) != 0) {
+			oc_syslog(LOG_ERR,
+				  "ocserv-oidc: provider-ca and ca_file "
+				  "conflict");
+			exit(EXIT_FAILURE);
+		}
+		return;
+	}
+	vc->provider_ca = talloc_strdup(vc, path);
+	if (vc->provider_ca == NULL) {
+		oc_syslog(LOG_ERR, "ocserv-oidc allocation failure!");
+		exit(EXIT_FAILURE);
+	}
+}
+
 static void oidc_vhost_init(void **vctx, void *pool, void *additional)
 {
 	const oidc_cfg_st *cfg = (const oidc_cfg_st *)additional;
 	const char *config = cfg != NULL ? cfg->config : NULL;
 	json_error_t err;
-	json_t *secret_json, *method_json;
+	json_t *secret_json, *method_json, *ca_file_json;
 	const char *auth_method;
 	struct oidc_vctx_st *vc;
 
@@ -661,6 +692,9 @@ static void oidc_vhost_init(void **vctx, void *pool, void *additional)
 	vc->client_secret_post = true;
 	vc->redirect_uri = NULL;
 	vc->groups_claim = NULL;
+	vc->provider_ca = NULL;
+	if ((cfg != NULL) && (cfg->provider_ca != NULL))
+		oidc_set_provider_ca(vc, cfg->provider_ca, "provider-ca");
 	vc->mode = cfg != NULL ? cfg->mode : OIDC_MODE_BEARER;
 	vc->pool = pool;
 	oidc_sso_state_db_init(vc);
@@ -765,6 +799,21 @@ static void oidc_vhost_init(void **vctx, void *pool, void *additional)
 	vc->groups_claim =
 		json_string_value(json_object_get(vc->config, "groups_claim"));
 
+	ca_file_json = json_object_get(vc->config, "ca_file");
+	if (ca_file_json != NULL) {
+		if (!json_is_string(ca_file_json) ||
+		    (json_string_length(ca_file_json) == 0) ||
+		    (strlen(json_string_value(ca_file_json)) !=
+		     json_string_length(ca_file_json))) {
+			oc_syslog(LOG_ERR,
+				  "ocserv-oidc: ca_file must be a non-empty "
+				  "string");
+			exit(EXIT_FAILURE);
+		}
+		oidc_set_provider_ca(vc, json_string_value(ca_file_json),
+				     "ca_file");
+	}
+
 	/*
 	 * The mode decides how users log in; a setting which only the other
 	 * mode uses is pointed out rather than silently ignored.
@@ -815,6 +864,8 @@ static void oidc_vhost_deinit(void *ctx)
 	vctx->authorization_endpoint = NULL;
 	talloc_free(vctx->token_endpoint);
 	vctx->token_endpoint = NULL;
+	talloc_free(vctx->provider_ca);
+	vctx->provider_ca = NULL;
 
 	if (vctx->jwks) {
 		json_decref(vctx->jwks);
@@ -1022,7 +1073,8 @@ static size_t oidc_json_parser_context_callback(char *ptr, size_t size,
 static json_t *oidc_fetch_json_from_uri(void *pool, const char *uri,
 					const char *post_data,
 					const char *basic_user,
-					const char *basic_password)
+					const char *basic_password,
+					const char *ca_file)
 {
 	oidc_json_parser_context context = { pool, NULL, 0, 0 };
 	json_t *json = NULL;
@@ -1053,6 +1105,21 @@ static json_t *oidc_fetch_json_from_uri(void *pool, const char *uri,
 			"ocserv-oidc: failed to download JSON document: URI %s, CURLcode %d",
 			uri, res);
 		goto cleanup;
+	}
+
+	if (ca_file != NULL) {
+		res = curl_easy_setopt(curl, CURLOPT_CAINFO, ca_file);
+		if (res == CURLE_OK)
+			res = curl_easy_setopt(curl, CURLOPT_CAPATH, NULL);
+		if (res == CURLE_OK)
+			res = curl_easy_setopt(curl, CURLOPT_SSL_OPTIONS, 0L);
+		if (res != CURLE_OK) {
+			oc_syslog(LOG_ERR,
+				  "ocserv-oidc: CA bundle '%s' failed on %s: "
+				  "CURLcode %d",
+				  ca_file, uri, res);
+			goto cleanup;
+		}
 	}
 
 	res = curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT,
@@ -1114,7 +1181,7 @@ static json_t *oidc_fetch_json_from_uri(void *pool, const char *uri,
 		goto cleanup;
 	}
 
-	res = curl_easy_setopt(curl, CURLOPT_WRITEDATA, &context);
+	res = curl_easy_setopt(curl, CURLOPT_WRITEDATA, (void *)&context);
 	if (res != CURLE_OK) {
 		oc_syslog(
 			LOG_ERR,
@@ -1250,7 +1317,8 @@ static json_t *oidc_token_exchange(oidc_vctx_st *vctx, const char *code,
 	}
 
 	response = oidc_fetch_json_from_uri(vctx->pool, vctx->token_endpoint,
-					    body, basic_user, basic_pass);
+					    body, basic_user, basic_pass,
+					    vctx->provider_ca);
 	if (response == NULL) {
 		oc_syslog(LOG_NOTICE,
 			  "ocserv-oidc: token endpoint request failed");
@@ -1703,7 +1771,7 @@ static bool oidc_fetch_oidc_keys(oidc_vctx_st *vctx)
 
 	oidc_config = oidc_fetch_json_from_uri(
 		vctx->pool, json_string_value(openid_configuration_url), NULL,
-		NULL, NULL);
+		NULL, NULL, vctx->provider_ca);
 
 	if (!oidc_config) {
 		oc_syslog(LOG_ERR,
@@ -1768,7 +1836,7 @@ static bool oidc_fetch_oidc_keys(oidc_vctx_st *vctx)
 	}
 
 	jwks = oidc_fetch_json_from_uri(vctx->pool, json_string_value(jwks_uri),
-					NULL, NULL, NULL);
+					NULL, NULL, NULL, vctx->provider_ca);
 	if (!jwks) {
 		oc_syslog(LOG_ERR,
 			  "ocserv-oidc: failed to fetch keys from jwks_uri %s",

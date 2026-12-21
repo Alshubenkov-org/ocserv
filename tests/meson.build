@@ -126,6 +126,18 @@ if oidc_enabled
     dependencies: test_base_deps + [gnutls_dep],
     include_directories: test_inc,
   )
+  oidc_ca_bundle_exe = executable('oidc-ca-bundle',
+    ['oidc-ca-bundle.c', '../src/auth/openidconnect.c', '../src/subconfig.c',
+     '../src/str.c', '../src/common/hmac.c'],
+    c_args: ['-ffunction-sections', '-fdata-sections'],
+    link_args: ['-Wl,--gc-sections',
+                '-Wl,--wrap=curl_easy_setopt',
+                '-Wl,--wrap=curl_easy_perform'],
+    dependencies: test_base_deps + [gnutls_dep, curl_dep, cjose_dep, jansson_dep],
+    include_directories: test_inc,
+  )
+  test('oidc-ca-bundle', oidc_ca_bundle_exe,
+    env: test_env, workdir: test_workdir, timeout: 60)
 endif
 
 # --------------------------------------------------------------------------

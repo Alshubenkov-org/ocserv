@@ -1,4 +1,6 @@
 * Version 1.6.2 (unreleased)
+- OIDC: added the provider-ca suboption and ca_file JSON setting to configure
+  an exclusive PEM CA bundle for OIDC provider HTTPS requests (#789).
 - With predictable-ips = false, reuse the random lease seed across reconnects
   with the same cookie (#809)
 - ocserv now always sends X-CSTP-TCP-Keepalive: false matching its behavior.

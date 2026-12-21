@@ -1043,7 +1043,8 @@ REQ-AUTH-AUTH-003.
 ### REQ-AUTH-AUTH-036 — `oidc[...]` points at a JSON config file requiring `openid_configuration_url`, `required_claims`, `user_name_claim`, and selects a mode; missing keys are fatal, and only one OIDC method is allowed
 
 **Requirement:** `oidc_get_brackets_string()` returns an `oidc_cfg_st`
-carrying the configured path and the mode: `mode=bearer`, the default, or
+carrying the configured path, the optional `provider-ca=<path>` suboption
+(REQ-AUTH-AUTH-052), and the mode: `mode=bearer`, the default, or
 `mode=browser`; any other mode or suboption MUST be fatal at startup;
 `oidc_vhost_init()` MUST `json_load_file()` it and `exit(EXIT_FAILURE)` (via
 `mslog`/`fprintf` + exit) if the JSON cannot be parsed, or if any of
@@ -1067,8 +1068,7 @@ inherited.
 **Status:** DERIVED
 **Source:** src/subconfig.c (`oidc_get_brackets_string`); src/config.c
 (`check_for_duplicate_oidc_auth`, `vhost_inherit_static_config`);
-src/auth/openidconnect.c:36
-(`MINIMUM_KEY_REFRESH_INTERVAL`), 57-119 (`oidc_vhost_init`)
+src/auth/openidconnect.c (`MINIMUM_KEY_REFRESH_INTERVAL`, `oidc_vhost_init`)
 **Acceptance:** negative, local — an `oidc` config JSON missing
 `required_claims`; confirm `ocserv` exits at startup with "config file missing
 required_claims". Missing `user_name_claim`: analogous message. An unreachable
@@ -1309,6 +1309,35 @@ with each credential encoded separately before HTTP Basic assembly. A rejected
 code exchange MUST produce exactly one token endpoint request and no login
 token, including a wrong method or client ID.
 **Links:** REQ-AUTH-AUTH-043
+
+### REQ-AUTH-AUTH-052 — OIDC provider HTTPS requests support an exclusive custom CA bundle
+
+**Requirement:** The OIDC backend MUST NOT silently fall back to ambient CA
+directories or native trust stores when a custom provider CA bundle is
+configured, and MUST NOT accept an empty, non-string, unreadable, or
+conflicting CA bundle path. The backend MUST accept an optional PEM CA bundle
+path via the bracketed `provider-ca=<path>` suboption or the `ca_file` JSON
+string in `oidc.json`. When configured, `oidc_vhost_init()` MUST verify that
+the path is a non-empty readable file (`access(path, R_OK) == 0`) and MUST exit
+with `EXIT_FAILURE` if `provider-ca` and `ca_file` name different paths or if
+the path is invalid or unreadable. Every libcurl HTTPS request in
+`oidc_fetch_json_from_uri()` (discovery metadata, JWKS, and token exchange)
+MUST set `CURLOPT_CAINFO` to the configured path, clear `CURLOPT_CAPATH` to
+`NULL`, and clear `CURLOPT_SSL_OPTIONS` to `0L`.
+**Strength:** MUST
+**Status:** DERIVED
+**Source:** src/common-config.h `oidc_cfg_st.provider_ca`, src/subconfig.c
+`oidc_get_brackets_string()`, src/auth/openidconnect.c `oidc_vhost_init()`,
+`oidc_fetch_json_from_uri()`
+**Acceptance:** `tests/oidc-ca-bundle.c` — unit (exercising the public
+`oidc_auth_funcs` vtable across discovery, JWKS, and token exchange while
+verifying the external libcurl TLS boundary), positive (`provider-ca`,
+`ca_file`, and matching duplicate paths apply exclusive `CURLOPT_CAINFO`,
+`CURLOPT_CAPATH == NULL`, and `CURLOPT_SSL_OPTIONS == 0L` on all three HTTPS
+requests) and negative (unconfigured custom CA rejected by private provider,
+unreadable path rejected, empty or non-string path rejected, and conflicting
+`provider-ca` vs `ca_file` rejected) ; local and CI
+**Links:** REQ-AUTH-AUTH-036, REQ-AUTH-AUTH-037, REQ-AUTH-AUTH-043
 
 ## ACCT — accounting method selection
 
