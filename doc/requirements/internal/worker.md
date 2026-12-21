@@ -744,6 +744,25 @@ unchanged; a later DTLS record may reactivate DTLS. Framing validation does
 not imply successful decompression or IP-payload validation.
 **Links:** REQ-WORKER-NET-009, REQ-WORKER-NET-010, REQ-WORKER-NET-011
 
+### REQ-WORKER-NET-013 — Built-in CONNECT headers reply X-CSTP-TCP-Keepalive: false
+
+**Requirement:** In `connect_handler()`, the worker's built-in `CONNECT`
+response headers MUST send `X-CSTP-TCP-Keepalive: false` on every accepted
+`CONNECT` request and MUST NOT send `X-CSTP-TCP-Keepalive: true` (excluding
+any administrator-configured `custom-header` entries), because ocserv does not
+enable `SO_KEEPALIVE` on the client socket.
+**Strength:** MUST
+**Status:** DERIVED
+**Source:** src/worker-vpn.c `connect_handler()`
+(`"X-CSTP-TCP-Keepalive: false\r\n"`)
+**Acceptance:** `tests/test-cstp-tcp-keepalive` — positive
+(`X-CSTP-TCP-Keepalive: false` present in `CONNECT` reply for an authenticated
+session with default headers) and negative (`X-CSTP-TCP-Keepalive: true`
+absent from `CONNECT` reply with default headers, failing against pre-fix code,
+and a login with invalid credentials rejected without opening a tunnel or
+sending any `X-CSTP-TCP-Keepalive` header) ; CI (tun-tests)
+**Links:** REQ-WORKER-NET-002
+
 ## Completeness notes
 
 - **`worker-vpn.c` main loops** (`tls_mainloop`, `dtls_mainloop`,
