@@ -155,6 +155,7 @@ ssize_t cstp_send(struct worker_st *ws, const void *data, size_t data_size);
 
 void cstp_cork(struct worker_st *ws);
 int cstp_uncork(struct worker_st *ws);
+int dtls_calc_sndbuf(int link_mtu, unsigned int output_buffer);
 
 /* DTLS API */
 void dtls_close(struct dtls_st *dtls);

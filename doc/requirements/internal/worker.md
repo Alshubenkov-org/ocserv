@@ -759,6 +759,31 @@ positive, `X-CSTP-TCP-Keepalive: false` is present; negative,
 `X-CSTP-TCP-Keepalive: true` is absent.
 **Links:** —
 
+### REQ-WORKER-NET-014 — Bounded DTLS SO_SNDBUF sizing and shared monotonic retry bounds in `dtls_send()` and `cstp_uncork()`
+
+**Requirement:** `dtls_calc_sndbuf()` MUST compute the UDP `SO_SNDBUF` size in
+64-bit unsigned arithmetic, clamp valid results to `[2048, 4194304]` bytes, and
+fail closed returning `0` on invalid inputs (`link_mtu <= 0` or
+`output_buffer == 0`). `cstp_uncork()` MUST call
+`gnutls_record_uncork(ws->session, 0)` without `GNUTLS_RECORD_WAIT` and
+saturate the accumulated byte count at `INT_MAX`. Both `dtls_send()` and `cstp_uncork()` MUST defer
+`clock_gettime(CLOCK_MONOTONIC)` until the first `GNUTLS_E_AGAIN` or
+`GNUTLS_E_INTERRUPTED` retry, and once a retry occurs on a non-blocking
+transport socket they MUST enforce a per-call monotonic
+`DEFAULT_SOCKET_TIMEOUT` deadline before waiting in `EINTR`-safe `poll(POLLOUT)`
+or starting another retry or partial flush, returning `GNUTLS_E_PUSH_ERROR`
+when the deadline expires before transmission completes (a final GnuTLS call
+started before the deadline that finishes sending returns the transmitted byte
+count).
+**Strength:** MUST
+**Status:** DERIVED
+**Source:** src/tlslib.c `dtls_calc_sndbuf()`, `dtls_send()`, `cstp_uncork()`,
+`wait_record_retry()`, `deadline_expired()`, `get_monotonic_ms()`,
+src/tlslib.h `dtls_calc_sndbuf()`, src/worker-vpn.c `setup_dtls_connection()`
+**Acceptance:** `tests/dtls-sndbuf-uncork.c` — unit, positive and negative ;
+local and CI
+**Links:** REQ-WORKER-NET-004
+
 ## Completeness notes
 
 - **`worker-vpn.c` main loops** (`tls_mainloop`, `dtls_mainloop`,

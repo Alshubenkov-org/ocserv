@@ -128,6 +128,21 @@ if oidc_enabled
   )
 endif
 
+dtls_sndbuf_uncork_exe = executable('dtls-sndbuf-uncork',
+  ['dtls-sndbuf-uncork.c', '../src/tlslib.c', '../src/ip-util.c'],
+  c_args: ['-DOCSERV_WORKER_PROCESS', '-DUNDER_TEST', '-ffunction-sections', '-fdata-sections'],
+  link_args: ['-Wl,--gc-sections',
+              '-Wl,--wrap=clock_gettime',
+              '-Wl,--wrap=gnutls_record_uncork',
+              '-Wl,--wrap=gnutls_record_check_corked',
+              '-Wl,--wrap=gnutls_record_send',
+              '-Wl,--wrap=poll'],
+  dependencies: test_base_deps + [gnutls_dep],
+  include_directories: test_inc,
+)
+test('dtls-sndbuf-uncork', dtls_sndbuf_uncork_exe,
+  env: test_env, workdir: test_workdir, timeout: 30)
+
 # --------------------------------------------------------------------------
 # Shell script tests – always run
 # --------------------------------------------------------------------------

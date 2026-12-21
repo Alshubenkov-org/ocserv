@@ -1,4 +1,7 @@
 * Version 1.6.2 (unreleased)
+- Fixed UDP SO_SNDBUF calculation in setup_dtls_connection() (64-bit unsigned
+  arithmetic, 2048 B floor, 4 MiB cap), and enforced a lazy shared monotonic
+  DEFAULT_SOCKET_TIMEOUT retry bound in dtls_send() and cstp_uncork().
 - With predictable-ips = false, reuse the random lease seed across reconnects
   with the same cookie (#809)
 - ocserv now always sends X-CSTP-TCP-Keepalive: false matching its behavior.
