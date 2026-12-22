@@ -1,4 +1,6 @@
 * Version 1.6.2 (unreleased)
+- Compare camouflage_secret in constant time with gnutls_memcmp() using
+  equal-length buffers; the minimum GnuTLS version is now 3.4.0 (#793).
 - With predictable-ips = false, reuse the random lease seed across reconnects
   with the same cookie (#809)
 - ocserv now always sends X-CSTP-TCP-Keepalive: false matching its behavior.

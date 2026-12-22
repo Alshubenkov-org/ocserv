@@ -824,8 +824,14 @@ fallback:
 static void check_camouflage_url(struct worker_st *ws)
 {
 	const char *secret = WSRCONFIG(ws)->camouflage_secret;
+	const char *cand;
 	char *url_camouflage_part;
+	unsigned char *cand_buf = NULL;
+	unsigned char *secret_buf = NULL;
 	size_t secret_len;
+	size_t cand_len;
+	size_t cmp_len = 0;
+	int match = 1;
 
 	if (secret == NULL)
 		return;
@@ -840,18 +846,34 @@ static void check_camouflage_url(struct worker_st *ws)
 		return;
 
 	secret_len = strlen(secret);
+	if (secret_len == 0)
+		return;
+
+	cand = url_camouflage_part + 1;
+	cand_len = strlen(cand);
+	if ((cand_len > secret_len) && (cand[secret_len] == '&'))
+		cand_len = secret_len;
+	cmp_len = (cand_len > secret_len) ? cand_len : secret_len;
 
 	/*
 	 * The secret is expected first, so that a redirect back from an
 	 * identity provider, which appends its own parameters to the
-	 * registered URI, still presents it.
+	 * registered URI, still presents it. Copy both strings into
+	 * zero-initialized buffers of equal length and compare the full
+	 * length in constant time before rejecting a length mismatch.
 	 */
-	if (strncmp(url_camouflage_part + 1, secret, secret_len) != 0)
-		return;
+	cand_buf = talloc_zero_size(ws, cmp_len);
+	secret_buf = talloc_zero_size(ws, cmp_len);
+	if ((cand_buf == NULL) || (secret_buf == NULL))
+		goto cleanup;
 
-	if (url_camouflage_part[1 + secret_len] != 0 &&
-	    url_camouflage_part[1 + secret_len] != '&')
-		return;
+	if (cand_len > 0)
+		memcpy(cand_buf, cand, cand_len);
+	memcpy(secret_buf, secret, secret_len);
+
+	match = gnutls_memcmp(cand_buf, secret_buf, cmp_len);
+	if ((match != 0) || (cand_len != secret_len))
+		goto cleanup;
 
 	if (url_camouflage_part[1 + secret_len] == 0) {
 		*url_camouflage_part = 0;
@@ -863,6 +885,16 @@ static void check_camouflage_url(struct worker_st *ws)
 	}
 
 	ws->camouflage_check_passed = 1;
+
+cleanup:
+	if (cand_buf != NULL) {
+		safe_memset(cand_buf, 0, cmp_len);
+		talloc_free(cand_buf);
+	}
+	if (secret_buf != NULL) {
+		safe_memset(secret_buf, 0, cmp_len);
+		talloc_free(secret_buf);
+	}
 }
 
 /* Reads as GnuTLS's default pull function does, so that GnuTLS keeps the

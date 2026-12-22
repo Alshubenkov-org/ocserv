@@ -67,6 +67,20 @@ if [ "${http_result}" != "401" ]; then
 fi
 echo "OK"
 
+echo "Checking that a same-length wrong secret is rejected"
+http_result=$(curl --insecure "https://localhost:${PORT}/?wrongsecret" --output /dev/null --silent --write-out "%{http_code}")
+if [ "${http_result}" != "401" ]; then
+	fail ${PID} "Server returned ${http_result} instead of 401 for same-length wrong secret"
+fi
+echo "OK"
+
+echo "Checking that a shorter prefix of the secret is rejected"
+http_result=$(curl --insecure "https://localhost:${PORT}/?mysecretke" --output /dev/null --silent --write-out "%{http_code}")
+if [ "${http_result}" != "401" ]; then
+	fail ${PID} "Server returned ${http_result} instead of 401 for shorter secret prefix"
+fi
+echo "OK"
+
 echo "Connecting to obtain cookie without secret URL"
 eval `echo "test" | ${OPENCONNECT} -q localhost:${PORT} -u test --servercert ${SERVERCERT} --authenticate`
 if [ ! -z "${COOKIE}" ];then

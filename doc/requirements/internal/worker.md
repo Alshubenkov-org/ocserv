@@ -202,10 +202,17 @@ prober. `check_camouflage_url()` sets `camouflage_check_passed = 1` only
 when the request URL's query string begins with `camouflage_secret`,
 followed either by its end or by `&` and further parameters, OR when
 `ws->auth_state >= S_AUTH_COOKIE` (i.e. the client has already gotten past
-the camouflage gate once this session). The secret MUST be removed from the
-URL before the request is dispatched, and the parameters after it kept, so
-that a redirect back from an identity provider, which appends its own
-parameters to the registered URI, reaches its handler (REQ-AUTH-AUTH-043).
+the camouflage gate once this session). An empty `camouflage_secret` MUST
+be rejected. The comparison MUST copy the candidate prefix (truncated at
+`&` at offset `secret_len` when present) and `camouflage_secret` into two
+zero-initialized buffers sized to `max(cand_len, secret_len)`, compare the
+full length in constant time with `gnutls_memcmp()` (requiring
+GnuTLS >= 3.4.0), and reject if either the comparison fails or the lengths
+differ. Both buffers MUST be wiped before release. The secret MUST be
+removed from the URL before the request is dispatched, and the parameters
+after it kept, so that a redirect back from an identity provider, which
+appends its own parameters to the registered URI, reaches its handler
+(REQ-AUTH-AUTH-043).
 **Strength:** MUST
 **Status:** DERIVED
 **Source:** src/worker-auth.c:1044-1057, src/worker-vpn.c
@@ -217,9 +224,11 @@ camouflage query string; confirm the response is `405`, not `401` or
 cookie; confirm the response reverts to `401`/`503` (camouflage passed,
 real error now shown). Positive: `?<camouflage-secret>&a=b` passes, and the
 handler sees `?a=b`. Negative: the secret after another parameter
-(`?a=b&<camouflage-secret>`) or with characters appended to it does not
-pass. tests/test-camouflage covers the secret ahead of other parameters and
-with characters appended; tests/test-oidc-code-flow covers the secret after
+(`?a=b&<camouflage-secret>`), with characters appended to it, a shorter
+prefix, or a same-length wrong secret does not pass.
+tests/test-camouflage covers the secret ahead of other parameters, with
+characters appended, a shorter prefix, and a same-length wrong secret;
+tests/test-oidc-code-flow covers the secret after
 another parameter, and the parameters after the secret reaching the
 handler, as the browser login only completes if they do.
 **Links:** —
