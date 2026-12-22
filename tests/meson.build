@@ -128,6 +128,27 @@ if oidc_enabled
   )
 endif
 
+dtls_rehandshake_reset_src = [
+  'dtls-rehandshake-reset.c',
+  '../src/worker-vpn.c',
+  '../src/worker-log.c',
+]
+dtls_rehandshake_reset_deps = test_base_deps + [gnutls_dep, libev_dep]
+if latency_enabled
+  dtls_rehandshake_reset_src += ['../src/worker-latency.c']
+  dtls_rehandshake_reset_deps += [libm_dep]
+endif
+
+dtls_rehandshake_reset_exe = executable('dtls-rehandshake-reset',
+  dtls_rehandshake_reset_src,
+  c_args: ['-DOCSERV_WORKER_PROCESS', '-ffunction-sections', '-fdata-sections'],
+  link_args: ['-Wl,--gc-sections'],
+  dependencies: dtls_rehandshake_reset_deps,
+  include_directories: test_inc,
+)
+test('dtls-rehandshake-reset', dtls_rehandshake_reset_exe,
+  env: test_env, workdir: test_workdir, timeout: 30)
+
 # --------------------------------------------------------------------------
 # Shell script tests – always run
 # --------------------------------------------------------------------------
