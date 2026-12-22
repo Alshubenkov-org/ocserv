@@ -198,8 +198,8 @@ Everything else that is specific to ACME is in two programs outside main:
    public key of the vhost, never `server-key`: the
    signatures on the certificate request and on the challenge certificate
    are made by the security module over its signing socket, the way a
-   worker's TLS handshake is signed. A `server-key` kept in PKCS #11 or a
-   TPM therefore works unchanged.
+   worker's TLS handshake is signed. A `server-key` kept in a PKCS #11
+   token is therefore used where it is.
 
 The acme installer treats the acme client as untrusted, since the acme
 client parses the answers of a remote server. A challenge certificate is
@@ -213,10 +213,19 @@ user ocserv was started as, so neither the acme client nor a worker,
 which share `run-as-user`, can alter them.
 
 The administrator provides the `server-key` of such a vhost as for any
-other, as a file or as a PKCS #11 or TPM URL, and nothing else: there is
-no certificate to create before the first start. `acme-url` together with
+other, as a file or as a PKCS #11 URL, and nothing else: there is no
+certificate to create before the first start. `acme-url` together with
 `server-cert`, or with more than one `server-key`, is refused when the
 configuration is checked.
+
+As such a vhost has no certificate to take the public key from, the
+security module derives it from the `server-key` it has loaded. That is
+possible for a key in a file. For a key in a PKCS #11 token it is
+possible when the key is RSA, or when the token also holds the public key
+object or a certificate of that key. Where it is not possible, which
+includes a key in a TPM, the vhost cannot use ACME: the security module
+says so and ends, as it does for a `server-key` it cannot load, and the
+server does not start.
 
 Until its first certificate is issued the vhost has none. The server
 starts nevertheless: main and the workers load such a vhost without a
