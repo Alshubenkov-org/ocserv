@@ -421,6 +421,35 @@ directly, neither of which exists today.]`
 **Links:** REQ-SECMOD-SESSION-001, REQ-SECMOD-SESSION-002,
 REQ-SECMOD-SEC-003, REQ-WORKER-AUTH-007
 
+### REQ-SECMOD-SESSION-008 — Per-cookie lease seed persistence when `predictable-ips = false`
+
+**Requirement:** `new_client_entry()` MUST generate a 32-bit random
+`ipv4_seed` via `gnutls_rnd(GNUTLS_RND_NONCE, ...)` once when creating each
+`client_entry_st`, and MUST fail closed by freeing the entry and returning
+`NULL` without inserting into `sec->client_db` if the RNG call fails. When
+`predictable_ips == 0`, `handle_secm_session_open_cmd()` MUST reuse
+`e->ipv4_seed` for every VPN session opened with that cookie (SID), so the same
+SID reproduces the same sequence of six seed-derived IPv4 and IPv6 candidates
+(`1 + FIXED_IPS` per REQ-MAIN-NET-002) when the configured network prefix and
+mask are unchanged (reassigning the previous address when that candidate
+remains the first eligible available candidate), and separate logins (distinct
+SIDs) draw independent random `ipv4_seed` values. When `predictable_ips != 0`,
+`handle_secm_session_open_cmd()` MUST derive `rep.ipv4_seed` from `username`.
+**Strength:** MUST
+**Status:** DERIVED
+**Source:** src/sec-mod.h `client_entry_st.ipv4_seed`, src/sec-mod-db.c
+`new_client_entry()`, src/sec-mod-auth.c `handle_secm_session_open_cmd()` ;
+doc/design.md#cookies
+**Acceptance:** `tests/test-ip-stable-cookie-reconnect` — positive
+(reconnecting sequentially with the same cookie after the prior worker exits
+when `predictable-ips = false` and no other client claims the candidate pool
+reassigns the same IPv4 and IPv6 addresses) and negative (fails if the second
+same-cookie session receives a different IPv4 or IPv6 address — reproducing
+the pre-fix regression — and rejects an invalid cookie without opening a
+session; code-review confirms `new_client_entry()` frees `e` and returns `NULL`
+without `htable_add()` when `gnutls_rnd()` fails) ; CI (root/full stack)
+**Links:** REQ-SECMOD-SESSION-001, REQ-SECMOD-SESSION-003, REQ-MAIN-NET-002
+
 ## TEARDOWN
 
 ### REQ-SECMOD-TEARDOWN-001 — db deinit calls auth_deinit for every remaining entry

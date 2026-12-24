@@ -1,4 +1,9 @@
 * Version 1.6.2 (unreleased)
+- With predictable-ips = false, reuse the random lease seed across reconnects
+  with the same cookie. This preserves the order of seed-derived IPv4 and IPv6
+  candidates and allows clients to retain their addresses when allocation
+  conditions remain unchanged, preventing Cisco Secure Client on macOS from
+  failing to install its IPv6 default route after sleep.
 - The legacy DTLS negotiation no longer offers DES-CBC3-SHA; a client
   offering only that ciphersuite stays on TLS (#799).
 - Enforce RFC 5280 Extended Key Usage extension when present.
