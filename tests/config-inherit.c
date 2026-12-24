@@ -635,6 +635,41 @@ static void check_auth_group_own_auth(vhost_cfg_st *defvhost,
 	check_acct("named acct", named, 0);
 }
 
+/* A new vhost inherits module settings on reload, but sec-mod must
+ * initialize its own contexts and release them independently at shutdown. */
+static void check_context_inheritance(void *pool, const char *path,
+				      const char *srcdir, const char *defaults)
+{
+	struct list_head vconfig;
+	vhost_cfg_st *defvhost, *named;
+
+	/* Use the default vhost as a non-NULL marker for live module state. */
+	write_options_config(path, srcdir, defaults, NULL);
+	parse_options(pool, &vconfig, path);
+	defvhost = default_vhost(&vconfig);
+	defvhost->static_config.auth[0].auth_ctx = defvhost;
+	if (AUTH_GROUP_ACCT[0] != 0)
+		defvhost->static_config.acct.acct_ctx = defvhost;
+
+	/* Add an inheriting vhost and verify both sides of the copy. */
+	write_options_config(path, srcdir, defaults, "");
+	reload_cfg_file(pool, &vconfig, 1);
+	check_vhosts(&vconfig, 1, check_auth_group_inherited);
+	named = find_vhost(&vconfig, "named");
+	CHECK_EQ_U("default auth context retained",
+		   defvhost->static_config.auth[0].auth_ctx == defvhost, 1);
+	CHECK_EQ_U("named auth context inherited",
+		   named->static_config.auth[0].auth_ctx != NULL, 0);
+	if (AUTH_GROUP_ACCT[0] != 0) {
+		CHECK_EQ_U("default acct context retained",
+			   defvhost->static_config.acct.acct_ctx == defvhost,
+			   1);
+		CHECK_EQ_U("named acct context inherited",
+			   named->static_config.acct.acct_ctx != NULL, 0);
+	}
+	clear_old_configs(&vconfig);
+}
+
 static void check_auth_group(void *pool, const char *path, const char *srcdir)
 {
 	const char *defaults =
@@ -647,6 +682,7 @@ static void check_auth_group(void *pool, const char *path, const char *srcdir)
 	const char *own_auth = talloc_asprintf(
 		pool, "auth = \"plain[%s/data/test-group.passwd]\"\n", srcdir);
 
+	check_context_inheritance(pool, path, srcdir, defaults);
 	check_options(pool, path, srcdir, defaults, "",
 		      check_auth_group_inherited);
 	check_options(pool, path, srcdir, defaults, own_auth,

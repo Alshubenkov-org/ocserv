@@ -2339,8 +2339,8 @@ static void parse_cfg_file(void *pool, const char *file, struct list_head *head,
  *    override these (UID, ports, socket paths, etc.).
  *
  *  [scope: vhost (non-reloadable)] — conditional copy ("inherit if not set");
- *    named vhosts that provide their own value keep it.  auth_ctx / acct_ctx
- *    are NULL at this point and will be initialised later by sec_auth_init();
+ *    named vhosts that provide their own value keep it.  Inherited
+ *    auth_ctx / acct_ctx are cleared for sec_auth_init() to initialise;
  *    the `additional` pointer inside auth[]/acct is read-only module config
  *    that lives for the server's lifetime, so sharing the pointer is safe.
  *
@@ -2417,8 +2417,11 @@ static void vhost_inherit_static_config(vhost_cfg_st *vhost,
 		 * where its login is unknown, so it needs its own.
 		 */
 		for (i = 0; i < vhost->static_config.auth_methods; i++) {
-			const auth_struct_st *auth =
-				&vhost->static_config.auth[i];
+			auth_struct_st *auth = &vhost->static_config.auth[i];
+
+			/* On reload, sec-mod must create a new context instead
+			 * of sharing the default vhost's live one. */
+			auth->auth_ctx = NULL;
 
 			if ((auth->type & AUTH_TYPE_OIDC) &&
 			    auth->additional != NULL &&
@@ -2432,8 +2435,10 @@ static void vhost_inherit_static_config(vhost_cfg_st *vhost,
 			}
 		}
 
-		/* accounting goes with the authentication methods */
+		/* Accounting follows auth, but its live context also belongs
+		 * exclusively to the default vhost. */
 		vhost->static_config.acct = defvhost->static_config.acct;
+		vhost->static_config.acct.acct_ctx = NULL;
 	}
 }
 

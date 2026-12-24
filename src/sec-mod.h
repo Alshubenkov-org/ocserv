@@ -168,6 +168,7 @@ void expire_client_entry(sec_mod_st *sec, client_entry_st *e);
 void cleanup_client_entries(sec_mod_st *sec);
 
 void sec_auth_init(struct vhost_cfg_st *vhost);
+void sec_auth_deinit(struct vhost_cfg_st *vhost);
 
 void handle_secm_list_cookies_reply(void *pool, int fd, sec_mod_st *sec);
 void handle_sec_auth_ban_ip_reply(sec_mod_st *sec, const BanIpReplyMsg *msg);

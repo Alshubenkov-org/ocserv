@@ -83,6 +83,32 @@ void sec_auth_init(struct vhost_cfg_st *vhost)
 			vhost->static_config.acct.additional);
 }
 
+/* Release the module resources once, while their vhost storage is live.
+ * Some backends free the context itself in their callback. */
+void sec_auth_deinit(struct vhost_cfg_st *vhost)
+{
+	unsigned int i;
+	acct_struct_st *acct = &vhost->static_config.acct;
+
+	for (i = 0; i < vhost->static_config.auth_methods; i++) {
+		auth_struct_st *auth = &vhost->static_config.auth[i];
+
+		if (auth->auth_ctx != NULL && auth->amod != NULL &&
+		    auth->amod->vhost_deinit != NULL) {
+			auth->amod->vhost_deinit(auth->auth_ctx);
+			auth->auth_ctx = NULL;
+		}
+	}
+
+	/* Accounting owns a separate context even when it uses the same
+	 * backend as authentication. */
+	if (acct->acct_ctx != NULL && acct->amod != NULL &&
+	    acct->amod->vhost_deinit != NULL) {
+		acct->amod->vhost_deinit(acct->acct_ctx);
+		acct->acct_ctx = NULL;
+	}
+}
+
 /* returns a negative number if we have reached the score for this client.
  */
 static void sec_mod_add_score_to_ip(sec_mod_st *sec, client_entry_st *e,

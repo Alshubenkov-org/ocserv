@@ -427,6 +427,9 @@ all vhosts in reverse-add order (default vhost first, per
     together with `auth`/`auth_methods` and only then (REQ-CONFIG-CFG-011);
     a field cleared by an empty value and not given again is set, with no
     value, and is not inherited (REQ-CONFIG-CFG-014);
+    inherited authentication and accounting settings MUST leave the new
+    vhost's `auth_ctx` and `acct_ctx` NULL for sec-mod to initialize,
+    including when a vhost is added on reload;
   - **exclude** `sup_config_type`: `cfg_alloc_vhost()` pre-sets it to
     `SUP_CONFIG_FILE` (non-zero) for every vhost, so there is no zero
     sentinel to distinguish "not set" from "explicitly set to the default" —
@@ -443,10 +446,12 @@ that sets only `ipv4-network`/`ipv4-netmask` (omitting `auth`,
 `server-cert`, `server-key` entirely) MUST end up with
 `named->static_config.cert`/`cert_size`, `key`/`key_size`, and
 `auth`/`auth_methods` all equal to the default vhost's (deep-copied
-strings, not shared pointers, except `acct`/`auth[].auth_ctx`/`dl_ctx` which
-are intentionally shared read-only module state per the function's
-docstring). Negative: a named vhost that DOES set its own `auth`/cert/key
-MUST keep them — `vhost_inherit_static_config` must not clobber
+strings, not shared pointers; the read-only module configuration in
+`additional` may be shared, but runtime `auth_ctx`/`acct_ctx` MUST NOT be
+inherited). Manual, local: add a vhost inheriting RADIUS auth/accounting on
+reload, then terminate the server under ASan; confirm there is no double
+free or use-after-free. Negative: a named vhost that DOES set its own
+`auth`/cert/key MUST keep them — `vhost_inherit_static_config` must not clobber
 explicitly-set values.
 **Links:** REQ-CONFIG-CFG-001, REQ-CONFIG-CFG-002, REQ-CONFIG-CFG-014
 
