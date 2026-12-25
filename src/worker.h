@@ -437,9 +437,15 @@ url_handler_fn http_post_known_service_check(worker_st *ws, const char *url);
 
 int complete_vpn_info(worker_st *ws, struct vpn_st *vinfo);
 
+extern struct ev_loop *worker_loop;
+
 int send_tun_mtu(worker_st *ws, unsigned int mtu);
 int handle_commands_from_main(struct worker_st *ws);
 void dtls_set_socket(struct dtls_st *dtls, int fd, UdpFdMsg *msg);
+void dtls_stop(struct dtls_st *dtls);
+int setup_dtls_connection(struct worker_st *ws, struct dtls_st *dtls);
+int dtls_rehandshake_too_soon(const struct dtls_st *dtls, time_t now,
+			      time_t rekey_time);
 int disable_system_calls(struct worker_st *ws);
 void ocsigaltstack(struct worker_st *ws);
 

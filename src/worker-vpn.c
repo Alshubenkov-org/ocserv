@@ -120,7 +120,7 @@ struct worker_st *global_ws;
 static int terminate;
 static int terminate_reason = REASON_SERVER_DISCONNECT;
 
-static struct ev_loop *worker_loop;
+struct ev_loop *worker_loop;
 ev_io command_watcher;
 ev_io tls_watcher;
 ev_io tun_watcher;
@@ -385,7 +385,7 @@ static int setup_legacy_dtls_keys(gnutls_session_t session,
 	return 0;
 }
 
-static int setup_dtls_connection(struct worker_st *ws, struct dtls_st *dtls)
+int setup_dtls_connection(struct worker_st *ws, struct dtls_st *dtls)
 {
 	int ret;
 	gnutls_session_t session;
@@ -470,6 +470,7 @@ static int setup_dtls_connection(struct worker_st *ws, struct dtls_st *dtls)
 	}
 
 	dtls->dtls_session = session;
+	dtls->last_dtls_rehandshake = 0;
 	ev_io_stop(worker_loop, &dtls->io);
 	ev_io_set(&dtls->io, dtls->dtls_tptr.fd, EV_READ);
 	ev_io_start(worker_loop, &dtls->io);
@@ -1660,9 +1661,10 @@ static void set_net_priority(worker_st *ws, int fd, int priority)
 			goto send_error; \
 	}
 
-static void dtls_stop(struct dtls_st *dtls)
+void dtls_stop(struct dtls_st *dtls)
 {
 	dtls->udp_state = UP_DISABLED;
+	dtls->last_dtls_rehandshake = 0;
 	ev_io_stop(worker_loop, &dtls->io);
 
 	if (dtls->dtls_session != NULL) {
@@ -1728,6 +1730,16 @@ static int dtls_fail(worker_st *ws, struct dtls_st *dtls, const char *op,
 	return 1;
 }
 
+int dtls_rehandshake_too_soon(const struct dtls_st *dtls, time_t now,
+			      time_t rekey_time)
+{
+	if ((dtls->last_dtls_rehandshake > 0) &&
+	    ((now - dtls->last_dtls_rehandshake) < (rekey_time / 2))) {
+		return 1;
+	}
+	return 0;
+}
+
 /* Returns 1 if a DTLS record was read, 0 if none was, and a negative value
  * on error. */
 static int dtls_mainloop(worker_st *ws, struct dtls_st *dtls,
@@ -1754,9 +1766,9 @@ static int dtls_mainloop(worker_st *ws, struct dtls_st *dtls,
 			      "Client closed DTLS session gracefully");
 			dtls_stop(dtls);
 		} else if (ret == GNUTLS_E_REHANDSHAKE) {
-			if (dtls->last_dtls_rehandshake > 0 &&
-			    tnow->tv_sec - dtls->last_dtls_rehandshake <
-				    WSRCONFIG(ws)->rekey_time / 2) {
+			if (dtls_rehandshake_too_soon(
+				    dtls, tnow->tv_sec,
+				    WSRCONFIG(ws)->rekey_time)) {
 				oclog(ws, LOG_INFO,
 				      "client requested DTLS rehandshake too soon; ending the DTLS session");
 				dtls_stop(dtls);

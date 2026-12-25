@@ -759,6 +759,25 @@ positive, `X-CSTP-TCP-Keepalive: false` is present; negative,
 `X-CSTP-TCP-Keepalive: true` is absent.
 **Links:** —
 
+### REQ-WORKER-NET-015: New DTLS sessions MUST reset `last_dtls_rehandshake`
+
+**Requirement:** When a DTLS session closes in `dtls_stop()` or a new DTLS
+session is initialized in `setup_dtls_connection()`, the worker MUST reset
+`dtls->last_dtls_rehandshake = 0` so a new DTLS session does not inherit
+rehandshake rate-limit state from a closed or replaced DTLS session (#807).
+A failed `setup_dtls_connection()` call MUST NOT clear
+`dtls->last_dtls_rehandshake`. Replacing only the UDP socket of an active DTLS
+session in `dtls_set_socket()` MUST preserve `dtls->last_dtls_rehandshake` so
+client address roaming does not bypass the per-session `rekey-time / 2`
+rehandshake rate limit.
+**Strength:** MUST
+**Status:** DERIVED
+**Source:** src/worker-vpn.c `setup_dtls_connection()`, `dtls_stop()`,
+`dtls_set_socket()`, `dtls_rehandshake_too_soon()`, `dtls_mainloop()`
+**Acceptance:** `tests/dtls-rehandshake-reset.c` — unit, positive and negative;
+local and CI.
+**Links:** REQ-WORKER-NET-007, REQ-WORKER-NET-009, REQ-WORKER-NET-010
+
 ## Completeness notes
 
 - **`worker-vpn.c` main loops** (`tls_mainloop`, `dtls_mainloop`,
