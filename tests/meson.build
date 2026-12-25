@@ -128,6 +128,16 @@ if oidc_enabled
   )
 endif
 
+dtls_nat_lookup_exe = executable('dtls-nat-lookup',
+  ['dtls-nat-lookup.c', '../src/proc-search.c'],
+  c_args: ['-ffunction-sections', '-fdata-sections'],
+  link_args: ['-Wl,--gc-sections'],
+  dependencies: test_base_deps + [gnutls_dep],
+  include_directories: test_inc,
+)
+test('dtls-nat-lookup', dtls_nat_lookup_exe,
+  env: test_env, workdir: test_workdir, timeout: 30)
+
 # --------------------------------------------------------------------------
 # Shell script tests – always run
 # --------------------------------------------------------------------------

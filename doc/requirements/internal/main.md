@@ -808,3 +808,18 @@ partial reload.
   noted but not analyzed for completeness — `[UNDOCUMENTED: candidate
   REQ-MAIN-SEC-* covering what happens if chroot_dir is misconfigured
   (relative vs absolute socket paths).]`
+
+### REQ-MAIN-NET-013: Shared-NAT DTLS lookup MUST require a unique client across both IP tables and UDP listeners MUST NOT be accept-paused
+
+**Requirement:** `proc_search_single_ip()` MUST iterate both `db_dtls_ip` and
+`db_ip` and return non-NULL only when exactly one distinct `proc_st` matches
+(`|S_dtls U S_cstp| == 1`). `listen_watcher_cb()` MUST apply `max_clients`
+and `rate_limit_ms` accept-pausing only to `SOCK_TYPE_TCP` listeners so active
+UDP/DTLS traffic is never paused.
+**Strength:** MUST
+**Status:** DESIGN
+**Source:** src/proc-search.c (`proc_search_single_ip`), src/main.c (`listen_watcher_cb`)
+**Acceptance:** [NET] positive and negative, local — `tests/dtls-nat-lookup`
+verifies unique match across both tables and `NULL` when two distinct clients
+share the same NAT IP.
+**Links:** none

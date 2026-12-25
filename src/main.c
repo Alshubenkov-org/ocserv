@@ -1405,6 +1405,9 @@ fork_failed:
 		forward_udp_to_owner(s, ltmp);
 	}
 
+	if (ltmp->sock_type != SOCK_TYPE_TCP)
+		return;
+
 	if (GETRCONFIG(s)->max_clients > 0 &&
 	    s->stats.active_clients >= GETRCONFIG(s)->max_clients) {
 		ltmp->resume_accept.repeat = ((ev_tstamp)(1));

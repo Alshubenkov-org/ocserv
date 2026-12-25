@@ -3115,6 +3115,12 @@ static int parse_dtls_data(struct worker_st *ws, uint8_t *buf, size_t buf_size,
 	return ret;
 }
 
+int worker_parse_dtls_data(struct worker_st *ws, uint8_t *buf, size_t buf_size,
+			   time_t now)
+{
+	return parse_dtls_data(ws, buf, buf_size, now);
+}
+
 static int test_for_tcp_health_probe(struct worker_st *ws)
 {
 	int ret;
