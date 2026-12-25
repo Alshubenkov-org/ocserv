@@ -128,6 +128,19 @@ if oidc_enabled
   )
 endif
 
+net_priority_ipv6_exe = executable('net-priority-ipv6',
+  ['net-priority-ipv6.c', '../src/worker-vpn.c', '../src/worker-bandwidth.c',
+   '../src/tlslib.c', '../src/ip-util.c', '../src/worker-auth.c',
+   '../src/worker-tun.c'],
+  c_args: ['-DOCSERV_WORKER_VPN_TEST', '-DOCSERV_WORKER_PROCESS',
+           '-ffunction-sections', '-fdata-sections'],
+  link_args: ['-Wl,--gc-sections', '-Wl,--wrap=setsockopt'],
+  dependencies: test_base_deps + [gnutls_dep, libev_dep, seccomp_dep, lz4_dep],
+  include_directories: test_inc,
+)
+test('net-priority-ipv6', net_priority_ipv6_exe,
+  env: test_env, workdir: test_workdir, timeout: 30)
+
 # --------------------------------------------------------------------------
 # Shell script tests – always run
 # --------------------------------------------------------------------------

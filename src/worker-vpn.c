@@ -1628,9 +1628,21 @@ static void set_net_priority(worker_st *ws, int fd, int priority)
 {
 	int t;
 	int ret;
-#if defined(IP_TOS)
+#if defined(IP_TOS) || defined(IPV6_TCLASS)
 	if (priority != 0 && IS_TOS(priority)) {
 		t = TOS_UNPACK(priority);
+#if defined(IPV6_TCLASS)
+		if (ws->proto == AF_INET6) {
+			ret = setsockopt(fd, IPPROTO_IPV6, IPV6_TCLASS, &t,
+					 sizeof(t));
+			if (ret == -1)
+				oclog(ws, LOG_DEBUG,
+				      "setsockopt(IPV6_TCLASS) to %x, failed.",
+				      (unsigned int)t);
+			return;
+		}
+#endif
+#if defined(IP_TOS)
 		ret = setsockopt(fd, IPPROTO_IP, IP_TOS, &t, sizeof(t));
 		if (ret == -1)
 			oclog(ws, LOG_DEBUG,
@@ -1638,12 +1650,13 @@ static void set_net_priority(worker_st *ws, int fd, int priority)
 			      (unsigned int)t);
 
 		return;
+#endif
 	}
 #endif
 
 #if defined(SO_PRIORITY)
-	if (priority != 0 && priority <= 7) {
-		t = ws->user_config->net_priority - 1;
+	if (priority > 0 && priority <= 7) {
+		t = priority - 1;
 		ret = setsockopt(fd, SOL_SOCKET, SO_PRIORITY, &t, sizeof(t));
 		if (ret == -1)
 			oclog(ws, LOG_DEBUG,
@@ -1653,6 +1666,14 @@ static void set_net_priority(worker_st *ws, int fd, int priority)
 	}
 #endif
 }
+
+#ifdef OCSERV_WORKER_VPN_TEST
+void worker_vpn_test_set_net_priority(worker_st *ws, int fd, int priority);
+void worker_vpn_test_set_net_priority(worker_st *ws, int fd, int priority)
+{
+	set_net_priority(ws, fd, priority);
+}
+#endif /* OCSERV_WORKER_VPN_TEST */
 
 #define SEND_ERR(x)                      \
 	{                                \

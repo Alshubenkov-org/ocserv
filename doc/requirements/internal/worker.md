@@ -796,3 +796,18 @@ positive, `X-CSTP-TCP-Keepalive: false` is present; negative,
   pipelined requests.]`
 - **GSSAPI/KKDCP ASN.1 init** (`asn1_array2tree(kkdcp_asn1_tab, ...)`,
   src/worker.c:175-182): fatal on failure at startup; not analyzed further.
+
+### REQ-WORKER-NET-013: `set_net_priority()` MUST set `IPV6_TCLASS` on IPv6 sockets and validate `SO_PRIORITY` bounds
+
+**Requirement:** When `net-priority` encodes a DSCP/TOS value (`IS_TOS(priority)`),
+`set_net_priority()` MUST apply `IPPROTO_IPV6`/`IPV6_TCLASS` when `ws->proto == AF_INET6`
+and `IPPROTO_IP`/`IP_TOS` when `ws->proto == AF_INET`. When `net-priority` encodes
+a Linux `SO_PRIORITY` class, `set_net_priority()` MUST apply `priority - 1` only
+when `priority > 0 && priority <= 7` (ignoring zero or negative values).
+**Strength:** MUST
+**Status:** DESIGN
+**Source:** src/worker-vpn.c (`set_net_priority`)
+**Acceptance:** [NET] positive and negative, local — `tests/net-priority-ipv6`
+verifies `IPV6_TCLASS` on `AF_INET6`, `IP_TOS` on `AF_INET`, valid `SO_PRIORITY`
+(`1..7`), and no-op on `priority <= 0`.
+**Links:** none
