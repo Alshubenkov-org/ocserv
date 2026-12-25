@@ -451,13 +451,17 @@ static int setup_dtls_connection(struct worker_st *ws, struct dtls_st *dtls)
 
 	/* Setup the fd settings */
 	if (WSRCONFIG(ws)->output_buffer > 0) {
-		int t = MIN(2048, ws->link_mtu * WSRCONFIG(ws)->output_buffer);
+		int t = dtls_calc_sndbuf(ws->link_mtu,
+					 WSRCONFIG(ws)->output_buffer);
 
-		ret = setsockopt(dtls->dtls_tptr.fd, SOL_SOCKET, SO_SNDBUF, &t,
-				 sizeof(t));
-		if (ret == -1)
-			oclog(ws, LOG_DEBUG,
-			      "setsockopt(UDP, SO_SNDBUF) to %u, failed.", t);
+		if (t > 0) {
+			ret = setsockopt(dtls->dtls_tptr.fd, SOL_SOCKET,
+					 SO_SNDBUF, &t, sizeof(t));
+			if (ret == -1)
+				oclog(ws, LOG_DEBUG,
+				      "setsockopt(UDP, SO_SNDBUF) %d failed.",
+				      t);
+		}
 	}
 	set_net_priority(ws, dtls->dtls_tptr.fd, ws->user_config->net_priority);
 	set_socket_timeout(ws, dtls->dtls_tptr.fd);

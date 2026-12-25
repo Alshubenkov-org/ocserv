@@ -35,6 +35,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <limits.h>
+#include <time.h>
 #include "tlslib.h"
 #include "ccan/hash/hash.h"
 #include "vpn.h"
@@ -53,6 +54,69 @@
 static void tls_reload_ocsp(main_server_st *s, struct vhost_cfg_st *vhost);
 #endif /* UNDER_TEST */
 
+static int get_monotonic_ms(uint64_t *out)
+{
+	struct timespec ts;
+	uint64_t sec_ms;
+	uint64_t nsec_ms;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+		return -1;
+	if ((ts.tv_sec < 0) || ((uint64_t)ts.tv_sec > (UINT64_MAX / 1000U))) {
+		errno = EOVERFLOW;
+		return -1;
+	}
+	sec_ms = (uint64_t)ts.tv_sec * 1000U;
+	nsec_ms = (uint64_t)ts.tv_nsec / 1000000U;
+	if (sec_ms > (UINT64_MAX - nsec_ms)) {
+		errno = EOVERFLOW;
+		return -1;
+	}
+	*out = sec_ms + nsec_ms;
+	return 0;
+}
+
+static int deadline_expired(uint64_t started, uint64_t timeout_ms,
+			    uint64_t *remaining_ms)
+{
+	uint64_t now;
+
+	if ((get_monotonic_ms(&now) < 0) || (now < started) ||
+	    ((now - started) >= timeout_ms))
+		return 1;
+	if (remaining_ms != NULL)
+		*remaining_ms = timeout_ms - (now - started);
+	return 0;
+}
+
+static int wait_record_retry(int fd, uint64_t *started, int *have_started)
+{
+	const uint64_t timeout_ms = DEFAULT_SOCKET_TIMEOUT * 1000U;
+	struct pollfd pfd = { fd, POLLOUT, 0 };
+	uint64_t rem_ms = 0;
+	int ready;
+
+	if (!(*have_started)) {
+		if (get_monotonic_ms(started) < 0)
+			return GNUTLS_E_PUSH_ERROR;
+		*have_started = 1;
+	}
+
+	do {
+		if (deadline_expired(*started, timeout_ms, &rem_ms))
+			return GNUTLS_E_PUSH_ERROR;
+		pfd.revents = 0;
+		ready = poll(&pfd, 1, (int)rem_ms);
+	} while ((ready < 0) && (errno == EINTR));
+
+	if ((ready <= 0) ||
+	    ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) ||
+	    ((pfd.revents & POLLOUT) == 0) ||
+	    deadline_expired(*started, timeout_ms, NULL))
+		return GNUTLS_E_PUSH_ERROR;
+	return 0;
+}
+
 void cstp_cork(worker_st *ws)
 {
 	gnutls_record_cork(ws->session);
@@ -60,7 +124,56 @@ void cstp_cork(worker_st *ws)
 
 int cstp_uncork(worker_st *ws)
 {
-	return gnutls_record_uncork(ws->session, GNUTLS_RECORD_WAIT);
+	const uint64_t timeout_ms = DEFAULT_SOCKET_TIMEOUT * 1000U;
+	uint64_t started = 0;
+	int have_started = 0;
+	int total = 0;
+
+	for (;;) {
+		int ret;
+
+		if (have_started && deadline_expired(started, timeout_ms, NULL))
+			return GNUTLS_E_PUSH_ERROR;
+
+		ret = gnutls_record_uncork(ws->session, 0);
+		if (ret > 0) {
+			if (ret > (INT_MAX - total))
+				total = INT_MAX;
+			else
+				total += ret;
+			if (gnutls_record_check_corked(ws->session) == 0)
+				return total;
+			continue;
+		}
+		if (ret == 0) {
+			if (gnutls_record_check_corked(ws->session) == 0)
+				return total;
+		} else if ((ret != GNUTLS_E_AGAIN) &&
+			   (ret != GNUTLS_E_INTERRUPTED)) {
+			return ret;
+		}
+
+		ret = wait_record_retry(ws->conn_fd, &started, &have_started);
+		if (ret < 0)
+			return ret;
+	}
+}
+
+int dtls_calc_sndbuf(int link_mtu, unsigned int output_buffer)
+{
+	const uint64_t min_buf = 2048;
+	const uint64_t max_buf = 4U * 1024U * 1024U;
+	uint64_t bytes;
+
+	if ((link_mtu <= 0) || (output_buffer == 0))
+		return 0;
+
+	bytes = (uint64_t)link_mtu * output_buffer;
+	if (bytes < min_buf)
+		return (int)min_buf;
+	if (bytes > max_buf)
+		return (int)max_buf;
+	return (int)bytes;
 }
 
 ssize_t cstp_send(worker_st *ws, const void *data, size_t data_size)
@@ -199,26 +312,40 @@ ssize_t dtls_recv_packet(struct dtls_st *dtls, gnutls_datum_t *data, void **p)
 
 ssize_t dtls_send(struct dtls_st *dtls, const void *data, size_t data_size)
 {
-	ssize_t ret;
-	int left = data_size;
+	const uint64_t timeout_ms = DEFAULT_SOCKET_TIMEOUT * 1000U;
 	const uint8_t *p = data;
+	size_t left = data_size;
+	uint64_t started = 0;
+	int have_started = 0;
+
+	if (left == 0)
+		return 0;
 
 	while (left > 0) {
+		ssize_t ret;
+		int wret;
+
+		if (have_started && deadline_expired(started, timeout_ms, NULL))
+			return GNUTLS_E_PUSH_ERROR;
+
 		ret = gnutls_record_send(dtls->dtls_session, p, left);
-		if (ret < 0) {
-			struct pollfd pfd = { dtls->dtls_tptr.fd, POLLOUT, 0 };
-			if (ret != GNUTLS_E_AGAIN &&
-			    ret != GNUTLS_E_INTERRUPTED)
-				return ret;
-			if (poll(&pfd, 1, DEFAULT_SOCKET_TIMEOUT * 1000) <= 0)
-				return GNUTLS_E_PUSH_ERROR;
-		} else if (ret > 0) {
-			left -= ret;
+		if (ret > 0) {
+			left -= (size_t)ret;
 			p += ret;
+			continue;
 		}
+		if (ret == 0)
+			return GNUTLS_E_PUSH_ERROR;
+		if ((ret != GNUTLS_E_AGAIN) && (ret != GNUTLS_E_INTERRUPTED))
+			return ret;
+
+		wret = wait_record_retry(dtls->dtls_tptr.fd, &started,
+					 &have_started);
+		if (wret < 0)
+			return wret;
 	}
 
-	return data_size;
+	return (ssize_t)data_size;
 }
 
 void dtls_close(struct dtls_st *dtls)
