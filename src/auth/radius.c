@@ -657,6 +657,11 @@ cleanup:
 	return ret;
 }
 
+/* Cap identical-prompt State-only advances so a rotating State on wrong OTP
+ * cannot bypass ban_points_wrong_password across all MAX_CHALLENGES rounds,
+ * while still allowing multi-step MFA (initial + 4 advancing steps). */
+#define MAX_IDENTICAL_PROMPT_STATE_ADVANCES 4
+
 static int radius_auth_msg(void *ctx, void *pool, passwd_msg_st *pst)
 {
 	struct radius_st *pctx = ctx;
@@ -666,14 +671,28 @@ static int radius_auth_msg(void *ctx, void *pool, passwd_msg_st *pst)
 		pst->msg_str = talloc_strdup(pool, pctx->pass_msg);
 
 	if (pctx->state != NULL) {
-		/* differentiate password prompts, if the hash of the prompt
-		 * is different.
-		 */
+		/* Advance passwd_counter when Reply-Message changes, or when
+		 * the RADIUS State attribute (RFC 2865 section 5.24) changes
+		 * up to MAX_IDENTICAL_PROMPT_STATE_ADVANCES consecutive
+		 * identical-prompt stages. */
+		size_t state_hash =
+			hash_any(pctx->state, pctx->state_len, pctx->state_len);
+
 		prompt_hash =
 			hash_any(pctx->pass_msg, strlen(pctx->pass_msg), 0);
-		if (pctx->prev_prompt_hash != prompt_hash)
+		if (!pctx->has_prev_challenge ||
+		    pctx->prev_prompt_hash != prompt_hash) {
 			pctx->passwd_counter++;
+			pctx->identical_prompt_state_advances = 0;
+		} else if (pctx->prev_state_hash != state_hash &&
+			   pctx->identical_prompt_state_advances <
+				   MAX_IDENTICAL_PROMPT_STATE_ADVANCES) {
+			pctx->passwd_counter++;
+			pctx->identical_prompt_state_advances++;
+		}
 		pctx->prev_prompt_hash = prompt_hash;
+		pctx->prev_state_hash = state_hash;
+		pctx->has_prev_challenge = 1;
 		pst->counter = pctx->passwd_counter;
 	}
 

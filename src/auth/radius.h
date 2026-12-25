@@ -74,6 +74,9 @@ struct radius_st {
 	unsigned int state_len;
 	unsigned int passwd_counter;
 	size_t prev_prompt_hash;
+	size_t prev_state_hash;
+	unsigned int has_prev_challenge;
+	unsigned int identical_prompt_state_advances;
 };
 
 extern const struct auth_mod_st radius_auth_funcs;

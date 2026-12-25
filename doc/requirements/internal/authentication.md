@@ -219,7 +219,14 @@ sending `SEC_AUTH_REP(MSG)`.
 e->passwd_counter`) on a module with `allows_retries` set MUST add
 `ban_points_wrong_password` to the client's IP score (via
 `sec_mod_add_score_to_ip`); advancing to a *new* stage (`pst.counter >
-e->passwd_counter`) MUST NOT add ban points.
+e->passwd_counter`) MUST NOT add ban points. For RADIUS `Access-Challenge`
+rounds (`pctx->state != NULL`), `radius_auth_msg()` MUST advance
+`passwd_counter` when `Reply-Message` changes, and MUST advance
+`passwd_counter` when the binary `State` attribute (RFC 2865 §5.24) changes
+with an identical `Reply-Message` up to `MAX_IDENTICAL_PROMPT_STATE_ADVANCES`
+(4) consecutive identical-prompt stages (reset when `Reply-Message` changes),
+so multi-step MFA flows do not trigger false ban points while rotating `State`
+on wrong OTPs cannot bypass retry scoring.
 **Strength:** MUST
 **Status:** DERIVED
 **Source:** src/sec-mod-auth.c:384-396
