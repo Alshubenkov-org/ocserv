@@ -56,6 +56,8 @@
  */
 #define STRAP_DH_PUBKEY_DER_SIZE 91
 #define STRAP_DH_PUBKEY_SIZE (((STRAP_DH_PUBKEY_DER_SIZE + 2) / 3) * 4 + 1)
+/* an encrypted token, escaped for a URL */
+#define SSO_HANDOFF_COOKIE_SIZE 1024
 
 typedef enum {
 	UP_DISABLED,
@@ -160,6 +162,10 @@ struct http_req_st {
 	/* the client's key agreement public key, used to encrypt the token
 	 * returned through an external browser */
 	char strap_dh_pubkey[STRAP_DH_PUBKEY_SIZE];
+	/* the token the final page hands to an external browser's client */
+	char sso_handoff[SSO_HANDOFF_COOKIE_SIZE];
+	/* what signs the browser's session out at the identity provider */
+	char sso_logout[SSO_LOGOUT_HINT_MAX + 1];
 	char user_agent[MAX_AGENT_NAME];
 	unsigned int user_agent_type;
 
@@ -388,16 +394,27 @@ int auth_user_deinit(worker_st *ws);
 
 int get_auth_handler(worker_st *server, unsigned int http_ver);
 int post_auth_handler(worker_st *server, unsigned int http_ver);
-#ifdef SUPPORT_OIDC_AUTH
+#ifdef SUPPORT_SSO_BROWSER
 bool oidc_browser_login_enabled(worker_st *server);
-bool oidc_value_sec_mod_instance_index(const char *value,
-				       unsigned int *sec_mod_instance_index);
-char *oidc_get_login_url(worker_st *server, unsigned int external_browser);
+bool saml_login_enabled(worker_st *server);
+bool sso_browser_login_enabled(worker_st *server);
+bool sso_value_sec_mod_instance_index(const char *value,
+				      unsigned int *sec_mod_instance_index);
+char *sso_get_login_url(worker_st *server, unsigned int external_browser);
+char *sso_secret_query(worker_st *server);
+int sso_complete_auth(worker_st *server, unsigned int http_ver,
+		      const char *token);
+int get_sso_final_handler(worker_st *server, unsigned int http_ver);
+int get_sso_logout_handler(worker_st *server, unsigned int http_ver);
+int post_sso_logout_handler(worker_st *server, unsigned int http_ver);
+int get_sso_logout_final_handler(worker_st *server, unsigned int http_ver);
+#endif /* SUPPORT_SSO_BROWSER */
+#ifdef SUPPORT_OIDC_AUTH
 int get_oidc_callback_handler(worker_st *server, unsigned int http_ver);
-int oidc_complete_auth(worker_st *server, unsigned int http_ver,
-		       const char *token);
-int get_oidc_final_handler(worker_st *server, unsigned int http_ver);
-#endif
+#endif /* SUPPORT_OIDC_AUTH */
+#ifdef SUPPORT_SAML_AUTH
+int post_saml_acs_handler(worker_st *server, unsigned int http_ver);
+#endif /* SUPPORT_SAML_AUTH */
 int post_kkdcp_handler(worker_st *server, unsigned int http_ver);
 int get_svc_handler(worker_st *ws, unsigned int http_ver);
 int post_svc_handler(worker_st *ws, unsigned int http_ver);
@@ -451,6 +468,7 @@ int ws_switch_auth_to_next(struct worker_st *ws);
 void ws_add_score_to_ip(worker_st *ws, unsigned int points, unsigned int final,
 			unsigned int discon_reason);
 
+int url_log_len(const char *url);
 int connect_to_secmod(worker_st *ws);
 int connect_to_specific_secmod(worker_st *ws,
 			       unsigned int sec_mod_instance_index);

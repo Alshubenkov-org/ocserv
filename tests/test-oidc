@@ -48,7 +48,7 @@ refused_config() {
 
 update_config test-oidc-auth.config
 echo 'enable-auth = "oidc[config=./data/oidc.json]"' >>${CONFIG}
-refused_config "more than one OpenID Connect method" \
+refused_config "more than one OpenID Connect or SAML method" \
     "A second OIDC method was accepted"
 
 update_config test-oidc-auth.config

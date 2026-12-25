@@ -50,7 +50,7 @@ CURL="LD_PRELOAD=libsocket_wrapper.so curl --insecure --silent"
 
 cleanup_all() {
 	test -n "${MOCKPID}" && kill ${MOCKPID} 2>/dev/null
-	rm -f ${COOKIEJAR} ${OTHERJAR} ${SESSIONS}.before ${SESSIONS}.after
+	rm -f ${COOKIEJAR} ${OTHERJAR} ${COOKIEJAR}.page ${OTHERJAR}.page ${SESSIONS}.before ${SESSIONS}.after
 	rm -f ${STRAPKEY} ${OTHERKEY}
 	rm -rf ${OIDCDIR}
 }
@@ -136,11 +136,14 @@ get_login_url() {
 }
 
 # Take one step in the browser whose cookies are kept in $1, and print
-# where it is sent next.
+# where it is sent next: a redirect, or a refresh, which the final page
+# hands the browser to the client's listener with a second after it loads.
 browse() {
 	eval ${CURL} --cookie $1 --cookie-jar $1 --dump-header - \
-		--output /dev/null "'$2'" |
-		sed -n 's/^[Ll]ocation: *//p' | tr -d '\r'
+		--output $1.page "'$2'" |
+		sed -n -e 's/^[Ll]ocation: *//p' \
+			-e 's/^[Rr]efresh: *[01]; *url=//p' |
+		tr -d '\r'
 }
 
 # Follow the login URL the way a browser would, through the provider and
@@ -383,7 +386,11 @@ LOGIN_URL=$(echo "${FORM}" |
 rm -f ${COOKIEJAR}
 touch ${COOKIEJAR}
 CALLBACK=$(browse ${COOKIEJAR} "${LOGIN_URL}")
-LOCAL=$(browse ${COOKIEJAR} "${CALLBACK}")
+FINAL=$(browse ${COOKIEJAR} "${CALLBACK}")
+if test "${FINAL}" != "/+CSCOE+/saml_ac_login.html"; then
+	fail $PID "The callback did not send the browser to the final page: ${FINAL}"
+fi
+LOCAL=$(browse ${COOKIEJAR} "https://${ADDRESS}:${PORT}${FINAL}")
 case "${LOCAL}" in
 http://localhost:29786/api/sso/*) ;;
 *) fail $PID "The callback did not send the browser to the client: ${LOCAL}" ;;

@@ -165,6 +165,8 @@ message ReloadableConfig {
   optional string default_user_conf  = 121; /* [scope: vhost] */
   optional string camouflage_secret  = 122; /* [scope: vhost] */
   optional string camouflage_realm   = 123; /* [scope: vhost] */
+  optional string sso_final_page     = 125; /* [scope: vhost] */
+  optional string sso_logout_page    = 126; /* [scope: vhost] */
 
   /* ------------------------------------------------------------------ */
   /* String arrays                                                        */

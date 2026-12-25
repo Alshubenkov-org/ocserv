@@ -105,9 +105,9 @@ static const char ocv3_success_msg_foot[] = "</auth>\n";
 
 #define OCV3_LOGIN_END "</form></auth>\n"
 
-#ifdef SUPPORT_OIDC_AUTH
+#ifdef SUPPORT_SSO_BROWSER
 #define HTTP_AUTH_OIDC_PREFIX "Bearer"
-#endif
+#endif /* SUPPORT_SSO_BROWSER */
 
 static int basic_auth_handler(worker_st *ws, unsigned int http_ver,
 			      const char *msg);
@@ -272,7 +272,7 @@ static int auto_select_cert_group(worker_st *ws)
 	return 1;
 }
 
-#ifdef SUPPORT_OIDC_AUTH
+#ifdef SUPPORT_SSO_BROWSER
 /*
  * Escape the characters which cannot appear in XML character data. Only
  * ampersand and the angle brackets matter for a URL.
@@ -326,34 +326,65 @@ static char *xml_escape(void *pool, const char *str)
 
 	return out;
 }
-#endif
+#endif /* SUPPORT_SSO_BROWSER */
 
-#ifdef SUPPORT_OIDC_AUTH
+#ifdef SUPPORT_SSO_BROWSER
 /*
  * Whether to serve the login form of the browser login. It takes both the
- * administrator and the client: the browser login must be configured
- * (oidc[mode=browser]), and the client must announce single-sign-on-v2 and
- * present no bearer token. A client which presents one, as the Intune
- * client does, is handled as a bearer token client whatever it announces,
- * and refused unless the mode is bearer.
+ * administrator and the client: a browser login must be configured
+ * (oidc[mode=browser], or saml), and for OpenID Connect the client must
+ * announce single-sign-on-v2. An OpenID Connect client which presents a bearer
+ * token, as the Intune client does, is handled as a bearer token client
+ * whatever it announces, and refused unless the mode is bearer.
  */
-static bool oidc_wants_browser_login(worker_st *ws)
+static bool sso_wants_browser_login(worker_st *ws)
 {
-	if (!(ws->selected_auth->type & AUTH_TYPE_OIDC) ||
-	    !oidc_browser_login_enabled(ws))
+	if (!(ws->selected_auth->type & SSO_AUTH_TYPES))
 		return false;
 
-	if (ws->req.authorization != NULL &&
-	    ws->req.authorization_size >= sizeof(HTTP_AUTH_OIDC_PREFIX) - 1 &&
-	    strncasecmp(ws->req.authorization, HTTP_AUTH_OIDC_PREFIX,
-			sizeof(HTTP_AUTH_OIDC_PREFIX) - 1) == 0)
+	/*
+	 * SAML has no login but the browser one, so every client is offered
+	 * it: the Cisco iOS client does not announce single-sign-on-v2, yet
+	 * runs the login it is handed.
+	 */
+	if (ws->selected_auth->type & AUTH_TYPE_SAML)
+		return true;
+
+	if ((ws->selected_auth->type & AUTH_TYPE_OIDC) &&
+	    (!oidc_browser_login_enabled(ws) ||
+	     (ws->req.authorization != NULL &&
+	      ws->req.authorization_size >=
+		      (sizeof(HTTP_AUTH_OIDC_PREFIX) - 1) &&
+	      strncasecmp(ws->req.authorization, HTTP_AUTH_OIDC_PREFIX,
+			  sizeof(HTTP_AUTH_OIDC_PREFIX) - 1) == 0)))
 		return false;
 
 	return ws->req.body != NULL && ws->req.body_length > 0 &&
 	       memmem(ws->req.body, ws->req.body_length, "single-sign-on-v2",
 		      sizeof("single-sign-on-v2") - 1) != NULL;
 }
-#endif
+
+/*
+ * Refuse a client the browser login cannot serve with a 401, rather than
+ * drop the connection. OpenID Connect points it at the bearer token login.
+ */
+static int sso_refuse(worker_st *ws, unsigned int http_ver)
+{
+#ifdef SUPPORT_OIDC_AUTH
+	if (ws->selected_auth->type & AUTH_TYPE_OIDC)
+		return oidc_auth_handler(ws, http_ver);
+#endif /* SUPPORT_OIDC_AUTH */
+
+	oclog(ws, LOG_HTTP_DEBUG, "HTTP sending: 401 Unauthorized");
+	cstp_cork(ws);
+	if (cstp_printf(
+		    ws,
+		    "HTTP/1.%u 401 Unauthorized\r\nContent-Length: 0\r\n\r\n",
+		    http_ver) < 0)
+		return -1;
+	return cstp_uncork(ws);
+}
+#endif /* SUPPORT_SSO_BROWSER */
 
 #ifdef ANYCONNECT_CLIENT_COMPAT
 /*
@@ -382,21 +413,23 @@ int get_auth_handler2(worker_st *ws, unsigned int http_ver, const char *pmsg,
 	const char *login_start;
 	const char *login_end;
 
-#ifdef SUPPORT_OIDC_AUTH
+#ifdef SUPPORT_SSO_BROWSER
 	/*
-	 * Clients which announce the single-sign-on-v2 capability can complete
-	 * the login in a browser; hand them the authorization request to open
-	 * and the page which signals that the browser leg has finished.
+	 * Clients which complete the login in a browser (see
+	 * sso_wants_browser_login()) are handed the authorization request to
+	 * open and the page which signals that the browser leg has finished.
 	 */
-	if (oidc_wants_browser_login(ws)) {
+	if (sso_wants_browser_login(ws)) {
 		const char *host = ws->req.full_hostname[0] ?
 					   ws->req.full_hostname :
 					   ws->our_ip_str;
 		const char *secret = "";
 		char *secret_param = NULL;
+		char *logout_secret;
 		char *login_url;
 		char *escaped_url;
 		const char *browser_mode = "";
+		const char *browser_kind = "embedded";
 		unsigned int external_browser = 0;
 
 		/*
@@ -418,38 +451,55 @@ int get_auth_handler2(worker_st *ws, unsigned int http_ver, const char *pmsg,
 			secret = secret_param;
 		}
 
+		/* the browser opens the sign-out URL, so it always needs it */
+		logout_secret = sso_secret_query(ws);
+		if (logout_secret == NULL) {
+			talloc_free(secret_param);
+			return -1;
+		}
+
 		/*
-		 * A client which can drive a browser of its own is told to do
-		 * so; the token then comes back through its local listener
-		 * rather than through a cookie. The Cisco mobile clients
-		 * announce the capability as well but do not listen for the
-		 * token, so they are kept on the embedded browser.
+		 * A desktop client announces the external browser and listens
+		 * for the token locally. The mobile clients take it through a
+		 * URL scheme, encrypted to the key they send, so they get the
+		 * system browser only when they send one (the iOS client does
+		 * not announce the capability).
 		 */
-		if (!ws->req.is_mobile &&
-		    memmem(ws->req.body, ws->req.body_length,
-			   "single-sign-on-external-browser",
-			   sizeof("single-sign-on-external-browser") - 1) !=
-			    NULL) {
-			browser_mode =
-				"<sso-v2-browser-mode>external</sso-v2-browser-mode>\n";
+		if (ws->req.is_mobile) {
+			if (ws->req.strap_dh_pubkey[0] != 0)
+				external_browser = 1;
+		} else if (memmem(ws->req.body, ws->req.body_length,
+				  "single-sign-on-external-browser",
+				  sizeof("single-sign-on-external-browser") -
+					  1) != NULL) {
 			external_browser = 1;
 		}
+		if (external_browser) {
+			browser_mode =
+				"<sso-v2-browser-mode>external</sso-v2-browser-mode>\n";
+			browser_kind = "external";
+		}
+		oclog(ws, LOG_INFO,
+		      "SSO: the %s browser runs the login (platform '%s')",
+		      browser_kind, ws->req.devplatform);
 
 		/*
 		 * When sec-mod refuses to start the login, as when the limits
 		 * on pending requests are reached, refuse the client with a
 		 * 401 rather than drop the connection.
 		 */
-		login_url = oidc_get_login_url(ws, external_browser);
+		login_url = sso_get_login_url(ws, external_browser);
 		if (login_url == NULL) {
 			talloc_free(secret_param);
-			return oidc_auth_handler(ws, http_ver);
+			talloc_free(logout_secret);
+			return sso_refuse(ws, http_ver);
 		}
 
 		escaped_url = xml_escape(ws, login_url);
 		talloc_free(login_url);
 		if (escaped_url == NULL) {
 			talloc_free(secret_param);
+			talloc_free(logout_secret);
 			return -1;
 		}
 
@@ -464,20 +514,24 @@ int get_auth_handler2(worker_st *ws, unsigned int http_ver, const char *pmsg,
 			"%s"
 			"<sso-v2-login>%s</sso-v2-login>\n"
 			"<sso-v2-login-final>https://%s/+CSCOE+/saml_ac_login.html%s</sso-v2-login-final>\n"
+			"<sso-v2-logout>https://%s/+CSCOE+/saml/sp/logout%s</sso-v2-logout>\n"
+			"<sso-v2-logout-final>https://%s/+CSCOE+/saml_ac_logout.html%s</sso-v2-logout-final>\n"
 			"<sso-v2-token-cookie-name>acSamlv2Token</sso-v2-token-cookie-name>\n"
 			"<sso-v2-error-cookie-name>acSamlv2Error</sso-v2-error-cookie-name>\n"
 			"<form><input type=\"sso\" name=\"sso-token\"/></form>\n"
 			"</auth></config-auth>",
-			browser_mode, escaped_url, host, secret);
+			browser_mode, escaped_url, host, secret, host,
+			logout_secret, host, secret);
 		talloc_free(escaped_url);
 		talloc_free(secret_param);
+		talloc_free(logout_secret);
 
 		if (ret < 0) {
 			str_clear(&str);
 			return -1;
 		}
 
-		oclog(ws, LOG_HTTP_DEBUG, "OIDC: sso-v2 form served");
+		oclog(ws, LOG_HTTP_DEBUG, "SSO: sso-v2 form served");
 
 		cstp_cork(ws);
 		ret = cstp_printf(ws, "HTTP/1.%u 200 OK\r\n", http_ver);
@@ -498,7 +552,7 @@ int get_auth_handler2(worker_st *ws, unsigned int http_ver, const char *pmsg,
 		str_clear(&str);
 		return ret;
 	}
-#endif
+#endif /* SUPPORT_SSO_BROWSER */
 
 	if (ws->req.user_agent_type == AGENT_OPENCONNECT_V3) {
 		/* certain v2.x modified clients require a different auth_id
@@ -803,8 +857,67 @@ cleanup:
 	return ret;
 }
 
+/* what the browser login's handlers return when they did not answer */
+#define SSO_NOT_HANDLED (-2)
+
+#ifdef SUPPORT_SSO_BROWSER
+/*
+ * The Cisco clients return the token by requesting their start URL again
+ * with "sso-token=<token>" appended, rather than posting the form field. A
+ * client which looped appends to what it had, so the last one counts. NULL
+ * when there is none.
+ */
+static char *sso_token_from_url(worker_st *ws)
+{
+	const char *p, *last = NULL;
+	size_t len;
+
+	for (p = ws->req.url; (p = strstr(p, "sso-token=")) != NULL;
+	     p += sizeof("sso-token=") - 1) {
+		if (p > ws->req.url && (p[-1] == '?' || p[-1] == '&'))
+			last = p + sizeof("sso-token=") - 1;
+	}
+	if (last == NULL)
+		return NULL;
+
+	len = strcspn(last, "&?");
+	if (len == 0)
+		return NULL;
+
+	return unescape_url(ws, last, len, NULL);
+}
+
+/* A get carrying the token of a completed login claims its session. */
+static int sso_get_auth(worker_st *ws, unsigned int http_ver)
+{
+	char *token;
+	int ret;
+
+	if (!(ws->selected_auth->type & SSO_AUTH_TYPES))
+		return SSO_NOT_HANDLED;
+
+	token = sso_token_from_url(ws);
+	if (token == NULL)
+		return SSO_NOT_HANDLED;
+
+	ret = sso_complete_auth(ws, http_ver, token);
+	talloc_free(token);
+	return ret;
+}
+#else
+static int sso_get_auth(worker_st *ws, unsigned int http_ver)
+{
+	return SSO_NOT_HANDLED;
+}
+#endif /* SUPPORT_SSO_BROWSER */
+
 int get_auth_handler(worker_st *ws, unsigned int http_ver)
 {
+	int ret = sso_get_auth(ws, http_ver);
+
+	if (ret != SSO_NOT_HANDLED)
+		return ret;
+
 	return get_auth_handler2(ws, http_ver, NULL, 0);
 }
 
@@ -1821,12 +1934,12 @@ cleanup:
 #define MSG_NO_CERT_ERROR "No certificate"
 #define MSG_NO_PASSWORD_ERROR "No password"
 
-#ifdef SUPPORT_OIDC_AUTH
+#ifdef SUPPORT_SSO_BROWSER
 /*
  * Complete a browser login: the client presents the token the browser
  * login handed to it, and sec-mod turns it into the session identity.
  */
-int oidc_complete_auth(worker_st *ws, unsigned int http_ver, const char *token)
+int sso_complete_auth(worker_st *ws, unsigned int http_ver, const char *token)
 {
 	SecAuthInitMsg ireq = SEC_AUTH_INIT_MSG__INIT;
 	const char *reason = "Authentication failed";
@@ -1835,7 +1948,7 @@ int oidc_complete_auth(worker_st *ws, unsigned int http_ver, const char *token)
 	unsigned int sec_mod_instance_index;
 	int ret, sd = -1;
 
-	ireq.auth_type = AUTH_TYPE_OIDC;
+	ireq.auth_type = ws->selected_auth->type & SSO_AUTH_TYPES;
 	ireq.user_name = "";
 	ireq.oidc_token = (char *)token;
 
@@ -1858,8 +1971,7 @@ int oidc_complete_auth(worker_st *ws, unsigned int http_ver, const char *token)
 		ireq.device_platform = ws->req.devplatform;
 
 	/* the session is created on the instance which holds the login */
-	if (!oidc_value_sec_mod_instance_index(token,
-					       &sec_mod_instance_index)) {
+	if (!sso_value_sec_mod_instance_index(token, &sec_mod_instance_index)) {
 		oclog(ws, LOG_INFO, "the presented token names no instance");
 		goto fail;
 	}
@@ -1886,7 +1998,7 @@ int oidc_complete_auth(worker_st *ws, unsigned int http_ver, const char *token)
 	sd = -1;
 
 	if (ret < 0) {
-		oclog(ws, LOG_INFO, "OIDC authentication failed");
+		oclog(ws, LOG_INFO, "browser login authentication failed");
 		goto fail;
 	}
 
@@ -1908,7 +2020,50 @@ fail:
 	exit_worker(ws);
 	return -1;
 }
-#endif
+#endif /* SUPPORT_SSO_BROWSER */
+
+#ifdef SUPPORT_SSO_BROWSER
+/*
+ * The browser login's part of an authentication request: a client claiming
+ * a completed login with its token, or one to serve the login form to.
+ */
+static int sso_post_auth(worker_st *ws, unsigned int http_ver)
+{
+	struct http_req_st *req = &ws->req;
+	char *sso_token = NULL;
+	int ret;
+
+	if (!(ws->selected_auth->type & SSO_AUTH_TYPES))
+		return SSO_NOT_HANDLED;
+
+	/*
+	 * The client returns the token it picked up once the browser leg
+	 * finished; sec-mod has the identity waiting under it.
+	 */
+	if (parse_reply(ws, req->body, req->body_length, "sso-token",
+			sizeof("sso-token") - 1, NULL, 0, &sso_token) == 0 &&
+	    sso_token != NULL && sso_token[0] != 0) {
+		ret = sso_complete_auth(ws, http_ver, sso_token);
+		talloc_free(sso_token);
+		return ret;
+	}
+	talloc_free(sso_token);
+
+	/*
+	 * Clients which complete the login in a browser and present no bearer
+	 * token are served the sso-v2 form.
+	 */
+	if (sso_wants_browser_login(ws))
+		return get_auth_handler2(ws, http_ver, NULL, 0);
+
+	return SSO_NOT_HANDLED;
+}
+#else
+static int sso_post_auth(worker_st *ws, unsigned int http_ver)
+{
+	return SSO_NOT_HANDLED;
+}
+#endif /* SUPPORT_SSO_BROWSER */
 
 int post_auth_handler(worker_st *ws, unsigned int http_ver)
 {
@@ -1988,34 +2143,12 @@ int post_auth_handler(worker_st *ws, unsigned int http_ver)
 		}
 		talloc_free(groupname);
 
+		ret = sso_post_auth(ws, http_ver);
+		if (ret != SSO_NOT_HANDLED)
+			return ret;
+
 #ifdef SUPPORT_OIDC_AUTH
 		if (ws->selected_auth->type & AUTH_TYPE_OIDC) {
-			char *sso_token = NULL;
-
-			/*
-			 * The client returns the token it picked up once the
-			 * browser leg finished; sec-mod has the identity
-			 * waiting under it.
-			 */
-			if (parse_reply(ws, req->body, req->body_length,
-					"sso-token", sizeof("sso-token") - 1,
-					NULL, 0, &sso_token) == 0 &&
-			    sso_token != NULL && sso_token[0] != 0) {
-				ret = oidc_complete_auth(ws, http_ver,
-							 sso_token);
-				talloc_free(sso_token);
-				return ret;
-			}
-			talloc_free(sso_token);
-
-			/*
-			 * Clients which announce the single-sign-on-v2
-			 * capability and present no bearer token complete the
-			 * login in a browser; serve them the sso-v2 form.
-			 */
-			if (oidc_wants_browser_login(ws))
-				return get_auth_handler(ws, http_ver);
-
 			if (req->authorization == NULL ||
 			    req->authorization_size == 0)
 				return oidc_auth_handler(ws, http_ver);
@@ -2285,7 +2418,7 @@ int post_auth_handler(worker_st *ws, unsigned int http_ver)
 
 ask_auth:
 
-	return get_auth_handler(ws, http_ver);
+	return get_auth_handler2(ws, http_ver, NULL, 0);
 
 auth_fail:
 

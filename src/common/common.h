@@ -32,6 +32,7 @@
 #include <string.h>
 #include <nettle/base64.h>
 #include <errno.h>
+#include <stdbool.h>
 
 void _talloc_free2(void *ctx, void *ptr);
 void *_talloc_size2(void *ctx, size_t size);
@@ -174,6 +175,17 @@ sec_mod_instance_index_get(const uint8_t in[SEC_MOD_INSTANCE_INDEX_SIZE])
 int sec_mod_instance_addr(const char *socket_base,
 			  unsigned int sec_mod_instance_index,
 			  struct sockaddr_un *addr, socklen_t *addr_len);
+
+/*
+ * The longest logout hint: what ocserv-samld gives, five base64url parts of
+ * at most 192 bytes and four separators.
+ */
+#define SSO_LOGOUT_HINT_MAX 1284
+/* its alphabet: base64url and the separator */
+#define SSO_LOGOUT_HINT_CHARS \
+	"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_."
+
+bool sso_logout_hint_ok(const char *hint);
 
 extern int saved_argc;
 extern char **saved_argv;

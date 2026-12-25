@@ -821,6 +821,19 @@ fallback:
 }
 #endif
 
+/*
+ * How much of a URL to log: the browser login's session token, which the
+ * Cisco clients return in it, can still be claimed, so the line ends at it.
+ */
+int url_log_len(const char *url)
+{
+	const char *t = strstr(url, "sso-token=");
+
+	if (t == NULL)
+		return (int)strlen(url);
+	return (int)((t - url) + (sizeof("sso-token=") - 1));
+}
+
 static void check_camouflage_url(struct worker_st *ws)
 {
 	const char *secret = WSRCONFIG(ws)->camouflage_secret;
@@ -844,13 +857,15 @@ static void check_camouflage_url(struct worker_st *ws)
 	/*
 	 * The secret is expected first, so that a redirect back from an
 	 * identity provider, which appends its own parameters to the
-	 * registered URI, still presents it.
+	 * registered URI, still presents it. The Cisco clients append theirs
+	 * with a second '?'.
 	 */
 	if (strncmp(url_camouflage_part + 1, secret, secret_len) != 0)
 		return;
 
 	if (url_camouflage_part[1 + secret_len] != 0 &&
-	    url_camouflage_part[1 + secret_len] != '&')
+	    url_camouflage_part[1 + secret_len] != '&' &&
+	    url_camouflage_part[1 + secret_len] != '?')
 		return;
 
 	if (url_camouflage_part[1 + secret_len] == 0) {
@@ -1077,11 +1092,12 @@ restart:
 	}
 
 	if (parser.method == HTTP_GET) {
-		oclog(ws, LOG_HTTP_DEBUG, "HTTP GET %s", ws->req.url);
+		oclog(ws, LOG_HTTP_DEBUG, "HTTP GET %.*s",
+		      url_log_len(ws->req.url), ws->req.url);
 		fn = http_get_url_handler(ws, ws->req.url);
 		if (fn == NULL) {
-			oclog(ws, LOG_HTTP_DEBUG, "unexpected URL %s",
-			      ws->req.url);
+			oclog(ws, LOG_HTTP_DEBUG, "unexpected URL %.*s",
+			      url_log_len(ws->req.url), ws->req.url);
 			response_404(ws, parser.http_minor);
 			goto finish;
 		}
@@ -1092,7 +1108,8 @@ restart:
 
 	} else if (parser.method == HTTP_POST) {
 		/* continue reading */
-		oclog(ws, LOG_HTTP_DEBUG, "HTTP POST %s", ws->req.url);
+		oclog(ws, LOG_HTTP_DEBUG, "HTTP POST %.*s",
+		      url_log_len(ws->req.url), ws->req.url);
 		while (ws->req.message_complete == 0) {
 			nrecvd = cstp_recv(ws, ws->buffer, sizeof(ws->buffer));
 			CSTP_FATAL_ERR(ws, nrecvd);
@@ -1119,8 +1136,8 @@ restart:
 
 		fn = http_post_url_handler(ws, ws->req.url);
 		if (fn == NULL) {
-			oclog(ws, LOG_HTTP_DEBUG, "unexpected POST URL %s",
-			      ws->req.url);
+			oclog(ws, LOG_HTTP_DEBUG, "unexpected POST URL %.*s",
+			      url_log_len(ws->req.url), ws->req.url);
 			response_404(ws, parser.http_minor);
 			goto finish;
 		}
@@ -1131,7 +1148,8 @@ restart:
 			goto restart;
 
 	} else if (parser.method == HTTP_CONNECT) {
-		oclog(ws, LOG_HTTP_DEBUG, "HTTP CONNECT %s", ws->req.url);
+		oclog(ws, LOG_HTTP_DEBUG, "HTTP CONNECT %.*s",
+		      url_log_len(ws->req.url), ws->req.url);
 		ret = connect_handler(ws);
 		if (ret == 0 &&
 		    (parser.http_major != 1 || parser.http_minor != 0))

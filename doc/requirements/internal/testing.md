@@ -164,11 +164,12 @@ harness:
       `tests/resumption`) and `nc` replaying a DTLS hello
       (`tests/test-replay`); the OpenID Connect logins of `tests/test-oidc`
       and `tests/test-oidc-code-flow` and the latter's helper
-      `tests/oidc-strap-client.c`; helper servers a test runs
-      (`tests/oidc-mock-provider.py`, haproxy, radiusd) and the requests a
-      test sends to them; packet capture (`tcpdump`); capability probes
-      (`gnutls-cli --list`, `pkg-config`); and ocserv's own tools
-      (`occtl`, `ocpasswd`).
+      `tests/oidc-strap-client.c`, and the SAML login of
+      `tests/test-saml-sso`; helper servers a test runs
+      (`tests/oidc-mock-provider.py`, `tests/saml-mock-samld.py`, haproxy,
+      radiusd) and the requests a test sends to them; packet capture
+      (`tcpdump`); capability probes (`gnutls-cli --list`, `pkg-config`);
+      and ocserv's own tools (`occtl`, `ocpasswd`).
   (g) **State kept between steps**, in a file no other test writes. Tests
       run in parallel from the same `build/tests` directory, so a file with
       a fixed name in the working directory is shared by every test that

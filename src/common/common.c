@@ -160,14 +160,18 @@ const char *cmd_request_to_str(unsigned int _cmd)
 		return "latency stats delta";
 	case CMD_SEC_CLI_STATS:
 		return "sm: worker cli stats";
-	case CMD_SEC_OIDC_START:
-		return "sm: oidc start";
-	case CMD_SEC_OIDC_START_REPLY:
-		return "sm: oidc start reply";
-	case CMD_SEC_OIDC_FINISH:
-		return "sm: oidc finish";
-	case CMD_SEC_OIDC_FINISH_REPLY:
-		return "sm: oidc finish reply";
+	case CMD_SEC_SSO_START:
+		return "sm: sso start";
+	case CMD_SEC_SSO_START_REPLY:
+		return "sm: sso start reply";
+	case CMD_SEC_SSO_FINISH:
+		return "sm: sso finish";
+	case CMD_SEC_SSO_FINISH_REPLY:
+		return "sm: sso finish reply";
+	case CMD_SEC_SSO_LOGOUT:
+		return "sm: sso logout";
+	case CMD_SEC_SSO_LOGOUT_REPLY:
+		return "sm: sso logout reply";
 	case CMD_SEC_AUTH_INIT:
 		return "sm: auth init";
 	case CMD_SEC_AUTH_CONT:
@@ -990,3 +994,19 @@ size_t oc_strlcpy(char *dst, char const *src, size_t siz)
 }
 
 #endif
+
+/*
+ * A logout hint as ocserv-samld gives it: base64url parts joined by '.'. It
+ * goes into a cookie and comes back from the browser, so it is held to that
+ * alphabet both ways.
+ */
+bool sso_logout_hint_ok(const char *hint)
+{
+	size_t len = strlen(hint);
+
+	if ((len == 0) || (len > SSO_LOGOUT_HINT_MAX))
+		return false;
+	if (strspn(hint, SSO_LOGOUT_HINT_CHARS) != len)
+		return false;
+	return true;
+}

@@ -13,8 +13,10 @@ sources:
   - src/main-worker-cmd.c
   - src/main-sec-mod-cmd.c
   - src/worker-auth.c
-  - src/worker-oidc.c
+  - src/worker-sso.c
+  - src/auth/sso.c
   - src/auth/openidconnect.c
+  - src/auth/saml.c
   - src/tlslib.c
   - doc/design.md#ipc-communication
   - doc/design.md#ipc-communication-for-sid-assignment
@@ -622,32 +624,37 @@ main — `sid` is meaningful only on the sec-mod <-> main `CMD_SECM_BAN_IP` /
 
 ---
 
-## SEC_OIDC_START / SEC_OIDC_FINISH (worker <-> sec-mod)
+## SEC_SSO_START / SEC_SSO_FINISH / SEC_SSO_LOGOUT (worker <-> sec-mod)
 
 These carry a browser login through the authorization code flow
 (REQ-AUTH-AUTH-043). A worker sends each on behalf of a client which has not
-authenticated: `SEC_OIDC_START` when it serves the login form, and
-`SEC_OIDC_FINISH` when the provider sends the browser back. Their input is
-therefore untrusted, and each creates state in sec-mod or leads it to make an
-outbound request to the provider.
+authenticated: `SEC_SSO_START` when it serves the login form, and
+`SEC_SSO_FINISH` when the provider sends the browser back, and
+`SEC_SSO_LOGOUT` when the browser signs out. Their input is therefore
+untrusted, and each creates state in sec-mod or leads it to make an outbound
+request to the provider or to ocserv-samld.
 
-### REQ-IPC-090 — Each OIDC request always elicits its reply
+### REQ-IPC-090 — Each browser-login request always elicits its reply
 
-**Requirement:** sec-mod MUST answer every `SEC_OIDC_START` and
-`SEC_OIDC_FINISH` it unpacks with the corresponding `SEC_OIDC_START_REPLY` or
-`SEC_OIDC_FINISH_REPLY`, with `ok = false` when no enabled authentication
-method supports a browser login or the method refuses the request. The worker
-MUST treat a missing reply or `ok = false` as a failure: it serves no login
-form, and hands the browser no token. A message which fails to unpack is
+**Requirement:** sec-mod MUST answer every `SEC_SSO_START`,
+`SEC_SSO_FINISH` and `SEC_SSO_LOGOUT` it unpacks with the corresponding
+`SEC_SSO_START_REPLY`, `SEC_SSO_FINISH_REPLY` or `SEC_SSO_LOGOUT_REPLY`,
+with `ok = false` when no enabled authentication method supports a browser
+login (or, for a sign-out, one at the provider) or the method refuses the
+request. The worker MUST treat a missing reply or `ok = false` as a failure:
+it serves no login form, hands the browser no token, and sends a browser
+which signs out to the sign-out page rather than the provider. A message which fails to unpack is
 rejected like any malformed message (REQ-IPC-002).
 **Strength:** MUST
 **Status:** DERIVED
 **Source:** src/sec-mod.c (`process_worker_packet`), src/sec-mod-auth.c
-(`handle_sec_oidc_start`, `handle_sec_oidc_finish`), src/worker-oidc.c
-(`oidc_get_login_url`, `get_oidc_callback_handler`)
-**Acceptance:** negative, local — present a callback a second time; confirm
-the worker receives a reply with `ok = false` and the browser is given no
-token. See tests/test-oidc-code-flow.
+(`handle_sec_sso_start`, `handle_sec_sso_finish`,
+`handle_sec_sso_logout`), src/worker-sso.c (`sso_get_login_url`,
+`sso_finish_handler`, `sso_provider_logout_url`)
+**Acceptance:** negative, local — present a callback, or an assertion, a
+second time; confirm the worker receives a reply with `ok = false` and the
+browser is given no token. See tests/test-oidc-code-flow and
+tests/test-saml-sso.
 **Links:** REQ-IPC-002, REQ-AUTH-AUTH-043
 
 ### REQ-IPC-091 — The values carried are checked by sec-mod, not trusted
@@ -656,40 +663,67 @@ token. See tests/test-oidc-code-flow.
 the following. `vhost` is resolved with `find_vhost()`, and only the
 browser-login functions of a method enabled on it are called. `state` is only
 looked up among pending requests, and `token` only among completed logins;
-an unknown value is refused. `code` is only percent-encoded into the request
-to the configured token endpoint. `strap_dh_pubkey` is only used to encrypt
-the token for that client. `remote_ip` is only used to count pending requests
-per address (REQ-IPC-092).
+an unknown value is refused. For OpenID Connect, `code` is only
+percent-encoded into the request to the configured token endpoint; for SAML
+it carries the `SAMLResponse`, which is only passed to ocserv-samld after it
+is checked to be base64 of at most `SAML_RESPONSE_MAX` bytes.
+`strap_dh_pubkey` is only used to encrypt the token for that client, and
+`handoff` is only stored with the pending login and returned with its token.
+`remote_ip` is only used to count pending requests per address (REQ-IPC-092),
+and SAML passes it to ocserv-samld only held to hex digits, `.` and `:`, as a
+numeric address, or as `unknown` when it is not one. `logout_hint`, which
+comes from the browser, is only passed to ocserv-samld after it is checked to
+be of the base64url alphabet and `.`, of at most `SSO_LOGOUT_HINT_MAX` bytes.
 **Strength:** MUST
 **Status:** DERIVED
 **Source:** src/auth/openidconnect.c (`oidc_sso_start`, `oidc_sso_finish`,
-`oidc_token_exchange`, `oidc_auth_init`)
+`oidc_token_exchange`, `oidc_auth_init`), src/auth/saml.c (`saml_sso_start`,
+`saml_sso_finish`, `saml_sso_logout`, `saml_logout`, `saml_auth_init`),
+src/auth/sso.c, src/common/common.c (`sso_logout_hint_ok`),
+src/sec-mod-auth.c (`handle_sec_sso_logout`)
 **Acceptance:** negative, local — an unknown token, and the state of a
 completed login presented as a token; confirm each is refused. See
-tests/test-oidc-code-flow.
+tests/test-oidc-code-flow and tests/test-saml-sso.
 **Links:** REQ-AUTH-AUTH-039, REQ-AUTH-AUTH-043
 
 ### REQ-IPC-092 — The state these messages create, and the requests they lead to, are bounded
 
-**Requirement:** `SEC_OIDC_START` creates a pending request; sec-mod MUST
-refuse it once `sso_max_pending` requests are pending overall, or
-`sso_max_pending_per_ip` from the client's address, and a pending request
-MUST expire after `sso_login_timeout` seconds. `SEC_OIDC_FINISH` MUST take
-the request whatever the outcome, so that each `SEC_OIDC_START` leads to at
-most one request to the token endpoint, which is bounded by
-`OIDC_CONNECT_TIMEOUT` and `OIDC_REQUEST_TIMEOUT` (5 and 10 seconds). As
-sec-mod is single threaded it is blocked for that time; the limits above
-bound how often that can happen. A completed login MUST expire after
-`OIDC_CLAIM_TIMEOUT` seconds if not claimed. Expired entries MUST be dropped
+**Requirement:** `SEC_SSO_START` creates a pending request; sec-mod MUST
+refuse it once the method's limit of pending requests is reached overall, or
+from the client's address (for OpenID Connect `sso_max_pending` and
+`sso_max_pending_per_ip`, for SAML `max-pending` and `max-pending-per-ip`),
+and a pending request MUST expire after the method's login timeout.
+`SEC_SSO_FINISH` MUST take the request whatever the outcome, so that each
+`SEC_SSO_START` leads to at most one request to the token endpoint, bounded
+by `OIDC_CONNECT_TIMEOUT` and `OIDC_REQUEST_TIMEOUT` (5 and 10 seconds). For
+SAML each `SEC_SSO_START` makes one call to ocserv-samld and leads to at most
+one more, each bounded by the configured `timeout`. As sec-mod is single
+threaded it is blocked for that time. The limits above bound how many logins
+are pending, not how often they are started, so for SAML the worker MUST also
+score a post to the assertion consumer whose assertion ocserv-samld verified
+and refused like a wrong password (`ban-points-wrong-password`), bounding how
+often one address can make sec-mod verify an assertion; `SEC_SSO_FINISH_REPLY`
+says so (`refused`). A post whose RelayState names no pending login costs
+sec-mod an HMAC and is not scored, as a browser may post the provider's answer
+twice. Likewise a sign-out whose hint ocserv-samld refuses as one it could not
+have given MUST be scored (`SEC_SSO_LOGOUT_REPLY` with `refused`). A sign-out
+it accepts costs sec-mod one local exchange, less than the TLS handshake which
+carries it, and one the server cannot ask about is not the client's doing;
+neither is scored. A completed login MUST expire after
+`SSO_CLAIM_TIMEOUT` seconds if not claimed. Expired entries MUST be dropped
 without visiting the others. Each sec-mod instance keeps its own requests
 (REQ-IPC-093), so the limits apply per instance.
 **Strength:** MUST
 **Status:** DERIVED
-**Source:** src/auth/openidconnect.c (`oidc_sso_pending_add`,
-`oidc_sso_state_expire`, `oidc_sso_state_take`, `oidc_token_exchange`)
+**Source:** src/auth/sso.c (`sso_pending_add`, `sso_expire`,
+`sso_login_take`), src/auth/openidconnect.c (`oidc_token_exchange`),
+src/auth/saml.c (`saml_exchange`)
 **Acceptance:** negative, local — forms beyond either limit are refused, and
 served again once the pending requests expire; a callback presented twice
-leads to a single request at the provider. See tests/test-oidc-code-flow.
+leads to a single request at the provider. See tests/test-oidc-code-flow. A
+sign-out whose hint ocserv-samld refuses adds `ban-points-wrong-password` to
+the client's score, and one it accepts, or without a hint, adds nothing. See
+tests/test-saml-sso.
 **Links:** REQ-AUTH-AUTH-043
 
 ### REQ-IPC-093 — A browser login is routed to the sec-mod instance which holds it, by an authenticated value
@@ -709,9 +743,10 @@ sec-mod sockets and the number of instances, from which the worker builds
 the address of an instance with the function main uses
 (`sec_mod_instance_addr()`), so that the size of the message does not grow
 with the number of instances; and the worker MUST send
-`SEC_OIDC_FINISH`, and the `SEC_AUTH_INIT` claiming a token, to the instance
-the value names, and keep using it for the session. A value which names an
-instance that does not exist MUST be refused by the worker. A sec-mod
+`SEC_SSO_FINISH`, and the `SEC_AUTH_INIT` claiming a token, to the instance
+the value names, and keep using it for the session; `SEC_SSO_LOGOUT`, which
+holds no login, goes to any instance. A value which names an instance that
+does not exist MUST be refused by the worker. A sec-mod
 instance MUST validate the authentication of a value before acting on it or
 looking anything up, and MUST refuse a value which it did not issue, leaving
 the pending and the completed logins it holds as they were. The value
@@ -719,11 +754,11 @@ names the instance by its `sec_mod_instance_index`, encoded as REQ-IPC-094
 requires, and the tag covers it.
 **Strength:** MUST
 **Status:** DERIVED
-**Source:** src/auth/openidconnect.c (`oidc_sealed_token`,
-`oidc_sealed_token_check`), src/sec-mod.c (`sso_key`), src/main.c (`sso_key`,
-`set_env_from_ws`), src/worker.c (`set_ws_from_env`), src/worker-auth.c
-(`connect_to_specific_secmod`), src/worker-oidc.c
-(`oidc_value_sec_mod_instance_index`), src/common/common.c
+**Source:** src/auth/sso.c (`sso_value_new`, `sso_value_check`),
+src/sec-mod.c (`sso_key`), src/main.c (`sso_key`, `set_env_from_ws`),
+src/worker.c (`set_ws_from_env`), src/worker-auth.c
+(`connect_to_specific_secmod`), src/worker-sso.c
+(`sso_value_sec_mod_instance_index`), src/common/common.c
 (`sec_mod_instance_addr`)
 **Acceptance:** positive, local — with `sec-mod-scale = 4`, logins whose
 browser and claiming connection come from other addresses than the form's

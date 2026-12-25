@@ -200,7 +200,8 @@ server's response to an unexpected method) rather than `401`/`503`, which
 would reveal the presence of an ocserv endpoint to an unauthenticated
 prober. `check_camouflage_url()` sets `camouflage_check_passed = 1` only
 when the request URL's query string begins with `camouflage_secret`,
-followed either by its end or by `&` and further parameters, OR when
+followed either by its end or by `&` or `?` and further parameters (the
+Cisco clients append theirs with a second `?`), OR when
 `ws->auth_state >= S_AUTH_COOKIE` (i.e. the client has already gotten past
 the camouflage gate once this session). The secret MUST be removed from the
 URL before the request is dispatched, and the parameters after it kept, so
@@ -208,7 +209,7 @@ that a redirect back from an identity provider, which appends its own
 parameters to the registered URI, reaches its handler (REQ-AUTH-AUTH-043).
 **Strength:** MUST
 **Status:** DERIVED
-**Source:** src/worker-auth.c:1044-1057, src/worker-vpn.c
+**Source:** src/worker-auth.c (`cookie_authenticate_or_exit`), src/worker-vpn.c
 (`check_camouflage_url` and its call site)
 **Acceptance:** [SEC] negative — with `camouflage` configured and a secret
 set, send a CONNECT request with an invalid cookie and no/incorrect
@@ -218,10 +219,12 @@ cookie; confirm the response reverts to `401`/`503` (camouflage passed,
 real error now shown). Positive: `?<camouflage-secret>&a=b` passes, and the
 handler sees `?a=b`. Negative: the secret after another parameter
 (`?a=b&<camouflage-secret>`) or with characters appended to it does not
-pass. tests/test-camouflage covers the secret ahead of other parameters and
-with characters appended; tests/test-oidc-code-flow covers the secret after
-another parameter, and the parameters after the secret reaching the
-handler, as the browser login only completes if they do.
+pass. Positive: `?<camouflage-secret>?sso-token=<token>`, as the Cisco
+clients return a token, passes and claims the session. tests/test-camouflage
+covers the secret ahead of other parameters and with characters appended;
+tests/test-oidc-code-flow covers the secret after another parameter, and the
+parameters after the secret reaching the handler, as the browser login only
+completes if they do; tests/test-saml-sso covers the second `?`.
 **Links:** —
 
 ### REQ-WORKER-AUTH-005 — Cookie auth reply from main is strictly validated before TUN claim and config acceptance
@@ -457,18 +460,20 @@ threshold (`max_ban_score`) has been exceeded, but the worker enforces that
 single verdict locally.
 **Strength:** MUST
 **Status:** DERIVED
-**Source:** src/worker-vpn.c:479-531 (`ws_add_score_to_ip`: `if (final == 0
-&& reply->reply != AUTH__REP__OK) exit(EXIT_FAILURE);`); src/worker-vpn.c:600-618
-(`exit_worker_reason` — calls `ws_add_score_to_ip(ws, 0, 1, reason)` only
-after unconditionally committing to `talloc_free(ws->main_pool)` +
-`worker_exit(EXIT_FAILURE)`, which execute regardless of `reply->reply`);
-src/worker-kkdcp.c:153 (`ws_add_score_to_ip(ws,
-WSRCONFIG(ws)->ban_points_kkdcp, 0, 0)` — the only `final == 0` call site);
-src/ipc.proto:209-214 (`ban_ip_reply_msg.reply` comment: "whether to
-disconnect the user"); src/main-worker-cmd.c:298-310 (`CMD_BAN_IP` handler —
-`reply.reply = AUTH__REP__FAILED` iff `add_str_ip_to_ban_list()` reports the
-score now exceeds `max_ban_score`, else `AUTH__REP__OK`)
-**Acceptance:** [SEC] Confirmed by tracing both call sites of
+**Source:** src/worker-vpn.c (`ws_add_score_to_ip`: `if (final == 0
+&& reply->reply != AUTH__REP__OK) exit(EXIT_FAILURE);`; `exit_worker_reason`,
+which calls `ws_add_score_to_ip(ws, 0, 1, reason)` only after committing to
+`talloc_free(ws->main_pool)` and `worker_exit(EXIT_FAILURE)`, which run
+whatever `reply->reply` is); the `final == 0` call sites, src/worker-kkdcp.c
+(`post_kkdcp_handler`, `ban_points_kkdcp`) and src/worker-sso.c
+(`post_saml_acs_handler`, `ban_points_wrong_password` for an assertion
+ocserv-samld refuses; `sso_logout`, `ban_points_wrong_password` for a sign-out
+whose hint ocserv-samld refuses);
+src/ipc.proto (`ban_ip_reply_msg.reply`: "whether to disconnect the user");
+src/main-worker-cmd.c (the `CMD_BAN_IP` case: `reply.reply =
+AUTH__REP__FAILED` iff `add_str_ip_to_ban_list()` reports the score now
+exceeds `max_ban_score`, else `AUTH__REP__OK`)
+**Acceptance:** [SEC] Confirmed by tracing the call sites of
 `ws_add_score_to_ip`:
   - **Final report** (`exit_worker_reason`, `final=1`): the `exit()` check
     at worker-vpn.c:525 is gated on `final == 0`, so `reply->reply` has no
@@ -477,9 +482,9 @@ score now exceeds `max_ban_score`, else `AUTH__REP__OK`)
     with `ws->ban_points > 0` while main's reply is `AUTH__REP__FAILED`;
     confirm the worker's exit code/log reflects `discon_reason`, not the
     ban reply.
-  - **Non-final report** (`worker-kkdcp.c`, `final=0`): if main replies
-    `AUTH__REP__FAILED` (max-ban-score exceeded for this IP), the worker
-    calls `exit(EXIT_FAILURE)` immediately, tearing down the current
+  - **Non-final report** (`worker-kkdcp.c`, `worker-sso.c`, `final=0`): if
+    main replies `AUTH__REP__FAILED` (max-ban-score exceeded for this IP), the
+    worker calls `exit(EXIT_FAILURE)` immediately, tearing down the current
     connection. Positive test: configure a low `max-ban-score`, trigger
     repeated `ban_points_kkdcp`-scoring KKDCP requests from one IP; confirm
     the worker exits once main reports `AUTH__REP__FAILED`, and that the

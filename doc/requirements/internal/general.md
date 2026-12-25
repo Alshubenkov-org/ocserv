@@ -170,9 +170,8 @@ OIDC).
 nettle `hmac_sha256_*`); `src/main.c:1521` (key generated at startup),
 `src/main.c:1254-1269` (token issued, key zeroized in the worker child);
 `src/main.c` (`sso_key` generated at startup and zeroized in the worker
-child), `src/auth/openidconnect.c` (`oidc_sealed_token`,
-`oidc_sealed_token_check`: the state and the token of the browser login,
-REQ-IPC-093);
+child), `src/auth/sso.c` (`sso_value_new`, `sso_value_check`: the state
+and the token of the browser login, REQ-IPC-093);
 `src/sec-mod-auth.c:982-1010` (length checked against
 `HMAC_DIGEST_SIZE`, token recomputed with `generate_hmac()`)
 **Acceptance:** [SEC] code-review — `grep -rnE 'hmac_(sha|md5|ripemd|gosthash|streebog|sm3)|gnutls_hmac|GNUTLS_MAC_' src/`

@@ -121,7 +121,10 @@ if oidc_enabled
     dependencies: test_base_deps + [cjose_dep, jansson_dep],
     include_directories: test_inc,
   )
-  # stands in for a client of the external browser mode
+endif
+
+# stands in for a client of the external browser mode (OIDC and SAML)
+if sso_enabled
   executable('oidc-strap-client', 'oidc-strap-client.c',
     dependencies: test_base_deps + [gnutls_dep],
     include_directories: test_inc,
@@ -315,6 +318,15 @@ if oidc_enabled
     timeout:      60,
     workdir:      test_workdir,
     priority:     0,
+  )
+endif
+
+# SAML test, against a mock ocserv-samld
+if saml_enabled
+  test('test-saml-sso', find_program('test-saml-sso'),
+    env:          test_env,
+    timeout:      180,
+    workdir:      test_workdir,
   )
 endif
 

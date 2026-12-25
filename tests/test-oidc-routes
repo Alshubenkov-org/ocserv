@@ -51,7 +51,8 @@ if test "${UNKNOWN}" != "404"; then
 	fail $PID "An unknown URL was answered with ${UNKNOWN}"
 fi
 
-for url in "/sso/callback?state=0&code=0" "/+CSCOE+/saml_ac_login.html"; do
+for url in "/sso/callback?state=0&code=0" "/+CSCOE+/saml_ac_login.html" \
+	"/+CSCOE+/saml/sp/logout" "/+CSCOE+/saml_ac_logout.html"; do
 	echo "Checking ${url}"
 	RESULT=$(status "${url}")
 	if test "${RESULT}" != "${UNKNOWN}"; then

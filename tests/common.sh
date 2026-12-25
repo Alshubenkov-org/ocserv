@@ -125,7 +125,8 @@ _subst_placeholders() {
 	       -e 's|@OCCTL_SOCKET@|'${OCCTL_SOCKET}'|g' \
 	       -e 's|@LISTEN_NS@|'${LISTEN_NS}'|g' \
 	       -e 's|@CONFIG_PER_USER_DIR@|'${CONFIG_PER_USER_DIR}'|g' \
-	       -e 's|@RADIUSCLIENT_DIR@|'${RADIUSCLIENT_DIR}'|g' "$1"
+	       -e 's|@RADIUSCLIENT_DIR@|'${RADIUSCLIENT_DIR}'|g' \
+	       -e 's|@SAML_SOCKET@|'${SAML_SOCKET}'|g' "$1"
 }
 
 # update_config FILE: materializes tests/data/FILE into $CONFIG

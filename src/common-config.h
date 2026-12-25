@@ -76,6 +76,27 @@ typedef struct oidc_cfg_st {
 	unsigned int mode;
 } oidc_cfg_st;
 
+#define SAML_DEFAULT_SOCKET "/run/ocserv-samld/ocserv-samld.sock"
+#define SAML_DEFAULT_TIMEOUT (5)
+
+/*
+ * From saml[...]. The limits of the browser login are 0 when not set, which
+ * leaves the defaults of auth/sso.h.
+ */
+typedef struct saml_cfg_st {
+	/* the unix socket of ocserv-samld */
+	char *socket;
+	/* seconds to wait for ocserv-samld */
+	unsigned int timeout;
+	/* from user=: the account ocserv-samld must run as */
+	bool check_peer;
+	uid_t uid;
+	gid_t gid;
+	int login_timeout;
+	int max_pending;
+	int max_pending_per_ip;
+} saml_cfg_st;
+
 #define CHECK_TRUE(str)                                                    \
 	((str != NULL &&                                                   \
 	  (strcasecmp(str, "true") == 0 || strcasecmp(str, "yes") == 0)) ? \
@@ -94,6 +115,8 @@ void *pam_get_brackets_string(void *pool, struct static_cfg_st *config,
 void *plain_get_brackets_string(void *pool, struct static_cfg_st *config,
 				const char *str);
 void *oidc_get_brackets_string(void *pool, struct static_cfg_st *config,
+			       const char *str);
+void *saml_get_brackets_string(void *pool, struct static_cfg_st *config,
 			       const char *str);
 
 void parse_kkdcp_string(char *str, int *socktype, char **_port, char **_server,

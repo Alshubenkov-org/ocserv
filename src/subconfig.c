@@ -23,6 +23,9 @@
 #include <unistd.h>
 #include <sys/types.h>
 #include <ctype.h>
+#include <errno.h>
+#include <sys/un.h>
+#include <pwd.h>
 
 #include "sec-mod-sup-config.h"
 #include "common/common.h"
@@ -361,6 +364,104 @@ void *plain_get_brackets_string(void *pool, struct static_cfg_st *config,
 	if (additional->passwd == NULL && additional->otp_file == NULL) {
 		fprintf(stderr, "plain: no password or OTP file specified\n");
 		exit(EXIT_FAILURE);
+	}
+
+	return additional;
+}
+
+/*
+ * A positive number of at most 'max', from a saml[...] option; anything else
+ * is fatal.
+ */
+static int saml_number(const char *name, const char *value, long max)
+{
+	char *end = NULL;
+	long v;
+
+	if (value == NULL || value[0] == 0)
+		goto fail;
+
+	errno = 0;
+	v = strtol(value, &end, 10);
+	if (errno != 0 || *end != 0 || v <= 0 || v > max)
+		goto fail;
+
+	return (int)v;
+
+fail:
+	fprintf(stderr, "saml: %s must be a number between 1 and %ld\n", name,
+		max);
+	exit(EXIT_FAILURE);
+}
+
+void *saml_get_brackets_string(void *pool, struct static_cfg_st *config,
+			       const char *str)
+{
+	subcfg_val_st vals[MAX_SUBOPTIONS];
+	saml_cfg_st *additional;
+	unsigned int vals_size, i;
+	struct sockaddr_un sa;
+
+	additional = talloc_zero(pool, saml_cfg_st);
+	if (additional == NULL)
+		return NULL;
+
+	additional->timeout = SAML_DEFAULT_TIMEOUT;
+
+	vals_size = expand_brackets_string(pool, str, vals);
+
+	for (i = 0; i < vals_size; i++) {
+		if (strcasecmp(vals[i].name, "socket") == 0) {
+			if (vals[i].value == NULL || vals[i].value[0] != '/' ||
+			    strlen(vals[i].value) >= sizeof(sa.sun_path)) {
+				fprintf(stderr,
+					"saml: socket must be an absolute path that fits a unix socket address\n");
+				exit(EXIT_FAILURE);
+			}
+			additional->socket =
+				talloc_strdup(additional, vals[i].value);
+		} else if (strcasecmp(vals[i].name, "user") == 0) {
+			struct passwd *pw;
+
+			if (vals[i].value == NULL) {
+				fprintf(stderr, "saml: user needs a value\n");
+				exit(EXIT_FAILURE);
+			}
+			pw = getpwnam(vals[i].value);
+			if (pw == NULL) {
+				fprintf(stderr, "saml: unknown user '%s'\n",
+					vals[i].value);
+				exit(EXIT_FAILURE);
+			}
+			additional->check_peer = true;
+			additional->uid = pw->pw_uid;
+			additional->gid = pw->pw_gid;
+		} else if (strcasecmp(vals[i].name, "timeout") == 0) {
+			additional->timeout =
+				saml_number("timeout", vals[i].value, 60);
+		} else if (strcasecmp(vals[i].name, "login-timeout") == 0) {
+			additional->login_timeout = saml_number(
+				"login-timeout", vals[i].value, 86400);
+		} else if (strcasecmp(vals[i].name, "max-pending") == 0) {
+			additional->max_pending = saml_number(
+				"max-pending", vals[i].value, 1000000);
+		} else if (strcasecmp(vals[i].name, "max-pending-per-ip") ==
+			   0) {
+			additional->max_pending_per_ip = saml_number(
+				"max-pending-per-ip", vals[i].value, 1000000);
+		} else {
+			fprintf(stderr, "saml: unknown option '%s'\n",
+				vals[i].name);
+			exit(EXIT_FAILURE);
+		}
+	}
+	free_expanded_brackets_string(vals, vals_size);
+
+	if (additional->socket == NULL) {
+		additional->socket =
+			talloc_strdup(additional, SAML_DEFAULT_SOCKET);
+		if (additional->socket == NULL)
+			return NULL;
 	}
 
 	return additional;

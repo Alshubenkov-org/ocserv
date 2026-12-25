@@ -1,0 +1,960 @@
+#!/bin/sh
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 Andrei-Alexandru Bleortu
+
+# The SAML login, against saml-mock-samld.py in place of ocserv-samld: the
+# test plays the identity provider, posting to the assertion consumer what
+# the mock accepts as the answer to the request in the login URL.
+
+SERV="${SERV:-../src/ocserv}"
+srcdir=${srcdir:-.}
+NO_NEED_ROOT=1
+PIDFILE=ocserv-pid.$$.tmp
+OCCTL_SOCKET=./occtl-saml-$$.socket
+# outside the build directory, whose path may not fit a socket address
+SAML_DIR=$(mktemp -d)
+SAML_SOCKET="${SAML_DIR}/samld.socket"
+SAML_LOG=samld-$$.log
+COOKIEJAR=cookies-$$.tmp
+SESSIONS=sessions-$$.tmp
+STRAPKEY=strap-key-$$.pem
+OTHERKEY=strap-other-$$.pem
+
+. `dirname $0`/common.sh
+
+if ! test -x "$(command -v python3)"; then
+	echo "python3 is needed to run this test"
+	exit 77
+fi
+
+eval "${GETPORT}"
+
+echo "Testing the SAML login... "
+
+CURL="LD_PRELOAD=libsocket_wrapper.so curl --insecure --silent"
+
+start_mock() {
+	python3 ${srcdir}/saml-mock-samld.py --socket "${SAML_SOCKET}" \
+		--log ${SAML_LOG} --control "${SAML_DIR}/start-mode" &
+	MOCKPID=$!
+	i=0
+	while ! test -S "${SAML_SOCKET}"; do
+		i=$((i + 1))
+		if test $i -ge 150; then
+			echo "The mock ocserv-samld did not start"
+			exit 1
+		fi
+		sleep 0.2
+	done
+}
+
+cleanup_all() {
+	test -n "${MOCKPID}" && kill ${MOCKPID} 2>/dev/null
+	rm -f ${COOKIEJAR} ${COOKIEJAR}.page ${COOKIEJAR}.headers ${SESSIONS}.before ${SESSIONS}.after
+	rm -f ${STRAPKEY} ${OTHERKEY} ${SAML_LOG}
+	rm -rf "${SAML_DIR}"
+}
+trap cleanup_all EXIT
+
+start_mock
+
+# the operator's pages for the end of the login and of its sign-out
+# (sso-final-page, sso-logout-page)
+FINAL_PAGE="${SAML_DIR}/final.html"
+printf '<!DOCTYPE html><title>Signed in to Example</title><p>Example VPN</p>\n' \
+	>"${FINAL_PAGE}"
+LOGOUT_PAGE="${SAML_DIR}/logout.html"
+printf '<!DOCTYPE html><title>Example VPN</title><p>You are signed out of Example VPN.</p>\n' \
+	>"${LOGOUT_PAGE}"
+
+update_config test-saml-sso.config
+# sec-mod checks that the daemon runs as this account
+sed -i "s|^auth = \"saml\[\(.*\)\]\"|auth = \"saml[\1,user=$(id -un)]\"|" ${CONFIG}
+# the template does not end with a newline
+printf '\nsso-final-page = %s\nsso-logout-page = %s\n' "${FINAL_PAGE}" \
+	"${LOGOUT_PAGE}" >>${CONFIG}
+launch_simple_sr_server -d 1 -p ${PIDFILE} -f -c ${CONFIG}
+PID=$!
+wait_server $PID
+
+# The login URL of the form served to a client announcing
+# single-sign-on-v2; $2 names another form to send.
+get_login_url() {
+	form=$(eval ${CURL} "https://${ADDRESS}:${PORT}/$1" --request POST \
+		--data @${srcdir}/${2:-config-auth-sso.xml})
+	url=$(echo "${form}" |
+		sed -n 's|.*<sso-v2-login>\(.*\)</sso-v2-login>.*|\1|p' |
+		sed 's/&amp;/\&/g')
+
+	if test -z "${url}"; then
+		echo "The server answered: ${form}" >&2
+	fi
+
+	echo "${url}"
+}
+
+# The final page $1, as the browser which completed the login loads it;
+# prints where it hands the browser to a second later, if it does, which
+# the built-in page must also link to (the operator's is served as it is).
+final_page() {
+	eval ${CURL} --cookie ${COOKIEJAR} --cookie-jar ${COOKIEJAR} \
+		--dump-header ${COOKIEJAR}.final --output ${COOKIEJAR}.page \
+		"'https://${ADDRESS}:${PORT}$1'"
+	target=$(sed -n 's/^[Rr]efresh: 1; url=//p' ${COOKIEJAR}.final | tr -d '\r')
+	if test -n "${target}" && ! cmp -s "${FINAL_PAGE}" ${COOKIEJAR}.page &&
+		! grep -q "href=\"${target}\"" ${COOKIEJAR}.page; then
+		fail $PID "The final page does not link to ${target}: $(cat ${COOKIEJAR}.page)"
+	fi
+	echo "${target}"
+}
+
+url_param() {
+	echo "$1" | sed -n "s/.*[?&]$2=\([^&]*\).*/\1/p"
+}
+
+# The assertion the mock accepts: user, group and the ID of the request
+# it answers, and $4 bytes of padding to make it as large as needed; $5
+# wraps the base64 at that many columns, as some providers do.
+assertion() {
+	{
+		printf '%s|%s|%s|' "$1" "$2" "$3"
+		head -c "${4:-0}" /dev/zero | tr '\0' x
+	} | base64 -w${5:-0}
+}
+
+# Post an assertion to the consumer as the browser would, with its cookies
+# kept in COOKIEJAR, and print where it is sent next; $3 is the query of the
+# consumer's URL, for camouflage.
+post_assertion() {
+	rm -f ${COOKIEJAR}
+	touch ${COOKIEJAR}
+	# Encoded here and sent as is: a large assertion does not fit a command
+	# line, and curl's own encoding from a file drops line breaks.
+	printf '%s' "$1" >${COOKIEJAR}.value
+	python3 -c 'import sys, urllib.parse as u
+sys.stdout.write("SAMLResponse=" + u.quote(open(sys.argv[1]).read(), safe="")
+                 + "&RelayState=" + u.quote(sys.argv[2], safe=""))' \
+		${COOKIEJAR}.value "$2" >${COOKIEJAR}.body
+	eval ${CURL} --cookie ${COOKIEJAR} --cookie-jar ${COOKIEJAR} \
+		--dump-header ${COOKIEJAR}.headers --output ${COOKIEJAR}.page \
+		"'https://${ADDRESS}:${PORT}/+CSCOE+/saml/sp/acs$3'" \
+		--data-binary "@${COOKIEJAR}.body"
+	sed -n -e 's/^[Ll]ocation: *//p' -e 's/^[Rr]efresh: *0; *url=//p' \
+		${COOKIEJAR}.headers | tr -d '\r'
+	rm -f ${COOKIEJAR}.value ${COOKIEJAR}.body
+}
+
+# How many assertions the daemon has been asked to verify.
+validations() {
+	grep -c '"op": "validate"' ${SAML_LOG}
+}
+
+cookie_token() {
+	grep acSamlv2Token ${COOKIEJAR} | awk '{print $7}'
+}
+
+# Log in through the browser as user/group; print the token of the login.
+login() {
+	LOGIN_URL=$(get_login_url ${3:-Developers})
+	REQUEST=$(url_param "${LOGIN_URL}" SAMLRequest)
+	STATE=$(url_param "${LOGIN_URL}" RelayState)
+	if test -z "${REQUEST}" || test -z "${STATE}"; then
+		echo "No request in the login URL: ${LOGIN_URL}" >&2
+		return
+	fi
+	post_assertion "$(assertion "$1" "$2" "${REQUEST}")" "${STATE}" >/dev/null
+	cookie_token
+}
+
+claim_session() {
+	eval ${CURL} "https://${ADDRESS}:${PORT}/$1" --request POST \
+		--data "sso-token=$2"
+}
+
+# The highest ban score main holds
+ban_score() {
+	timeout 10 ${OCCTL} -s ${OCCTL_SOCKET}.occtl --json show ip ban points |
+		python3 -c 'import json, sys; print(max([e["Score"] for e in json.load(sys.stdin)] or [0]))'
+}
+
+# score_delta COMMAND...: the points COMMAND adds to the ban score. The
+# score is reset every ban-reset-time, so a measurement a reset fell into is
+# taken again.
+score_delta() {
+	for attempt in 1 2 3; do
+		before=$(ban_score)
+		"$@" >/dev/null
+		after=$(ban_score)
+		if test "${after}" -ge "${before}"; then
+			echo $((after - before))
+			return
+		fi
+	done
+	echo "the score was reset at every attempt" >&2
+}
+
+list_sessions() {
+	timeout 10 ${OCCTL} -s ${OCCTL_SOCKET}.occtl --json show sessions all \
+		>$1
+}
+
+new_session_group() {
+	python3 - ${SESSIONS}.before ${SESSIONS}.after <<'EOF'
+import json, sys
+before = {s["Full session"] for s in json.load(open(sys.argv[1]))}
+new = [s for s in json.load(open(sys.argv[2]))
+       if s["Full session"] not in before]
+print(new[0].get("Groupname", "") if len(new) == 1 else "?")
+EOF
+}
+
+echo "Checking that a login through the browser is accepted"
+LOGIN_URL=$(get_login_url Developers)
+case "${LOGIN_URL}" in
+https://idp.example.com/sso?SAMLRequest=_*\&RelayState=*) ;;
+*) fail $PID "The form did not send the browser to the provider: ${LOGIN_URL}" ;;
+esac
+REQUEST=$(url_param "${LOGIN_URL}" SAMLRequest)
+STATE=$(url_param "${LOGIN_URL}" RelayState)
+# SAML bindings 3.4.3: the RelayState is at most 80 bytes
+if test ${#STATE} -gt 80; then
+	fail $PID "The RelayState is ${#STATE} bytes"
+fi
+
+FINAL=$(post_assertion "$(assertion alice Developers "${REQUEST}")" "${STATE}")
+case "${FINAL}" in
+/+CSCOE+/saml_ac_login.html) ;;
+*) fail $PID "The consumer did not send the browser to the final page: ${FINAL}" ;;
+esac
+TOKEN=$(cookie_token)
+if test -z "${TOKEN}"; then
+	fail $PID "The consumer handed back no token"
+fi
+
+RESULT=$(claim_session Developers "${TOKEN}")
+if ! echo "${RESULT}" | grep -q 'id="success"'; then
+	fail $PID "The session was refused: ${RESULT}"
+fi
+echo "OK"
+
+echo "Checking that the final page is the operator's"
+eval ${CURL} "'https://${ADDRESS}:${PORT}/+CSCOE+/saml_ac_login.html'" >${SAML_DIR}/served.html
+if ! cmp -s "${FINAL_PAGE}" ${SAML_DIR}/served.html; then
+	fail $PID "The final page is not sso-final-page: $(cat ${SAML_DIR}/served.html)"
+fi
+# also while it hands the token over, which only its headers do
+eval ${CURL} --header "'Cookie: acSsoHandoff=1.abc'" --dump-header ${SAML_DIR}/served.headers \
+	"'https://${ADDRESS}:${PORT}/+CSCOE+/saml_ac_login.html'" >${SAML_DIR}/served.html
+if ! cmp -s "${FINAL_PAGE}" ${SAML_DIR}/served.html ||
+	! grep -q '^Refresh: 1; url=anyconnectsso://externalsso?token=abc' ${SAML_DIR}/served.headers; then
+	fail $PID "The hand-off did not serve sso-final-page: $(cat ${SAML_DIR}/served.headers ${SAML_DIR}/served.html)"
+fi
+# and the sign-out ends on the operator's page too
+eval ${CURL} "'https://${ADDRESS}:${PORT}/+CSCOE+/saml_ac_logout.html'" >${SAML_DIR}/served.html
+if ! cmp -s "${LOGOUT_PAGE}" ${SAML_DIR}/served.html; then
+	fail $PID "The sign-out page is not sso-logout-page: $(cat ${SAML_DIR}/served.html)"
+fi
+echo "OK"
+
+echo "Checking that the built-in page stands in for an unreadable one"
+mv "${FINAL_PAGE}" "${FINAL_PAGE}.away"
+RESULT=$(eval ${CURL} "'https://${ADDRESS}:${PORT}/+CSCOE+/saml_ac_login.html'")
+if ! echo "${RESULT}" | grep -q 'You are signed in'; then
+	fail $PID "Without the file the final page was: ${RESULT}"
+fi
+# and a reload without it keeps the server running
+kill -HUP $PID
+sleep 2
+RESULT=$(eval ${CURL} "'https://${ADDRESS}:${PORT}/+CSCOE+/saml_ac_login.html'")
+mv "${FINAL_PAGE}.away" "${FINAL_PAGE}"
+if ! kill -0 $PID 2>/dev/null || ! echo "${RESULT}" | grep -q 'You are signed in'; then
+	fail $PID "A reload without the file stopped the server: ${RESULT}"
+fi
+echo "OK"
+
+echo "Checking that the daemon verified the assertion as the answer to the login's request"
+if ! grep -q "\"in_response_to\": \"${REQUEST}\"" ${SAML_LOG}; then
+	fail $PID "The daemon was not asked about the request: $(cat ${SAML_LOG})"
+fi
+echo "OK"
+
+echo "Checking that a token is only accepted once"
+RESULT=$(claim_session Developers "${TOKEN}")
+if echo "${RESULT}" | grep -q 'id="success"'; then
+	fail $PID "A token was accepted twice"
+fi
+echo "OK"
+
+echo "Checking that an unknown token is refused"
+RESULT=$(claim_session Developers "0123456789abcdef")
+if echo "${RESULT}" | grep -q 'id="success"'; then
+	fail $PID "An unknown token was accepted"
+fi
+echo "OK"
+
+echo "Checking that the state of a login does not claim its session"
+LOGIN_URL=$(get_login_url Developers)
+STATE=$(url_param "${LOGIN_URL}" RelayState)
+post_assertion "$(assertion alice Developers "$(url_param "${LOGIN_URL}" SAMLRequest)")" \
+	"${STATE}" >/dev/null
+TOKEN=$(cookie_token)
+RESULT=$(claim_session Developers "${STATE}")
+if echo "${RESULT}" | grep -q 'id="success"'; then
+	fail $PID "A session was claimed with the state"
+fi
+RESULT=$(claim_session Developers "${TOKEN}")
+if ! echo "${RESULT}" | grep -q 'id="success"'; then
+	fail $PID "The session was refused: ${RESULT}"
+fi
+echo "OK"
+
+echo "Checking that a state is only accepted once"
+LOGIN_URL=$(get_login_url Developers)
+REQUEST=$(url_param "${LOGIN_URL}" SAMLRequest)
+STATE=$(url_param "${LOGIN_URL}" RelayState)
+post_assertion "$(assertion alice Developers "${REQUEST}")" "${STATE}" >/dev/null
+if test -z "$(cookie_token)"; then
+	fail $PID "The consumer handed back no token"
+fi
+post_assertion "$(assertion alice Developers "${REQUEST}")" "${STATE}" >/dev/null
+if test -n "$(cookie_token)"; then
+	fail $PID "A state was accepted twice"
+fi
+echo "OK"
+
+# An assertion is bound to the request it answers: one which answers
+# another login's request, or the state of another login, gets nothing.
+echo "Checking that an assertion is only accepted for the request it answers"
+LOGIN_URL=$(get_login_url Developers)
+OTHER_URL=$(get_login_url Developers)
+post_assertion "$(assertion alice Developers "$(url_param "${OTHER_URL}" SAMLRequest)")" \
+	"$(url_param "${LOGIN_URL}" RelayState)" >/dev/null
+if test -n "$(cookie_token)"; then
+	fail $PID "An assertion answering another request was accepted"
+fi
+echo "OK"
+
+# A RelayState is only accepted as this instance issued it: forged, with
+# another instance in place of its own, or with its tag altered, it names
+# no login, and the daemon is not even asked.
+echo "Checking that a forged or missing RelayState is refused"
+LOGIN_URL=$(get_login_url Developers)
+REQUEST=$(url_param "${LOGIN_URL}" SAMLRequest)
+STATE=$(url_param "${LOGIN_URL}" RelayState)
+if test "$(echo "${STATE}" | cut -c1-2)" = "00"; then OTHER=01; else OTHER=00; fi
+LAST=$(echo "${STATE}" | tail -c 2)
+if test "${LAST}" = "0"; then ALT=1; else ALT=0; fi
+BEFORE=$(validations)
+for state in "00$(printf '%064d' 0)" "${OTHER}${STATE#??}" "${STATE%?}${ALT}" "zz" ""; do
+	post_assertion "$(assertion alice Developers "${REQUEST}")" "${state}" >/dev/null
+	if test -n "$(cookie_token)"; then
+		fail $PID "The RelayState '${state}' was accepted"
+	fi
+done
+if test "$(validations)" != "${BEFORE}"; then
+	fail $PID "The daemon was asked about an assertion without a valid RelayState"
+fi
+# refusing the forgeries has not used up the genuine login
+post_assertion "$(assertion alice Developers "${REQUEST}")" "${STATE}" >/dev/null
+if test -z "$(cookie_token)"; then
+	fail $PID "The genuine RelayState was refused after the forgeries"
+fi
+echo "OK"
+
+echo "Checking that only an assertion the daemon refuses is scored"
+LOGIN_URL=$(get_login_url Developers)
+REQUEST=$(url_param "${LOGIN_URL}" SAMLRequest)
+STATE=$(url_param "${LOGIN_URL}" RelayState)
+REFUSED=$(score_delta post_assertion "$(assertion refused Developers "${REQUEST}")" "${STATE}")
+# the browser posting the provider's answer again, with a spent RelayState,
+# as Chrome on Android does after a login; and one naming no login at all
+SPENT=$(score_delta post_assertion "$(assertion alice Developers "${REQUEST}")" "${STATE}")
+FORGED=$(score_delta post_assertion "$(assertion alice Developers "${REQUEST}")" zz)
+COMPLETED=$(score_delta login alice Developers)
+if test "${REFUSED}" != 10 || test "${SPENT}" != 0 || test "${FORGED}" != 0 ||
+	test "${COMPLETED}" != 0; then
+	fail $PID "Expected the refused assertion to score 10 and the rest 0, got ${REFUSED}, ${SPENT}, ${FORGED} and ${COMPLETED}"
+fi
+echo "OK"
+
+echo "Checking that a SAMLResponse which is not base64 is refused"
+LOGIN_URL=$(get_login_url Developers)
+post_assertion 'not-base64~' "$(url_param "${LOGIN_URL}" RelayState)" >/dev/null
+if test -n "$(cookie_token)"; then
+	fail $PID "A SAMLResponse which is not base64 was accepted"
+fi
+echo "OK"
+
+# Whatever the daemon answers, only a reply of exactly the documented shape,
+# ok:true with a usable user name, completes a login. Each assertion must
+# reach the daemon, so that it is its answer which is refused.
+for user in refused unsafe contradiction silent garbage dupkey escape \
+	trailing unknown oversize badhint; do
+	echo "Checking that the login fails closed when the daemon answers '${user}'"
+	BEFORE=$(validations)
+	if test -n "$(login ${user} Developers)"; then
+		fail $PID "A '${user}' answer completed the login"
+	fi
+	if test "$(validations)" != "$((BEFORE + 1))"; then
+		fail $PID "The '${user}' assertion did not reach the daemon"
+	fi
+	echo "OK"
+done
+
+# An assertion carrying a directory account's groups is far above the 16 KiB
+# of the other messages to sec-mod; one above SAML_RESPONSE_MAX never reaches
+# the daemon.
+echo "Checking that a large assertion is accepted, and an oversized one refused"
+LOGIN_URL=$(get_login_url Developers)
+post_assertion "$(assertion alice Developers "$(url_param "${LOGIN_URL}" SAMLRequest)" 75000)" \
+	"$(url_param "${LOGIN_URL}" RelayState)" >/dev/null
+TOKEN=$(cookie_token)
+RESULT=$(claim_session Developers "${TOKEN}")
+if ! echo "${RESULT}" | grep -q 'id="success"'; then
+	fail $PID "A 100 KB assertion was refused"
+fi
+LOGIN_URL=$(get_login_url Developers)
+BEFORE=$(validations)
+post_assertion "$(assertion alice Developers "$(url_param "${LOGIN_URL}" SAMLRequest)" 98000)" \
+	"$(url_param "${LOGIN_URL}" RelayState)" >/dev/null
+if test -n "$(cookie_token)" || test "$(validations)" != "${BEFORE}"; then
+	fail $PID "An assertion above SAML_RESPONSE_MAX was passed on"
+fi
+echo "OK"
+
+echo "Checking that a line-wrapped assertion is accepted"
+LOGIN_URL=$(get_login_url Developers)
+post_assertion "$(assertion alice Developers "$(url_param "${LOGIN_URL}" SAMLRequest)" 200 76)" \
+	"$(url_param "${LOGIN_URL}" RelayState)" >/dev/null
+RESULT=$(claim_session Developers "$(cookie_token)")
+if ! echo "${RESULT}" | grep -q 'id="success"'; then
+	fail $PID "A line-wrapped assertion was refused"
+fi
+echo "OK"
+
+# Only a login URL of exactly the documented shape is handed to a client.
+for mode in refused http quote badid garbage; do
+	echo "Checking that no login is offered when the daemon's start is '${mode}'"
+	echo ${mode} >"${SAML_DIR}/start-mode"
+	if test -n "$(get_login_url Developers 2>/dev/null)"; then
+		fail $PID "A '${mode}' start was handed to the client"
+	fi
+	echo "OK"
+done
+rm -f "${SAML_DIR}/start-mode"
+
+echo "Checking that the server still serves logins"
+if test -z "$(login alice Developers)"; then
+	fail $PID "The server stopped serving logins"
+fi
+echo "OK"
+
+# The group is the one ocserv-samld found in the assertion.
+echo "Checking that the group of the assertion is applied"
+list_sessions ${SESSIONS}.before
+TOKEN=$(login alice Developers)
+RESULT=$(claim_session Developers "${TOKEN}")
+if ! echo "${RESULT}" | grep -q 'id="success"'; then
+	fail $PID "The session was refused: ${RESULT}"
+fi
+list_sessions ${SESSIONS}.after
+if test "$(new_session_group)" != "Developers"; then
+	fail $PID "The session was placed in '$(new_session_group)', not in Developers"
+fi
+echo "OK"
+
+echo "Checking that another group than the assertion's is refused"
+TOKEN=$(login alice Developers Sales)
+RESULT=$(claim_session Sales "${TOKEN}")
+if echo "${RESULT}" | grep -q 'id="success"'; then
+	fail $PID "A group the assertion did not carry was accepted"
+fi
+echo "OK"
+
+echo "Checking that a client not announcing single-sign-on-v2 is offered the login"
+RESULT=$(eval ${CURL} "https://${ADDRESS}:${PORT}/Developers" --request POST \
+	--data "username=alice")
+if ! echo "${RESULT}" | grep -q '<sso-v2-login>https://'; then
+	fail $PID "A client without single-sign-on-v2 got: ${RESULT}"
+fi
+if echo "${RESULT}" | grep -q 'sso-v2-browser-mode'; then
+	fail $PID "A client which cannot drive a browser of its own was told to"
+fi
+echo "OK"
+
+echo "Checking a login through an external browser"
+PUBKEY=$(./oidc-strap-client keygen ${STRAPKEY})
+if test -z "${PUBKEY}"; then
+	fail $PID "Could not generate a client key"
+fi
+
+FORM=$(eval ${CURL} "https://${ADDRESS}:${PORT}/Developers" \
+	--request POST --data @${srcdir}/config-auth-sso-external.xml \
+	--header "'X-AnyConnect-STRAP-DH-Pubkey: ${PUBKEY}'")
+if ! echo "${FORM}" | grep -q '<sso-v2-browser-mode>external</sso-v2-browser-mode>'; then
+	fail $PID "The client was not offered an external browser: ${FORM}"
+fi
+LOGIN_URL=$(echo "${FORM}" |
+	sed -n 's|.*<sso-v2-login>\(.*\)</sso-v2-login>.*|\1|p' |
+	sed 's/&amp;/\&/g')
+FINAL=$(post_assertion "$(assertion alice Developers "$(url_param "${LOGIN_URL}" SAMLRequest)")" \
+	"$(url_param "${LOGIN_URL}" RelayState)")
+if test "${FINAL}" != "/+CSCOE+/saml_ac_login.html"; then
+	fail $PID "The consumer did not send the browser to the final page: ${FINAL}"
+fi
+LOCAL=$(final_page "${FINAL}")
+case "${LOCAL}" in
+http://localhost:29786/api/sso/*) ;;
+*) fail $PID "The final page did not send the browser to the client: ${LOCAL}" ;;
+esac
+# the listener sends the browser back to the final page, which must not
+# hand the token over again
+if test -n "$(final_page "${FINAL}")"; then
+	fail $PID "The final page handed the token over twice"
+fi
+if test -n "$(cookie_token)"; then
+	fail $PID "The token was handed out in the clear as well"
+fi
+
+BLOB=$(python3 -c 'import sys, urllib.parse
+print(urllib.parse.unquote(urllib.parse.urlsplit(sys.argv[1]).path.rsplit("/", 1)[1]))' "${LOCAL}")
+
+./oidc-strap-client keygen ${OTHERKEY} >/dev/null
+if ./oidc-strap-client decrypt ${OTHERKEY} "${BLOB}" >/dev/null; then
+	fail $PID "The token could be decrypted with another key"
+fi
+TOKEN=$(./oidc-strap-client decrypt ${STRAPKEY} "${BLOB}")
+if test -z "${TOKEN}"; then
+	fail $PID "The token could not be decrypted with the client's key"
+fi
+RESULT=$(claim_session Developers "${TOKEN}")
+if ! echo "${RESULT}" | grep -q 'id="success"'; then
+	fail $PID "The session was refused: ${RESULT}"
+fi
+echo "OK"
+
+echo "Checking a login through the external browser of each mobile client"
+# They send their key, the iOS client without announcing the capability,
+# and take the token through a URL scheme rather than a local listener:
+# the one their platform names, as the browser does not say.
+for client in apple-ios:anyconnectsso android:anyconnect; do
+	FORM=$(eval ${CURL} "https://${ADDRESS}:${PORT}/Developers" \
+		--request POST --data @${srcdir}/config-auth-sso.xml \
+		--header "'X-AnyConnect-Identifier-Platform: ${client%%:*}'" \
+		--header "'X-AnyConnect-STRAP-DH-Pubkey: ${PUBKEY}'")
+	if ! echo "${FORM}" | grep -q '<sso-v2-browser-mode>external</sso-v2-browser-mode>'; then
+		fail $PID "The ${client%%:*} client was not offered an external browser: ${FORM}"
+	fi
+	LOGIN_URL=$(echo "${FORM}" |
+		sed -n 's|.*<sso-v2-login>\(.*\)</sso-v2-login>.*|\1|p' |
+		sed 's/&amp;/\&/g')
+	FINAL=$(post_assertion "$(assertion alice Developers "$(url_param "${LOGIN_URL}" SAMLRequest)")" \
+		"$(url_param "${LOGIN_URL}" RelayState)")
+	TARGET=$(final_page "${FINAL}")
+	case "${TARGET}" in
+	"${client#*:}://externalsso?token="?*) ;;
+	*) fail $PID "The ${client%%:*} client's token was handed to '${TARGET}'" ;;
+	esac
+	BLOB=$(python3 -c 'import sys, urllib.parse
+print(urllib.parse.unquote(sys.argv[1].split("token=", 1)[1]))' "${TARGET}")
+	TOKEN=$(./oidc-strap-client decrypt ${STRAPKEY} "${BLOB}")
+	if test -z "${TOKEN}"; then
+		fail $PID "The token could not be decrypted with the ${client%%:*} client's key"
+	fi
+	RESULT=$(claim_session Developers "${TOKEN}")
+	if ! echo "${RESULT}" | grep -q 'id="success"'; then
+		fail $PID "The session was refused: ${RESULT}"
+	fi
+done
+echo "OK"
+
+echo "Checking that the token is taken from the URL, as the Cisco clients return it"
+TOKEN=$(login alice Developers)
+RESULT=$(eval ${CURL} "'https://${ADDRESS}:${PORT}/?sso-token=${TOKEN}'")
+if ! echo "${RESULT}" | grep -q 'id="success"'; then
+	fail $PID "The token in the URL was not taken: ${RESULT}"
+fi
+# a client which looped appends to what it had; the last token is the one
+TOKEN=$(login alice Developers)
+RESULT=$(eval ${CURL} "'https://${ADDRESS}:${PORT}/?sso-token=0123?sso-token=${TOKEN}'")
+if ! echo "${RESULT}" | grep -q 'id="success"'; then
+	fail $PID "The last token in the URL was not taken: ${RESULT}"
+fi
+RESULT=$(eval ${CURL} "'https://${ADDRESS}:${PORT}/?sso-token=${TOKEN}'")
+if echo "${RESULT}" | grep -q 'id="success"'; then
+	fail $PID "A token in the URL was accepted twice"
+fi
+# only a get, and only the parameter itself: neither of these claims it
+TOKEN=$(login alice Developers)
+RESULT=$(eval ${CURL} "'https://${ADDRESS}:${PORT}/?sso-token=${TOKEN}'" \
+	--request POST --data @${srcdir}/config-auth-sso.xml)
+if echo "${RESULT}" | grep -q 'id="success"'; then
+	fail $PID "A post claimed the session with a token in its URL"
+fi
+RESULT=$(eval ${CURL} "'https://${ADDRESS}:${PORT}/?xsso-token=${TOKEN}'")
+if echo "${RESULT}" | grep -q 'id="success"'; then
+	fail $PID "A parameter ending in sso-token= claimed the session"
+fi
+RESULT=$(eval ${CURL} "'https://${ADDRESS}:${PORT}/?sso-token=${TOKEN}'")
+if ! echo "${RESULT}" | grep -q 'id="success"'; then
+	fail $PID "The token was spent by a request which did not claim it: ${RESULT}"
+fi
+echo "OK"
+
+echo "Checking that the final page echoes only a hand-off cookie it could have set"
+handoff_page() {
+	eval ${CURL} --header "'Cookie: acSsoHandoff=$1'" --dump-header - \
+		"'https://${ADDRESS}:${PORT}/+CSCOE+/saml_ac_login.html'"
+}
+# the cookie is "<kind>.<token>", at most 1023 bytes
+LONGEST=$(head -c 1021 /dev/zero | tr '\0' a)
+if ! handoff_page "1.${LONGEST}" |
+	grep -q "^Refresh: 1; url=anyconnectsso://externalsso?token=${LONGEST}"; then
+	fail $PID "The longest hand-off cookie was not handed over"
+fi
+for value in '1.a<b' '1.a"><b' "1.${LONGEST}a" '3.abc' '1.' 'abc'; do
+	if handoff_page "${value}" | grep -q -i '^refresh\|externalsso'; then
+		fail $PID "The hand-off cookie ${value} was echoed"
+	fi
+done
+echo "OK"
+
+echo "Checking the sign-out the form advertises"
+FORM=$(eval ${CURL} "https://${ADDRESS}:${PORT}/Developers" --request POST \
+	--data @${srcdir}/config-auth-sso.xml)
+LOGOUT=$(echo "${FORM}" | sed -n 's|.*<sso-v2-logout>https://[^/]*\(.*\)</sso-v2-logout>.*|\1|p')
+LOGOUT_FINAL=$(echo "${FORM}" | sed -n 's|.*<sso-v2-logout-final>https://[^/]*\(.*\)</sso-v2-logout-final>.*|\1|p')
+if test "${LOGOUT}" != "/+CSCOE+/saml/sp/logout" ||
+	test "${LOGOUT_FINAL}" != "/+CSCOE+/saml_ac_logout.html"; then
+	fail $PID "The form does not advertise the sign-out: ${FORM}"
+fi
+WHERE=$(eval ${CURL} --dump-header - --output /dev/null \
+	"'https://${ADDRESS}:${PORT}${LOGOUT}'" | sed -n 's/^[Ll]ocation: *//p' | tr -d '\r')
+if test "${WHERE}" != "${LOGOUT_FINAL}"; then
+	fail $PID "The sign-out did not end on its final page: ${WHERE}"
+fi
+if ! eval ${CURL} "'https://${ADDRESS}:${PORT}${LOGOUT_FINAL}'" | grep -q 'signed out'; then
+	fail $PID "The sign-out page is not served"
+fi
+echo "OK"
+
+echo "Checking that the sign-out ends the session at the identity provider"
+TOKEN=$(login alice Developers)
+# HttpOnly, for the sign-out alone, Secure, and kept for a day
+COOKIE=$(grep 'acSsoLogout' ${COOKIEJAR})
+set -- ${COOKIE}
+if test "${3}" != "/+CSCOE+/saml/sp/logout" || test "${4}" != "TRUE" ||
+	test "${5}" -lt "$(($(date +%s) + 86000))" ||
+	! echo "${1}" | grep -q '^#HttpOnly_'; then
+	fail $PID "The sign-out cookie is not the one expected: ${COOKIE}"
+fi
+# and sent at no other site's behest
+if ! grep -q '^Set-Cookie: acSsoLogout=.*; SameSite=Strict' ${COOKIEJAR}.headers; then
+	fail $PID "The sign-out cookie is not SameSite=Strict: $(grep acSsoLogout ${COOKIEJAR}.headers)"
+fi
+sign_out() {
+	eval ${CURL} --cookie ${COOKIEJAR} --cookie-jar ${COOKIEJAR} \
+		--dump-header - --output /dev/null \
+		"'https://${ADDRESS}:${PORT}/+CSCOE+/saml/sp/logout$1'" |
+		sed -n 's/^[Ll]ocation: *//p' | tr -d '\r'
+}
+WHERE=$(sign_out)
+case "${WHERE}" in
+"https://idp.example.com/slo?SAMLRequest=YWxpY2U.Zg...c2Vzc2lvbg") ;;
+*) fail $PID "The browser was not sent to sign out at the provider: ${WHERE}" ;;
+esac
+if ! grep -q '"op": "logout", "logout_hint": "YWxpY2U.Zg...c2Vzc2lvbg"' ${SAML_LOG}; then
+	fail $PID "The daemon was not asked for the sign-out: $(tail -3 ${SAML_LOG})"
+fi
+# used once: the provider's way back ends on the sign-out page
+if grep -q 'acSsoLogout' ${COOKIEJAR} ||
+	test "$(sign_out '?SAMLResponse=x')" != "/+CSCOE+/saml_ac_logout.html"; then
+	fail $PID "The sign-out was not used once"
+fi
+echo "OK"
+
+echo "Checking that the provider's requests, by either binding, end here"
+TOKEN=$(login alice Developers)
+BEFORE=$(grep -c '"op": "logout"' ${SAML_LOG})
+if test "$(sign_out '?SAMLRequest=x')" != "/+CSCOE+/saml_ac_logout.html"; then
+	fail $PID "The provider's sign-out was not answered with the sign-out page"
+fi
+# a request the cookie did not serve leaves it, or any site could clear it
+if ! grep -q 'acSsoLogout' ${COOKIEJAR}; then
+	fail $PID "The provider's sign-out cleared the sign-out cookie"
+fi
+TOKEN=$(login alice Developers)
+if test "$(sign_out '?SAMLResponse=x')" != "/+CSCOE+/saml_ac_logout.html"; then
+	fail $PID "The provider's answer was not answered with the sign-out page"
+fi
+TOKEN=$(login alice Developers)
+WHERE=$(eval ${CURL} --cookie ${COOKIEJAR} --dump-header - --output /dev/null \
+	--data "SAMLResponse=x" "'https://${ADDRESS}:${PORT}/+CSCOE+/saml/sp/logout'" |
+	sed -n 's/^[Ll]ocation: *//p' | tr -d '\r')
+if test "${WHERE}" != "/+CSCOE+/saml_ac_logout.html" ||
+	test "$(grep -c '"op": "logout"' ${SAML_LOG})" != "${BEFORE}"; then
+	fail $PID "The provider's answer by post was not ended here: ${WHERE}"
+fi
+echo "OK"
+
+echo "Checking the longest sign-out cookie, and one past it"
+LONGEST=$(head -c 1284 /dev/zero | tr '\0' a)
+BEFORE=$(grep -c '"op": "logout"' ${SAML_LOG})
+eval ${CURL} --header "'Cookie: acSsoLogout=${LONGEST}'" --output /dev/null \
+	"'https://${ADDRESS}:${PORT}/+CSCOE+/saml/sp/logout'"
+if test "$(grep -c '"op": "logout"' ${SAML_LOG})" != "$((BEFORE + 1))"; then
+	fail $PID "The longest sign-out cookie did not reach the daemon"
+fi
+echo "OK"
+
+echo "Checking that a sign-out the daemon refuses, or a forged one, ends here"
+for value in "$(printf %s refused | base64 | tr -d =).Zg...c2Vzc2lvbg" 'a<b' "${LONGEST}a"; do
+	BEFORE=$(grep -c '"op": "logout"' ${SAML_LOG})
+	WHERE=$(eval ${CURL} --header "'Cookie: acSsoLogout=${value}'" --dump-header - \
+		--output /dev/null "'https://${ADDRESS}:${PORT}/+CSCOE+/saml/sp/logout'" |
+		sed -n 's/^[Ll]ocation: *//p' | tr -d '\r')
+	if test "${WHERE}" != "/+CSCOE+/saml_ac_logout.html"; then
+		fail $PID "The sign-out with ${value} went to ${WHERE}"
+	fi
+	AFTER=$(grep -c '"op": "logout"' ${SAML_LOG})
+	case "${value}" in
+	*'<'* | aaaa*)
+		if test "${AFTER}" != "${BEFORE}"; then
+			fail $PID "A forged sign-out reached the daemon"
+		fi
+		;;
+	esac
+done
+echo "OK"
+
+echo "Checking that a sign-out with a refused hint is scored"
+# a sign-out, with the cookie $1 if one is given
+signout() {
+	eval ${CURL} ${1:+--header "'Cookie: acSsoLogout=$1'"} --output /dev/null \
+		"'https://${ADDRESS}:${PORT}/+CSCOE+/saml/sp/logout'"
+}
+PLAIN=$(score_delta signout)
+SIGNED_OUT=$(score_delta signout "YWxpY2U.Zg...c2Vzc2lvbg")
+REFUSED=$(score_delta signout "$(printf %s refused | base64 | tr -d =).Zg...c2Vzc2lvbg")
+# one the server cannot ask about is not the client's doing
+kill ${MOCKPID}
+wait ${MOCKPID} 2>/dev/null
+MOCKPID=
+rm -f "${SAML_SOCKET}"
+UNASKED=$(score_delta signout "YWxpY2U.Zg...c2Vzc2lvbg")
+start_mock
+if test "${SIGNED_OUT}" != "${PLAIN}" || test "${REFUSED}" != "$((PLAIN + 10))" ||
+	test "${UNASKED}" != "${PLAIN}"; then
+	fail $PID "Expected sign-outs to score ${PLAIN}, ${PLAIN}, +10 and ${PLAIN}, got ${PLAIN}, ${SIGNED_OUT}, ${REFUSED} and ${UNASKED}"
+fi
+echo "OK"
+
+echo "Checking that a mobile client without a key stays on the embedded browser"
+# even when it announces single-sign-on-external-browser, as the Cisco mobile
+# clients do: its token could only be handed over in the clear
+for form in config-auth-sso.xml config-auth-sso-external.xml; do
+	FORM=$(eval ${CURL} "https://${ADDRESS}:${PORT}/Developers" \
+		--request POST --data @${srcdir}/${form} \
+		--header "'X-AnyConnect-Identifier-Platform: apple-ios'")
+	if echo "${FORM}" | grep -q 'sso-v2-browser-mode'; then
+		fail $PID "An iOS client without a key was offered an external browser (${form})"
+	fi
+done
+echo "OK"
+
+echo "Checking that an unreachable daemon refuses the client"
+kill ${MOCKPID}
+wait ${MOCKPID} 2>/dev/null
+MOCKPID=
+rm -f "${SAML_SOCKET}"
+RESULT=$(eval ${CURL} --write-out "%{http_code}" --output /dev/null \
+	"https://${ADDRESS}:${PORT}/Developers" --request POST \
+	--data @${srcdir}/config-auth-sso.xml)
+if test "${RESULT}" != "401"; then
+	fail $PID "Without the daemon the client got ${RESULT}"
+fi
+start_mock
+if test -z "$(login alice Developers)"; then
+	fail $PID "The login did not recover with the daemon"
+fi
+echo "OK"
+
+# restart_with_auth AUTH: restarts the server with another auth line
+restart_with_auth() {
+	kill $PID
+	wait $PID
+	sed -i "s|^auth = .*|auth = \"$1\"|" ${CONFIG}
+	launch_simple_sr_server -d 1 -p ${PIDFILE} -f -c ${CONFIG}
+	PID=$!
+	wait_server $PID
+}
+
+# answers_form: prints the status of a request for the login form
+answers_form() {
+	eval ${CURL} --write-out "%{http_code}" --output /dev/null \
+		"https://${ADDRESS}:${PORT}/Developers" --request POST \
+		--data @${srcdir}/config-auth-sso.xml
+}
+
+echo "Checking that a daemon running as another user is refused"
+AUTH=$(sed -n 's|^auth = "\(.*\)"|\1|p' ${CONFIG})
+restart_with_auth "saml[socket=${SAML_SOCKET},timeout=2,user=nobody]"
+RESULT=$(answers_form)
+if test "${RESULT}" != "401"; then
+	fail $PID "A daemon running as $(id -un), not nobody, was trusted: ${RESULT}"
+fi
+echo "OK"
+
+echo "Checking that a socket in a directory others can write to is refused"
+OPEN_DIR=$(mktemp -d)
+chmod 1777 ${OPEN_DIR}
+kill ${MOCKPID}
+wait ${MOCKPID} 2>/dev/null
+SAML_SOCKET_ORIG=${SAML_SOCKET}
+SAML_SOCKET=${OPEN_DIR}/samld.socket
+start_mock
+restart_with_auth "saml[socket=${SAML_SOCKET},timeout=2]"
+RESULT=$(answers_form)
+if test "${RESULT}" != "401"; then
+	fail $PID "A socket in a world-writable directory was trusted: ${RESULT}"
+fi
+kill ${MOCKPID}
+wait ${MOCKPID} 2>/dev/null
+rm -rf ${OPEN_DIR}
+SAML_SOCKET=${SAML_SOCKET_ORIG}
+start_mock
+restart_with_auth "${AUTH}"
+if test -z "$(login alice Developers)"; then
+	fail $PID "The login did not recover with the daemon's own user"
+fi
+echo "OK"
+
+# Every form served creates a pending login, so their number is bounded.
+kill $PID
+wait $PID
+sed -i 's|^auth = "saml\[\(.*\)\]"|auth = "saml[\1,max-pending-per-ip=2]"|' ${CONFIG}
+launch_simple_sr_server -d 1 -p ${PIDFILE} -f -c ${CONFIG}
+PID=$!
+wait_server $PID
+
+echo "Checking that the pending logins of an address are limited"
+for i in 1 2; do
+	if test -z "$(get_login_url Developers 2>/dev/null)"; then
+		fail $PID "Login ${i} of 2 was refused"
+	fi
+done
+if test -n "$(get_login_url Developers 2>/dev/null)"; then
+	fail $PID "An address exceeded its limit of pending logins"
+fi
+echo "OK"
+
+# With camouflage the assertion consumer needs the secret as well, so the
+# daemon's acs_url carries it, and the browser is sent on with it.
+SECRET=samlsecret
+kill $PID
+wait $PID
+# the template does not end with a newline
+printf '\ncamouflage = true\ncamouflage_secret = "%s"\n' ${SECRET} >>${CONFIG}
+launch_simple_sr_server -d 1 -p ${PIDFILE} -f -c ${CONFIG}
+PID=$!
+wait_server $PID
+
+echo "Checking that camouflage hides the assertion consumer without the secret"
+RESULT=$(eval ${CURL} --write-out "%{http_code}" --output /dev/null \
+	"https://${ADDRESS}:${PORT}/+CSCOE+/saml/sp/acs" --data "RelayState=0")
+if test "${RESULT}" != "404"; then
+	fail $PID "The assertion consumer answered ${RESULT} without the secret"
+fi
+echo "OK"
+
+echo "Checking that a login completes with camouflage"
+LOGIN_URL=$(get_login_url "Developers?${SECRET}")
+FINAL=$(post_assertion "$(assertion alice Developers "$(url_param "${LOGIN_URL}" SAMLRequest)")" \
+	"$(url_param "${LOGIN_URL}" RelayState)" "?${SECRET}")
+case "${FINAL}" in
+"/+CSCOE+/saml_ac_login.html?${SECRET}") ;;
+*) fail $PID "The browser was not sent to the final page with the secret: ${FINAL}" ;;
+esac
+FORM=$(eval ${CURL} "'https://${ADDRESS}:${PORT}/Developers?${SECRET}'" --request POST \
+	--data @${srcdir}/config-auth-sso.xml)
+if ! echo "${FORM}" | grep -q "/+CSCOE+/saml/sp/logout?${SECRET}</sso-v2-logout>" ||
+	! echo "${FORM}" | grep -q "/+CSCOE+/saml_ac_logout.html?${SECRET}</sso-v2-logout-final>"; then
+	fail $PID "The sign-out is not advertised with the secret: ${FORM}"
+fi
+WHERE=$(eval ${CURL} --dump-header - --output /dev/null \
+	"'https://${ADDRESS}:${PORT}/+CSCOE+/saml/sp/logout?${SECRET}'" |
+	sed -n 's/^[Ll]ocation: *//p' | tr -d '\r')
+if test "${WHERE}" != "/+CSCOE+/saml_ac_logout.html?${SECRET}"; then
+	fail $PID "The sign-out did not keep the secret: ${WHERE}"
+fi
+RESULT=$(claim_session "Developers?${SECRET}" "$(cookie_token)")
+if ! echo "${RESULT}" | grep -q 'id="success"'; then
+	fail $PID "The session was refused: ${RESULT}"
+fi
+# the Cisco clients append the token to the URL with a second '?'
+LOGIN_URL=$(get_login_url "Developers?${SECRET}")
+post_assertion "$(assertion alice Developers "$(url_param "${LOGIN_URL}" SAMLRequest)")" \
+	"$(url_param "${LOGIN_URL}" RelayState)" "?${SECRET}" >/dev/null
+TOKEN=$(cookie_token)
+RESULT=$(eval ${CURL} "'https://${ADDRESS}:${PORT}/?${SECRET}?sso-token=${TOKEN}'")
+if ! echo "${RESULT}" | grep -q 'id="success"'; then
+	fail $PID "The token in the URL was not taken behind the secret: ${RESULT}"
+fi
+echo "OK"
+
+echo "Checking that the configuration is checked"
+LONGPATH=/$(head -c 120 /dev/zero | tr '\0' a)
+for auth in 'saml[socket=relative.sock]' "saml[socket=${LONGPATH}]" \
+	'saml[timeout=0]' 'saml[timeout=61]' 'saml[login-timeout=0]' \
+	'saml[login-timeout=86401]' 'saml[max-pending=x]' \
+	'saml[max-pending=1000001]' 'saml[max-pending-per-ip=1000001]' \
+	'saml[unknown=1]' 'saml[user=no-such-user]'; do
+	sed "s|^auth = .*|auth = \"${auth}\"|" ${CONFIG} >${CONFIG}.bad
+	if ${SERV} -t -c ${CONFIG}.bad >/dev/null 2>&1; then
+		fail $PID "The configuration ${auth} was accepted"
+	fi
+done
+# sec-mod looks up the method of the browser login once per virtual host,
+# so a second one is refused, and with OpenID Connect built in, so is OIDC
+second="saml[socket=${SAML_SOCKET}]"
+if ${SERV} --version 2>&1 | grep -q oidc_auth; then
+	second="${second} oidc[config=/dev/null,mode=browser]"
+fi
+for auth in ${second}; do
+	cp ${CONFIG} ${CONFIG}.bad
+	# the template does not end with a newline
+	printf '\nenable-auth = "%s"\n' "${auth}" >>${CONFIG}.bad
+	if ${SERV} -t -c ${CONFIG}.bad >${CONFIG}.out 2>&1 ||
+		! grep -q "more than one OpenID Connect or SAML method" ${CONFIG}.out; then
+		fail $PID "${auth} was accepted beside SAML: $(cat ${CONFIG}.out)"
+	fi
+done
+# A virtual host may not inherit SAML, whose assertion consumer URL leads back
+# to the default host, but may have a SAML method of its own
+cp ${CONFIG} ${CONFIG}.bad
+printf '\n[vhost:inherit.example.com]\nbanner = inherited\n' >>${CONFIG}.bad
+if ${SERV} -t -c ${CONFIG}.bad >${CONFIG}.out 2>&1 ||
+	! grep -q "SAML login cannot be inherited" ${CONFIG}.out; then
+	fail $PID "A virtual host inherited the SAML login: $(cat ${CONFIG}.out)"
+fi
+cp ${CONFIG} ${CONFIG}.bad
+printf '\n[vhost:own.example.com]\nauth = "saml[socket=%s]"\n' "${SAML_SOCKET}" >>${CONFIG}.bad
+if ! ${SERV} -t -c ${CONFIG}.bad >${CONFIG}.out 2>&1; then
+	fail $PID "A virtual host with a SAML method of its own was refused: $(cat ${CONFIG}.out)"
+fi
+rm -f ${CONFIG}.bad ${CONFIG}.out
+echo "OK"
+
+if ! test -f ${PIDFILE}; then
+	fail $PID "Could not find pid file ${PIDFILE}"
+fi
+
+# cleanup waits for every background job
+kill ${MOCKPID}
+wait ${MOCKPID} 2>/dev/null
+MOCKPID=
+
+cleanup
+
+exit 0

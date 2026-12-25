@@ -103,9 +103,9 @@ sequenceDiagram
 
     Note over w: auth state: PS_AUTH_INACTIVE
     c->>w: POST / (single-sign-on-v2)
-    w->>sm: SEC_OIDC_START
+    w->>sm: SEC_SSO_START
     Note right of sm: generates state, PKCE verifier and nonce
-    sm->>w: SEC_OIDC_START_REPLY
+    sm->>w: SEC_SSO_START_REPLY
     w->>c: sso-v2 form carrying the authorization request
 
     c->>b: open the authorization request
@@ -114,13 +114,13 @@ sequenceDiagram
     idp->>b: redirect with the code
     b->>w: GET the redirect URI
 
-    w->>sm: SEC_OIDC_FINISH
+    w->>sm: SEC_SSO_FINISH
     Note right of sm: takes the request, whatever the outcome
     sm->>idp: token request
     Note right of sm: blocking, bounded by a fixed timeout
     idp->>sm: tokens
     Note right of sm: validates the token and records the identity under a fresh token
-    sm->>w: SEC_OIDC_FINISH_REPLY
+    sm->>w: SEC_SSO_FINISH_REPLY
     w->>b: the token in a cookie, redirect to the final page
 
     b->>c: the cookie carries the token
@@ -145,11 +145,11 @@ Bearer token mode is supported by the Microsoft Intune VPN client.
 
 The authorization code flow is supported by clients which implement the
 Cisco AnyConnect "sso-v2" protocol, such as the AnyConnect / Secure Client
-family. The desktop clients use the external browser mode described below:
-they hand the login page to the system browser, so a session the user
-already has with the provider is reused. The mobile clients, on iOS and
-Android, render it in a window of their own, the user logs in each time,
-and the result comes back through a cookie.
+family. They use the external browser mode described below: they hand the
+login page to the system browser, so a session the user already has with
+the provider is reused. A mobile client which sends no key to encrypt the
+token to renders it in a window of its own instead, the user logs in each
+time, and the result comes back through a cookie.
 
 Such clients announce the `single-sign-on-v2` capability in their initial
 request, and with `mode=browser` ocserv serves them the browser login form.
@@ -167,19 +167,49 @@ token mode instead.
 ## External browser
 
 Clients which announce the `single-sign-on-external-browser` capability open
-a browser of their own rather than an embedded one, and listen for the
-result on a local port. This is how the openconnect command line client
-performs a browser login, and it also lets the user reuse a session they
-already have with the provider, which an embedded browser cannot see.
+a browser of their own rather than an embedded one. This is how the
+openconnect command line client performs a browser login, and it also lets
+the user reuse a session they already have with the provider, which an
+embedded browser cannot see.
 
 The desktop Cisco clients use this mode as well, which is why they open the
-system browser. The mobile ones, on iOS and Android, announce the capability
-too but do not listen for the token, so ocserv keeps them on the embedded
-browser.
+system browser, and listen for the result on a local port. The mobile ones,
+on iOS and Android, use it when they send a key, whether or not they
+announce the capability (the iOS client does not), and take the result
+through a URL scheme of their own; without a key they stay on the embedded
+browser, which takes the token from a cookie. Both have been tried this way,
+Cisco Secure Client 5.1.16 on iOS and 5.1.19 on Android. When the login
+completes the browser is sent on to the final page, the one the client is
+told to watch for, with the encrypted token in a cookie; a `Refresh` header
+on the page then, a second later, sends the browser where the client takes
+the token, and the page keeps a link there for a browser which does not
+follow: `anyconnectsso://` on iOS and iPadOS, `anyconnect://` on Android,
+and the local listener otherwise, which sends the browser back to it. Which
+one is chosen from the platform the client gave when the login started, as
+the browser does not say; no script runs, so the page may be the operator's
+own (`sso-final-page`). The token is handed over once. The second is the
+time a desktop client may still need to start listening, which it does only
+once the browser is at the provider.
+
+
+The Cisco clients then return the token not as the form's `sso-token` field
+but in the URL of a GET of the address they started from,
+`?sso-token=<token>`, which is accepted as well; with camouflage, after the
+secret, as `?<secret>?sso-token=<token>`. A POST is answered with the form,
+whatever its URL carries.
 
 The token is encrypted to the key the client sends in
 `X-AnyConnect-STRAP-DH-Pubkey`, using `gnutls_privkey_derive_secret()`, which
 is why OIDC support needs GnuTLS 3.8.2 or later.
+
+## Signing out
+
+The browser login form also names a sign-out, `/+CSCOE+/saml/sp/logout`,
+which the Cisco clients open in a browser when the user disconnects; it
+ends on a page saying the user is signed out. The VPN session has ended by
+then. With OpenID Connect the user is not signed out at the provider, so the
+next login may complete without a prompt; with SAML the provider's session
+can end too (README-saml.md).
 
 ## Deploying OIDC authentication
 

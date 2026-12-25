@@ -25,6 +25,11 @@ char *unescape_html(void *pool, const char *html, unsigned int len,
 		    unsigned int *out_len);
 char *unescape_url(void *pool, const char *url, unsigned int len,
 		   unsigned int *out_len);
+/* what escape_url() leaves unescaped */
+#define URL_UNRESERVED_CHARS                                             \
+	"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789" \
+	"-_.~"
+
 char *escape_url(void *pool, const char *url, unsigned int len,
 		 unsigned int *out_len);
 

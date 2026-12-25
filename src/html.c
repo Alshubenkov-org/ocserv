@@ -23,7 +23,6 @@
 #include <string.h>
 #include <unistd.h>
 #include "common/common.h"
-#include <ctype.h>
 #include <wchar.h>
 
 #include "html.h"
@@ -170,8 +169,8 @@ char *escape_url(void *pool, const char *url, unsigned int len,
 		return NULL;
 
 	for (i = pos = 0; i < len;) {
-		if (isalnum(url[i]) || url[i] == '-' || url[i] == '_' ||
-		    url[i] == '.' || url[i] == '~') {
+		if (url[i] != 0 &&
+		    strchr(URL_UNRESERVED_CHARS, url[i]) != NULL) {
 			msg[pos++] = url[i++];
 		} else if (url[i] == ' ') {
 			msg[pos++] = '+';

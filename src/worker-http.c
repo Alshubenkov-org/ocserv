@@ -37,6 +37,7 @@
 
 #include "vpn.h"
 #include "worker.h"
+#include "html.h"
 
 #define CS_AES128_GCM "OC-DTLS1_2-AES128-GCM"
 #define CS_AES256_GCM "OC-DTLS1_2-AES256-GCM"
@@ -83,9 +84,19 @@ static const struct known_urls_st known_urls[] = {
 #ifdef SUPPORT_OIDC_AUTH
 	LL_IF("/sso/callback", get_oidc_callback_handler, NULL,
 	      oidc_browser_login_enabled),
-	LL_IF("/+CSCOE+/saml_ac_login.html", get_oidc_final_handler, NULL,
-	      oidc_browser_login_enabled),
-#endif
+#endif /* SUPPORT_OIDC_AUTH */
+#ifdef SUPPORT_SAML_AUTH
+	LL_IF("/+CSCOE+/saml/sp/acs", NULL, post_saml_acs_handler,
+	      saml_login_enabled),
+#endif /* SUPPORT_SAML_AUTH */
+#ifdef SUPPORT_SSO_BROWSER
+	LL_IF("/+CSCOE+/saml_ac_login.html", get_sso_final_handler, NULL,
+	      sso_browser_login_enabled),
+	LL_IF("/+CSCOE+/saml/sp/logout", get_sso_logout_handler,
+	      post_sso_logout_handler, sso_browser_login_enabled),
+	LL_IF("/+CSCOE+/saml_ac_logout.html", get_sso_logout_final_handler,
+	      NULL, sso_browser_login_enabled),
+#endif /* SUPPORT_SSO_BROWSER */
 #endif
 	LL("/svc", get_svc_handler, post_svc_handler),
 	{ NULL, 0, 0, NULL, NULL }
@@ -288,6 +299,23 @@ static bool header_is_sensitive(str_st *header)
 			return true;
 	}
 	return false;
+}
+
+/*
+ * Copy the value of a cookie of the browser login, of len bytes at p, into
+ * out when it fits and holds only characters of the alphabet; out is left
+ * empty otherwise.
+ */
+static void sso_cookie_value(const char *p, size_t len, const char *alphabet,
+			     char *out, size_t out_size)
+{
+	while (len > 0 && isspace((unsigned char)p[len - 1]))
+		len--;
+	if (len == 0 || len >= out_size || strspn(p, alphabet) < len)
+		return;
+
+	memcpy(out, p, len);
+	out[len] = 0;
 }
 
 static void header_value_check(struct worker_st *ws, struct http_req_st *req)
@@ -678,12 +706,20 @@ ciphersuite12_finish:
 
 	case HEADER_CSTP_BASE_MTU: {
 		unsigned long v = strtoul((char *)value, NULL, 10);
-		req->link_mtu = (v <= MAX_MSG_SIZE) ? (unsigned int)v : 0;
+
+		if (v <= MAX_TLS_RECORD_SIZE)
+			req->link_mtu = v;
+		else
+			req->link_mtu = 0;
 		break;
 	}
 	case HEADER_CSTP_MTU: {
 		unsigned long v = strtoul((char *)value, NULL, 10);
-		req->tunnel_mtu = (v <= MAX_MSG_SIZE) ? (unsigned int)v : 0;
+
+		if (v <= MAX_TLS_RECORD_SIZE)
+			req->tunnel_mtu = v;
+		else
+			req->tunnel_mtu = 0;
 		break;
 	}
 	case HEADER_CSTP_ATYPE:
@@ -771,6 +807,20 @@ ciphersuite12_finish:
 					oclog(ws, LOG_SENSITIVE,
 					      "received sid: %.*s", tmplen, p);
 				}
+			} else if (strncmp(p, "acSsoHandoff=", 13) == 0) {
+				/*
+				 * Echoed into the final page, so only what
+				 * escape_url() produces is accepted.
+				 */
+				sso_cookie_value(p + 13, tmplen - 13,
+						 URL_UNRESERVED_CHARS "%+",
+						 req->sso_handoff,
+						 sizeof(req->sso_handoff));
+			} else if (strncmp(p, "acSsoLogout=", 12) == 0) {
+				sso_cookie_value(p + 12, tmplen - 12,
+						 SSO_LOGOUT_HINT_CHARS,
+						 req->sso_logout,
+						 sizeof(req->sso_logout));
 			}
 
 			str = NULL;
@@ -1024,6 +1074,9 @@ void http_req_reset(worker_st *ws)
 	ws->req.header_bytes = 0;
 	ws->req.spnego_set = 0;
 	ws->req.url[0] = 0;
+	/* cookies, which the next request on the connection may not carry */
+	ws->req.sso_handoff[0] = 0;
+	ws->req.sso_logout[0] = 0;
 
 	ws->req.header_state = HTTP_HEADER_INIT;
 	str_reset(&ws->req.header);

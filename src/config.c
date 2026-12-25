@@ -39,6 +39,7 @@
 #include "auth/plain.h"
 #include "auth/gssapi.h"
 #include "auth/openidconnect.h"
+#include "auth/saml.h"
 #include "auth/common.h"
 #include "sec-mod-sup-config.h"
 #include "sec-mod-acct.h"
@@ -233,30 +234,34 @@ static auth_types_st avail_auth_types[] = {
 	{ NAME("oidc"), &oidc_auth_funcs, AUTH_TYPE_OIDC,
 	  oidc_get_brackets_string },
 #endif
+#ifdef SUPPORT_SAML_AUTH
+	{ NAME("saml"), &saml_auth_funcs, AUTH_TYPE_SAML,
+	  saml_get_brackets_string },
+#endif /* SUPPORT_SAML_AUTH */
 };
 
 /*
- * Only one OpenID Connect method may be configured on a virtual host.
- * The worker falls back from one method to the next, but sec-mod looks up
- * the method which handles the browser login once, so with two of them the
- * two processes could act on different configurations.
+ * Only one OpenID Connect or SAML method may be configured on a virtual
+ * host. The worker falls back from one method to the next, but sec-mod looks
+ * up the method which handles the browser login once, so with two of them
+ * the two processes could act on different configurations.
  */
-static void check_for_duplicate_oidc_auth(struct static_cfg_st *config,
-					  const char *vhostname,
-					  unsigned int type)
+static void check_for_duplicate_sso_auth(struct static_cfg_st *config,
+					 const char *vhostname,
+					 unsigned int type)
 {
 	unsigned int i;
 
-	if ((type & AUTH_TYPE_OIDC) == 0)
+	if ((type & SSO_AUTH_TYPES) == 0)
 		return;
 
 	for (i = 0; i < MAX_AUTH_METHODS; i++) {
 		if (config->auth[i].enabled == 0)
 			break;
-		if (config->auth[i].type & AUTH_TYPE_OIDC) {
+		if (config->auth[i].type & SSO_AUTH_TYPES) {
 			fprintf(stderr,
 				ERRSTR
-				"%s: you cannot configure more than one OpenID Connect method\n",
+				"%s: you cannot configure more than one OpenID Connect or SAML method\n",
 				vhostname);
 			exit(EXIT_FAILURE);
 		}
@@ -402,7 +407,7 @@ static void figure_auth_funcs(void *pool, const char *vhostname,
 					check_for_duplicate_password_auth(
 						config, vhostname,
 						avail_auth_types[i].type);
-					check_for_duplicate_oidc_auth(
+					check_for_duplicate_sso_auth(
 						config, vhostname,
 						avail_auth_types[i].type);
 					config->auth[x].amod =
@@ -1571,6 +1576,10 @@ static int cfg_ini_handler(void *_ctx, const char *section, const char *name,
 		READ_STRING(config->banner);
 	} else if (strcmp(name, "pre-login-banner") == 0) {
 		READ_STRING(config->pre_login_banner);
+	} else if (strcmp(name, "sso-final-page") == 0) {
+		READ_STRING(config->sso_final_page);
+	} else if (strcmp(name, "sso-logout-page") == 0) {
+		READ_STRING(config->sso_logout_page);
 	} else if (strcmp(name, "dtls-legacy") == 0) {
 		READ_TF_VC(dtls_legacy);
 	} else if (strcmp(name, "cisco-client-compat") == 0) {
@@ -2410,11 +2419,10 @@ static void vhost_inherit_static_config(vhost_cfg_st *vhost,
 		       sizeof(vhost->static_config.auth));
 
 		/*
-		 * The redirect_uri of the browser login leads back to the
-		 * host it is configured for, while sec-mod keeps the pending
-		 * logins of each virtual host apart. A virtual host which
-		 * inherits it would send the browser to the default one,
-		 * where its login is unknown, so it needs its own.
+		 * The OIDC redirect_uri and the SAML assertion consumer URL
+		 * lead back to the host they are configured for, and sec-mod
+		 * keeps each virtual host's logins apart, so an inherited
+		 * browser login would never complete.
 		 */
 		for (i = 0; i < vhost->static_config.auth_methods; i++) {
 			const auth_struct_st *auth =
@@ -2430,12 +2438,66 @@ static void vhost_inherit_static_config(vhost_cfg_st *vhost,
 					PREFIX_VHOST(vhost));
 				exit(EXIT_FAILURE);
 			}
+
+			if (auth->type & AUTH_TYPE_SAML) {
+				fprintf(stderr,
+					ERRSTR
+					"%sthe SAML login cannot be inherited from the default virtual host; set 'auth' with an ocserv-samld of its own\n",
+					PREFIX_VHOST(vhost));
+				exit(EXIT_FAILURE);
+			}
 		}
 
 		/* accounting goes with the authentication methods */
 		vhost->static_config.acct = defvhost->static_config.acct;
 	}
 }
+
+#if !defined(OCSERV_WORKER_PROCESS)
+/*
+ * sso-final-page and sso-logout-page are fatal only at startup. The worker
+ * reads the page on each request and falls back to the built-in one, so a
+ * file which goes away later must stop neither a worker from starting nor a
+ * reload ('silent').
+ */
+static void check_sso_page(vhost_cfg_st *vhost, const char *option,
+			   const char *file, unsigned int silent)
+{
+	char path[_POSIX_PATH_MAX];
+	struct stat st;
+
+	if (file == NULL)
+		return;
+
+	/* read by the worker, from within the chroot if there is one */
+	if (vhost->static_config.chroot_dir != NULL)
+		snprintf(path, sizeof(path), "%s/%s",
+			 vhost->static_config.chroot_dir, file);
+	else
+		snprintf(path, sizeof(path), "%s", file);
+	if (stat(path, &st) == 0 && S_ISREG(st.st_mode) &&
+	    st.st_size <= SSO_PAGE_MAX)
+		return;
+
+	if (silent) {
+		fprintf(stderr,
+			WARNSTR
+			"%s%s '%s' is not a regular file of at most %d bytes; the built-in page is served\n",
+			PREFIX_VHOST(vhost), option, path, SSO_PAGE_MAX);
+		return;
+	}
+
+	fprintf(stderr,
+		ERRSTR "%s%s '%s' is not a regular file of at most %d bytes\n",
+		PREFIX_VHOST(vhost), option, path, SSO_PAGE_MAX);
+	exit(EXIT_FAILURE);
+}
+#else
+static void check_sso_page(vhost_cfg_st *vhost, const char *option,
+			   const char *file, unsigned int silent)
+{
+}
+#endif /* !OCSERV_WORKER_PROCESS */
 
 /* sanity checks on config */
 static void check_cfg(vhost_cfg_st *vhost, vhost_cfg_st *defvhost,
@@ -2605,6 +2667,10 @@ static void check_cfg(vhost_cfg_st *vhost, vhost_cfg_st *defvhost,
 			exit(EXIT_FAILURE);
 		}
 	}
+
+	check_sso_page(vhost, "sso-final-page", config->sso_final_page, silent);
+	check_sso_page(vhost, "sso-logout-page", config->sso_logout_page,
+		       silent);
 
 	if (config->priorities == NULL) {
 		char *tmp = "";
@@ -3024,7 +3090,10 @@ static void print_version(void)
 #endif
 #ifdef SUPPORT_OIDC_AUTH
 	append("oidc_auth");
-#endif
+#endif /* SUPPORT_OIDC_AUTH */
+#ifdef SUPPORT_SAML_AUTH
+	append("saml_auth");
+#endif /* SUPPORT_SAML_AUTH */
 	fprintf(stderr, "\n");
 
 	p = gnutls_check_version(NULL);
@@ -3228,6 +3297,18 @@ const struct auth_mod_st radius_auth_funcs = { .type = AUTH_TYPE_RADIUS |
 
 const struct auth_mod_st oidc_auth_funcs = { .type = AUTH_TYPE_OIDC,
 					     .allows_retries = 1,
+					     .vhost_init = NULL,
+					     .vhost_deinit = NULL,
+					     .auth_init = NULL,
+					     .auth_deinit = NULL,
+					     .auth_msg = NULL,
+					     .auth_pass = NULL,
+					     .auth_user = NULL,
+					     .auth_group = NULL,
+					     .group_list = NULL };
+
+const struct auth_mod_st saml_auth_funcs = { .type = AUTH_TYPE_SAML,
+					     .allows_retries = 0,
 					     .vhost_init = NULL,
 					     .vhost_deinit = NULL,
 					     .auth_init = NULL,

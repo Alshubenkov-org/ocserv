@@ -96,7 +96,8 @@ int get_config_handler(worker_st *ws, unsigned int http_ver)
 	int ret;
 	struct stat st;
 
-	oclog(ws, LOG_HTTP_DEBUG, "requested config: %s", ws->req.url);
+	oclog(ws, LOG_HTTP_DEBUG, "requested config: %.*s",
+	      url_log_len(ws->req.url), ws->req.url);
 
 	cookie_authenticate_or_exit(ws);
 
@@ -137,7 +138,8 @@ int get_config_handler(worker_st *ws, unsigned int http_ver)
 
 int get_string_handler(worker_st *ws, unsigned int http_ver)
 {
-	oclog(ws, LOG_HTTP_DEBUG, "requested fixed string: %s", ws->req.url);
+	oclog(ws, LOG_HTTP_DEBUG, "requested fixed string: %.*s",
+	      url_log_len(ws->req.url), ws->req.url);
 	if (!strcmp(ws->req.url, "/1/binaries/update.txt")) {
 		return send_data(ws, http_ver, "text/xml", VPN_VERSION,
 				 sizeof(VPN_VERSION) - 1);
@@ -153,7 +155,8 @@ int get_string_handler(worker_st *ws, unsigned int http_ver)
 
 int get_dl_handler(worker_st *ws, unsigned int http_ver)
 {
-	oclog(ws, LOG_HTTP_DEBUG, "requested downloader: %s", ws->req.url);
+	oclog(ws, LOG_HTTP_DEBUG, "requested downloader: %.*s",
+	      url_log_len(ws->req.url), ws->req.url);
 	return send_data(ws, http_ver, "application/x-shellscript", SH_SCRIPT,
 			 sizeof(SH_SCRIPT) - 1);
 }

@@ -28,6 +28,16 @@
 - The client profile (user-profile) is advertised by its file name rather
   than by its path on the server. Clients store the profile under the name
   advertised, so the name they show changes.
+- Added the 'saml' authentication method, SAML 2.0 single sign-on through
+  the browser login. A separate daemon, ocserv-samld, builds the requests
+  and verifies the assertions (doc/README-saml.md).
+- The browser login of OpenID Connect and SAML works with Cisco Secure
+  Client's system browser, including on iOS and Android.
+- The browser login names a sign-out page, which Cisco Secure Client opens
+  on disconnect; with SAML it can also end the session at the identity
+  provider.
+- Added the sso-final-page and sso-logout-page options, to serve custom
+  pages at the end of a browser login and of its sign-out.
 
 
 * Version 1.6.1 (released 2026-12-05)
