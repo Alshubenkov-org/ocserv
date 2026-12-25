@@ -521,6 +521,35 @@ device still has `NOARP`, every echo request is answered, and the client
 receives no data packet other than IPv4 or IPv6.
 **Links:** REQ-MAIN-NET-004, REQ-MAIN-NET-006
 
+### REQ-MAIN-NET-009 — Non-handshake DTLS records do not delay a subsequent ClientHello under `UDP_FD_RESEND_TIME`
+
+**Requirement:** In `forward_udp_to_owner()`, main MUST record the last
+forwarded DTLS `ClientHello` timestamp (`proc->udp_hello_receive_time`)
+separately from the last forwarded non-handshake DTLS record timestamp
+(`proc->udp_record_receive_time`). Main MUST enforce `UDP_FD_RESEND_TIME`
+against `udp_hello_receive_time` for an incoming `ClientHello`, and against the
+newer of `udp_hello_receive_time` and `udp_record_receive_time` for an incoming
+non-handshake DTLS record (`record_received != 0`), so that a non-handshake
+DTLS record matched by IP cannot delay a subsequent `ClientHello`, while a
+`ClientHello` still rate-limits duplicate `ClientHello`s and non-handshake
+records during handshake setup.
+**Strength:** MUST
+**Status:** DERIVED
+**Source:** src/main.h `proc_st.udp_record_receive_time`,
+`proc_st.udp_hello_receive_time`, src/main.c `forward_udp_to_owner()`
+(`UDP_FD_RESEND_TIME`)
+**Acceptance:** `tests/test-dtls-stale-packet` — positive
+(`oc-client.py dtls-hello-rate --mode record-then-hello`: a non-handshake DTLS
+record forwarded from the client IP produces `"received UDP fd message but its
+session has invalid data!"` in the server log, and a DTLS `ClientHello` sent
+within `UDP_FD_RESEND_TIME` exits 0 with a valid `ServerHello`, failing on
+pre-fix code) and negative (`oc-client.py dtls-hello-rate --mode
+duplicate-hello`: an initial `ClientHello` receives `ServerHello`, an immediate
+second `ClientHello` within `UDP_FD_RESEND_TIME` is suppressed with `"received
+UDP connection too soon from"` in the server log, and a third `ClientHello`
+after `UDP_FD_RESEND_TIME` receives `ServerHello`, exiting 1) ; CI (tun-tests)
+**Links:** REQ-WORKER-NET-007
+
 ---
 
 ## SEC — ban list
@@ -796,10 +825,12 @@ partial reload.
   requirements (e.g. SO_REUSEADDR, IPV6_V6ONLY) are found to matter for
   correctness rather than just performance.]`
 - **UDP session forwarding** (`forward_udp_to_owner`,
-  `CMD_UDP_FD`/`udp_fd_msg`): not covered here. `[UNDOCUMENTED: candidate
-  REQ-MAIN-NET-* + REQ-IPC-* covering how main demultiplexes UDP packets to
-  the owning worker by source address, and what happens on a DTLS
-  client-hello from an address with no matching worker.]`
+  `CMD_UDP_FD`/`udp_fd_msg`): separate `ClientHello` and non-handshake record
+  rate-limit tracking under `UDP_FD_RESEND_TIME` is covered by
+  REQ-MAIN-NET-009; remaining demultiplexing behavior is not covered here.
+  `[UNDOCUMENTED: candidate REQ-MAIN-NET-* + REQ-IPC-* covering how main
+  demultiplexes UDP packets to the owning worker by source address, and what
+  happens on a DTLS client-hello from an address with no matching worker.]`
 - **occtl control socket** (`main-ctl-unix.c`): covered in
   `internal/occtl.md` (REQ-OCCTL-*), which specifies both the occtl client
   and main's ctl-socket handler; the main <-> sec-mod termination messages

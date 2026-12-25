@@ -322,7 +322,7 @@ endif
 if get_option('tun-tests')
   foreach s : ['no-route-default', 'no-route-group', 'test-route-default',
                'test-fw-env-routes', 'test-legacy-dtls-ciphers',
-               'test-cstp-tcp-keepalive']
+               'test-cstp-tcp-keepalive', 'test-dtls-stale-packet']
     test(s, find_program(s),
       env:     test_env,
       timeout: 180,

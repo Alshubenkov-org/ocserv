@@ -1,0 +1,71 @@
+#!/bin/bash
+#
+# Copyright (C) 2026 Pavel Lavrukhin
+#
+# This file is part of ocserv.
+#
+# ocserv is free software; you can redistribute it and/or modify it
+# under the terms of the GNU General Public License as published by the
+# Free Software Foundation; either version 2 of the License, or (at
+# your option) any later version.
+#
+# ocserv is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+# REQ-MAIN-NET-009: non-handshake DTLS records forwarded by IP must not delay
+# a subsequent DTLS ClientHello, while duplicate ClientHellos within
+# UDP_FD_RESEND_TIME remain rate-limited.
+
+SERV="${SERV:-../src/ocserv}"
+srcdir=${srcdir:-.}
+OCCTL_SOCKET=./occtl-dtls-stale-$$.socket
+
+. `dirname $0`/common.sh
+. `dirname $0`/random-vpnnet.sh
+
+require_oc_client
+
+eval "${GETPORT}"
+
+echo "Testing DTLS ClientHello vs non-handshake record rate limiting..."
+
+function finish {
+	set +e
+	echo " * Cleaning up..."
+	cleanup
+	rm -f ${SERVER_LOG} ${OC_OUT} ${OC_LOG}
+}
+trap finish EXIT
+
+SERVER_LOG=$(mktemp)
+
+update_config dtls-stale-packet.config
+VERBOSE=1 launch_simple_server -d 3 -f -c ${CONFIG} >${SERVER_LOG} 2>&1
+PID=$!
+wait_server $PID
+
+echo " * Positive: non-handshake DTLS record does not delay subsequent ClientHello"
+oc_run dtls-hello-rate --mode record-then-hello --user test --password test ||
+	oc_fail "ClientHello was delayed or failed after non-handshake record"
+oc_expect "ClientHello answered after non-handshake record" \
+	"record-then-hello expected ServerHello answer"
+grep -q "received UDP fd message but its session has invalid data!" ${SERVER_LOG} ||
+	oc_fail "server log did not confirm forwarding of the non-handshake DTLS record"
+
+echo " * Negative: duplicate ClientHello within UDP_FD_RESEND_TIME is rate-limited"
+oc_run dtls-hello-rate --mode duplicate-hello --user test --password test
+rc=$?
+if test "$rc" -ne 1; then
+	oc_fail "duplicate-hello expected exit code 1 (rate-limited), got $rc"
+fi
+oc_expect "duplicate ClientHello rate-limited" \
+	"duplicate-hello expected rate-limit report"
+grep -q "received UDP connection too soon from" ${SERVER_LOG} ||
+	oc_fail "server log did not record UDP rate limiting for duplicate ClientHello"
+
+exit 0

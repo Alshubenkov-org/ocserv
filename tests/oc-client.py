@@ -707,6 +707,160 @@ def cmd_cstp_malformed(server, args):
     return REFUSED
 
 
+@command("dtls-hello-rate",
+         arg("--group", help="group to propose, sent as given even if the "
+             "form does not offer it"),
+         arg("--user", required=True),
+         arg("--password", required=True),
+         arg("--mode", choices=["record-then-hello", "duplicate-hello"],
+             default="record-then-hello",
+             help="record-then-hello sends a non-handshake DTLS record "
+             "before one ClientHello; duplicate-hello sends two "
+             "ClientHellos back to back"))
+def cmd_dtls_hello_rate(server, args):
+    """Probe DTLS ClientHello rate limiting over DTLS 1.2 PSK.
+
+    Opens a CSTP session with PSK-NEGOTIATE (DTLS 1.2 PSK) negotiated.
+    In record-then-hello mode, sends a non-handshake DTLS record followed
+    immediately by one DTLS 1.2 ClientHello carrying X-DTLS-App-ID in the
+    TLS_EXT_APP_ID extension; exits 0 if the server answers with a DTLS
+    handshake record and 1 if the server throttles the ClientHello. In
+    duplicate-hello mode, requires the first ClientHello to be answered
+    (exiting 2 otherwise) and immediately sends a second ClientHello;
+    exits 0 if the second ClientHello is answered and 1 if it is
+    rate-limited."""
+    result = cmd_login(server, args)
+    if result != OK:
+        raise ProtocolError("pre-step login returned %d, expected %d"
+                            % (result, OK))
+    headers = [("X-DTLS-CipherSuite", "PSK-NEGOTIATE")]
+    tun = Tunnel(server, server.cookies["webvpn"], headers)
+    try:
+        family = tun.tls.family
+        local_ip = tun.tls.getsockname()[0]
+        peer_ip = tun.tls.getpeername()[0]
+        app_id = None
+        for line in tun.headers:
+            name, _, value = line.partition(":")
+            if name.strip().lower() == "x-dtls-app-id":
+                try:
+                    app_id = bytes.fromhex(value.strip())
+                except ValueError:
+                    raise ProtocolError("invalid hex X-DTLS-App-ID: %r"
+                                        % value.strip())
+                break
+        if app_id is None or len(app_id) != 32:
+            raise ProtocolError("missing 32-byte X-DTLS-App-ID in CONNECT")
+
+        def build_hello():
+            # DTLS 1.2 ClientHello with PSK ciphersuites and TLS_EXT_APP_ID
+            # (48018) so ocserv matches the owning worker across modern GnuTLS
+            # builds where DTLS 0.9 / SHA1 ciphersuites are disabled.
+            rnd = os.urandom(31) + b"\x01"
+            ciphers = (
+                b"\x00\xa8"  # TLS_PSK_WITH_AES_128_GCM_SHA256
+                b"\x00\xa9"  # TLS_PSK_WITH_AES_256_GCM_SHA384
+                b"\xcc\xab"  # TLS_PSK_WITH_CHACHA20_POLY1305_SHA256
+                b"\x00\xae"  # TLS_PSK_WITH_AES_128_CBC_SHA256
+                b"\x00\xaf"  # TLS_PSK_WITH_AES_256_CBC_SHA384
+            )
+            ext_data = struct.pack("!B", len(app_id)) + app_id
+            ext = struct.pack("!HH", 48018, len(ext_data)) + ext_data
+            exts = struct.pack("!H", len(ext)) + ext
+            body = (b"\xfe\xfd" + rnd + b"\x00" + b"\x00"
+                    + struct.pack("!H", len(ciphers)) + ciphers
+                    + b"\x01\x00" + exts)
+            blen = len(body)
+            hsk = (b"\x01" + struct.pack("!I", blen)[1:] + b"\x00\x00"
+                   + b"\x00\x00\x00" + struct.pack("!I", blen)[1:] + body)
+            return (b"\x16\xfe\xff\x00\x00\x00\x00\x00\x00\x00\x00"
+                    + struct.pack("!H", len(hsk)) + hsk)
+
+        def require_server_hello(packet, label):
+            if len(packet) < 63 or packet[0] != 22:
+                raise ProtocolError("%s: expected DTLS ServerHello (>=63 B), "
+                                    "got %d bytes" % (label, len(packet)))
+            frag_len = struct.unpack("!H", packet[11:13])[0]
+            if frag_len < 50 or (13 + frag_len) > len(packet):
+                raise ProtocolError("%s: invalid DTLS record fragment length "
+                                    "%d for %d-byte packet"
+                                    % (label, frag_len, len(packet)))
+            if packet[13] != 2:
+                raise ProtocolError("%s: expected ServerHello (2), got "
+                                    "handshake type %d" % (label, packet[13]))
+            msg_len = struct.unpack("!I", b"\x00" + packet[14:17])[0]
+            frag_off = struct.unpack("!I", b"\x00" + packet[19:22])[0]
+            frag_data = struct.unpack("!I", b"\x00" + packet[22:25])[0]
+            if (frag_off != 0 or frag_data != msg_len or msg_len < 38
+                    or (12 + msg_len) > frag_len):
+                raise ProtocolError("%s: malformed DTLS ServerHello lengths "
+                                    "(msg=%d off=%d frag=%d rec=%d)"
+                                    % (label, msg_len, frag_off, frag_data,
+                                       frag_len))
+            sid_len = packet[59]
+            if sid_len > 32 or (38 + sid_len) > msg_len:
+                raise ProtocolError("%s: invalid ServerHello session_id "
+                                    "length %d in %d-byte body"
+                                    % (label, sid_len, msg_len))
+
+        def probe_udp(packet, wait_sec):
+            sock = socket.socket(family, socket.SOCK_DGRAM)
+            try:
+                sock.bind((local_ip, 0))
+                sock.settimeout(wait_sec)
+                sock.connect((peer_ip, server.conn.port))
+                sent = sock.send(packet)
+                if sent != len(packet):
+                    raise ProtocolError("short UDP send (%d of %d bytes)"
+                                        % (sent, len(packet)))
+                if wait_sec <= 0:
+                    return None
+                try:
+                    return sock.recv(4096)
+                except socket.timeout:
+                    return None
+            finally:
+                sock.close()
+
+        if args.mode == "record-then-hello":
+            stale = (b"\x17\xfe\xfd\x00\x01\x00\x00\x00\x00\x00\x01\x00\x10"
+                     + (b"\xaa" * 16))
+            probe_udp(stale, 0)
+            time.sleep(0.2)
+
+            reply = probe_udp(build_hello(), 1.5)
+            if reply is None:
+                server.report("ClientHello throttled after non-handshake "
+                              "record")
+                return REFUSED
+            require_server_hello(reply, "ClientHello")
+            server.report("ClientHello answered after non-handshake record")
+            return OK
+
+        first = probe_udp(build_hello(), 1.5)
+        if first is None:
+            raise ProtocolError("initial ClientHello timed out without "
+                                "a DTLS ServerHello")
+        require_server_hello(first, "initial ClientHello")
+        second = probe_udp(build_hello(), 0.5)
+        if second is not None:
+            require_server_hello(second, "duplicate ClientHello")
+            server.report("duplicate ClientHello answered")
+            return OK
+        # Confirm UDP DTLS setup recovers right after UDP_FD_RESEND_TIME (3 s)
+        # so an unrelated UDP transport failure cannot pass as rate-limiting.
+        time.sleep(3.7)
+        third = probe_udp(build_hello(), 1.5)
+        if third is None:
+            raise ProtocolError("post-window ClientHello timed out; cannot "
+                                "confirm UDP_FD_RESEND_TIME rate-limiting")
+        require_server_hello(third, "post-window ClientHello")
+        server.report("duplicate ClientHello rate-limited")
+        return REFUSED
+    finally:
+        tun.tls.close()
+
+
 def login_result(server, reply):
     """The exit code for the reply that ends a login."""
     if reply.status == 401:
