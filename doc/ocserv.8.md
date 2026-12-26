@@ -191,6 +191,13 @@ Options not specified within a virtual host, or within a per-user/group file,
 fall back to the global configuration value, or to the built-in default if
 not set globally.
 
+### Public homepage in camouflage mode
+
+With `camouflage = true` and the realm unset, `camouflage-index-file` serves
+an HTML file at `/` and `/index.html`. Use an absolute path to the page. The
+server reads the file during configuration loading. GET returns the file and
+HEAD returns its headers. A configured `camouflage_realm` takes precedence.
+
 ## VIRTUAL HOSTS
 Ocserv supports virtual hosts, allowing a single instance to serve multiple
 domains with different configurations. This feature operates similarly to
@@ -417,6 +424,31 @@ An example drop-in file, _/etc/ocserv/ocserv.conf.d/80-www.example.com.conf_,
 that adds a virtual host, follows.
 
 @DROPINFILE@
+
+## PER-USER TRAFFIC ACCOUNTING
+
+Set **stats-database** to an absolute SQLite database path to record tunneled
+worker counters. On FreeBSD, create /var/db/ocserv owned by root with mode
+0700 and use /var/db/ocserv/stats.sqlite. The file is created with mode 0600.
+Set **stats-report-time** to 30 for live updates. Either **stats-database**
+or **stats-admin-file** enables accounting. With only the administrator file
+configured, the database defaults to /var/db/ocserv/stats.sqlite.
+
+Set **stats-page-enabled** to **false** to return HTTP 404 for GET and HEAD
+on /stats.html, including requests with valid credentials. Configured traffic
+accounting continues. To reopen the page, set the option to **true** and
+restart ocserv. This requires **stats-admin-file** and a successful dashboard
+login. The same credentials and accumulated history are available after the
+restart. Omitting the switch enables the page when **stats-admin-file** is set.
+The switch and both file paths are global and take effect on restart.
+The FreeBSD package provides
+`ocserv-stats-passwd /usr/local/etc/ocserv/stats.admin USER` to create or
+rotate the dashboard login. The administrator can view all virtual hosts.
+
+The page includes active connections and their latest reported counters.
+Period totals already include reported active traffic. Each increase is
+assigned to the UTC day of its report. History starts when accounting is
+enabled. Uncheckpointed traffic can be lost when the service crashes.
 
 ## IMPLEMENTATION NOTES
 Note that while this server utilizes privilege separation and all

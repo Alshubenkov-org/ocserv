@@ -292,6 +292,7 @@ static int set_ws_from_env(worker_st *ws)
 	if (ws->secmod_socket_base == NULL)
 		goto cleanup;
 	ws->secmod_count = msg->secmod_count;
+	ws->stats_page_mode = msg->stats_page_mode;
 
 	ws->cmd_fd = msg->cmd_fd;
 	ws->conn_fd = msg->conn_fd;

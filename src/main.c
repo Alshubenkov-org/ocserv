@@ -50,6 +50,7 @@
 #ifdef HAVE_LIBSYSTEMD
 #include <systemd/sd-daemon.h>
 #endif
+#include "sec-mod-traffic.h"
 #include "main.h"
 #include "main-ctl.h"
 #include "main-ban.h"
@@ -220,6 +221,21 @@ static int listen_socket(struct static_cfg_st *sconfig, struct netns_fds *netns,
 			    ptr->ai_protocol);
 }
 
+/* FreeBSD requires SO_REUSEPORT on both UDP sockets sharing the
+ * listener address. TCP keeps its normal address-reuse semantics. */
+static void set_addr_reuse(int fd, int type)
+{
+	int opt = SO_REUSEADDR;
+	int enable = 1;
+
+#ifdef __FreeBSD__
+	if (type == SOCK_DGRAM)
+		opt = SO_REUSEPORT;
+#endif /* __FreeBSD__ */
+	if (setsockopt(fd, SOL_SOCKET, opt, &enable, sizeof(enable)) < 0)
+		perror("setsockopt(socket reuse)");
+}
+
 static int _listen_ports(void *pool, struct static_cfg_st *sconfig,
 			 ReloadableConfig *rconfig, struct addrinfo *res,
 			 struct listen_list_st *list, struct netns_fds *netns)
@@ -264,10 +280,7 @@ static int _listen_ports(void *pool, struct static_cfg_st *sconfig,
 #endif
 
 		y = 1;
-		if (setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const void *)&y,
-			       sizeof(y)) < 0) {
-			perror("setsockopt(SO_REUSEADDR) failed");
-		}
+		set_addr_reuse(s, ptr->ai_socktype);
 
 		if (ptr->ai_socktype == SOCK_DGRAM) {
 			set_udp_socket_options(rconfig, s, ptr->ai_family);
@@ -479,12 +492,7 @@ static int listen_ports(void *pool, struct static_cfg_st *sconfig,
  * worker */
 static void set_worker_udp_opts(main_server_st *s, int fd, int family)
 {
-	int y = 1;
-
-	if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const void *)&y,
-		       sizeof(y)) < 0) {
-		perror("setsockopt(SO_REUSEADDR) failed");
-	}
+	set_addr_reuse(fd, SOCK_DGRAM);
 
 	if (GETRCONFIG(s)->try_mtu) {
 		set_mtu_disc(fd, family, 1);
@@ -1722,6 +1730,9 @@ int main(int argc, char *argv[])
 		}
 	}
 
+	if (GETSCONFIG(s)->stats_database || GETSCONFIG(s)->stats_admin_file)
+		traffic_prepare(s->sec_mod_instance_count);
+
 	s->sec_mod_instances = talloc_zero_array(s, sec_mod_instance_st,
 						 s->sec_mod_instance_count);
 	sec_mod_watchers = talloc_zero_array(s, sec_mod_watcher_st,
@@ -1933,6 +1944,7 @@ static bool set_env_from_ws(main_server_st *s)
 	msg.secmod_addr.len = ws->secmod_addr_len;
 	msg.secmod_socket_base = (char *)s->secmod_socket_base;
 	msg.secmod_count = s->sec_mod_instance_count;
+	msg.stats_page_mode = GETSCONFIG(s)->stats_page_mode;
 
 	msg.cmd_fd = ws->cmd_fd;
 	msg.conn_fd = ws->conn_fd;

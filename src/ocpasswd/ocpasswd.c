@@ -36,7 +36,7 @@
 #endif
 #include <locale.h>
 
-#define DEFAULT_OCPASSWD "/etc/ocserv/ocpasswd"
+#define DEFAULT_OCPASSWD "/usr/local/etc/ocserv/ocpasswd"
 
 static const char alphabet[] =
 	"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ./";

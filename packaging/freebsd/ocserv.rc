@@ -1,0 +1,35 @@
+#!/bin/sh
+# PROVIDE: ocserv
+# REQUIRE: NETWORKING SERVERS
+# KEYWORD: shutdown
+
+. /etc/rc.subr
+
+name=ocserv
+rcvar=ocserv_enable
+load_rc_config "$name"
+: "${ocserv_enable:=NO}"
+: "${ocserv_config:=/usr/local/etc/ocserv/ocserv.conf}"
+: "${ocserv_rundir:=/var/run/ocserv}"
+: "${ocserv_pidfile:=$ocserv_rundir/pid}"
+
+command=/usr/local/sbin/ocserv
+pidfile="$ocserv_pidfile"
+required_files="$ocserv_config"
+command_args="-c \"$ocserv_config\" --pid-file \"$pidfile\""
+start_precmd=ocserv_prestart
+extra_commands="configtest"
+configtest_cmd=ocserv_configtest
+
+ocserv_configtest()
+{
+    "$command" -t -c "$ocserv_config"
+}
+
+ocserv_prestart()
+{
+    install -d -o root -g wheel -m 0755 "$ocserv_rundir" "$ocserv_rundir/worker" &&
+        ocserv_configtest
+}
+
+run_rc_command "$1"

@@ -1,0 +1,90 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+. "$(dirname "$0")/common.sh"
+. "$(dirname "$0")/random-vpnnet.sh"
+eval "${GETPORT}"
+state=$(mktemp -d) || exit 1
+trap 'rm -rf "$state"' EXIT
+hash=$(printf '%s\n' sample-dashboard-password | openssl passwd -6 -stdin) || exit 1
+(umask 077; printf 'ocserv-stats-v1:admin:%s\n' "$hash" > "$state/admin")
+url="https://localhost:$PORT/stats.html"
+configure() {
+    update_config test-camouflage-norealm.config
+    printf 'stats-admin-file = %s/admin\nstats-database = %s/usage.db\n' "$state" "$state" >> "$CONFIG"
+}
+start_server() {
+    launch_simple_server -d 1 -f -c "$CONFIG"
+    PID=$!
+    wait_server "$PID"
+}
+expect_hidden() {
+    for method in GET HEAD; do
+        for credential in '' '-u admin:sample-dashboard-password'; do
+            code=$(curl -ksS -X "$method" --ignore-content-length $credential \
+                -D "$state/headers" -o "$state/body" -w '%{http_code}' "$1")
+            [ "$code" = 404 ] || fail "$PID" "expected disabled $method to return 404, got $code"
+            if grep -iq '^WWW-Authenticate:' "$state/headers"; then
+                fail "$PID" "disabled $method challenged for credentials"
+            fi
+            if [ "$method" = HEAD ] && [ -s "$state/body" ]; then
+                fail "$PID" 'disabled HEAD returned a body'
+            fi
+        done
+    done
+}
+
+configure
+printf 'stats-page-enabled = false\ncamouflage_realm = Members\n' >> "$CONFIG"
+start_server
+expect_hidden "$url"
+expect_hidden "$url?mysecretkey"
+cookie=$(printf 'test\n' | "${OPENCONNECT}" -q --non-inter --passwd-on-stdin \
+    --servercert=pin-sha256:xp3scfzy3rOQsv9NcOve/8YVVv+pHr4qNCXEXrNl5s8= \
+    -u test --cookieonly "https://localhost:$PORT/?mysecretkey") ||
+    fail "$PID" 'VPN login failed with dashboard disabled'
+require_oc_client
+oc_client --client openconnect --log "$state/tunnel.log" cstp-echo \
+    --cookie="$(cookie_token "$cookie")" --target "$VPNADDR" --count 2 ||
+    fail "$PID" 'expected echo replies through the VPN while dashboard disabled'
+printf 'stats-page-enabled = true\n' >> "$CONFIG"
+expect_hidden "$url"
+cleanup || exit 1
+
+update_config test-camouflage-norealm.config
+printf 'stats-page-enabled = true\n' >> "$CONFIG"
+if "$SERV" -t -c "$CONFIG" >"$state/config.log" 2>&1; then
+    echo 'FAIL: expected enabling the page without stats-admin-file to fail'
+    exit 1
+fi
+
+configure
+printf 'stats-page-enabled = true\n' >> "$CONFIG"
+start_server
+for credential in '' '-u test:test'; do
+    code=$(curl -ksS $credential -D "$state/headers" -o "$state/body" -w '%{http_code}' "$url?mysecretkey")
+    [ "$code" = 401 ] || fail "$PID" "expected 401, got $code"
+    grep -iq '^WWW-Authenticate: Basic' "$state/headers" || fail "$PID" 'missing Basic challenge'
+done
+curl -kfSs -u admin:sample-dashboard-password -D "$state/headers" "$url?period=all" > "$state/body" || fail "$PID" 'admin GET failed'
+grep -q 'Active upload' "$state/body" || fail "$PID" 'missing table'
+grep -Eq '<td>test</td><td>0</td><td>0</td><td>0</td><td>[1-9][0-9]*</td><td>[1-9][0-9]*</td>' "$state/body" ||
+    fail "$PID" 'missing upload/download recorded while dashboard disabled'
+grep -iq '^Cache-Control: no-store' "$state/headers" || fail "$PID" 'missing no-store'
+curl -kfSs -u admin:sample-dashboard-password -X HEAD --ignore-content-length "$url" > "$state/head" || fail "$PID" 'admin HEAD failed'
+[ ! -s "$state/head" ] || fail "$PID" 'unexpected HEAD body'
+for attempt in 1 2 3 4 5 6 7 8 9; do
+    code=$(curl -ksS -u admin:wrong -o /dev/null -w '%{http_code}' "$url")
+    case "$code" in
+        401) ;;
+        429) break ;;
+        *) fail "$PID" "expected 401 or 429 on failed login, got $code" ;;
+    esac
+done
+[ "$code" = 429 ] || fail "$PID" 'failed logins did not reach rate limit'
+cleanup || exit 1
+
+configure
+start_server
+curl -kfSs -u admin:sample-dashboard-password "$url" > /dev/null ||
+    fail "$PID" 'expected stats-admin-file alone to retain dashboard access'
+cleanup

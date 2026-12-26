@@ -33,6 +33,10 @@ subdir('data/radiusclient')
 # C unit tests
 # --------------------------------------------------------------------------
 
+traffic_test = executable('traffic-store-test', ['traffic-store.c', '../src/traffic-store.c'],
+  include_directories: test_inc, dependencies: sqlite_dep)
+test('traffic-store', traffic_test)
+
 unit_tests = {
   'str-test':       {'src': ['str-test.c'],      'args': [], 'timeout': 30},
   'str-test2':      {'src': ['str-test2.c'],     'args': [], 'timeout': 30},
@@ -375,6 +379,7 @@ if get_option('root-tests')
     'disconnect-user', 'disconnect-user2', 'terminate-commands',
     'ping-leases', 'test-ban-local', 'test-client-bypass-protocol',
     'ipv6-small-net', 'ipv6-lease-random', 'test-ip-stable-cookie-reconnect',
+    'test-stats-dashboard',
     'test-camouflage',
     'test-camouflage-norealm',
     'vhost-traffic', 'defvhost-traffic',

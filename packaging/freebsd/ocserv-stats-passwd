@@ -1,0 +1,22 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+set -eu
+umask 077
+if [ "$#" -ne 2 ] || [ "$(id -u)" != 0 ]; then
+    echo 'Usage (as root): ocserv-stats-passwd /absolute/admin-file username' >&2
+    exit 1
+fi
+case $1 in /*) ;; *) echo 'Use an absolute path for the administrator file' >&2; exit 1;; esac
+case $2 in ''|*[!A-Za-z0-9._-]*) echo 'Invalid administrator username' >&2; exit 1;; esac
+[ "${#2}" -le 64 ] || exit 1
+# Replacing a VPN password database by mistake would lock out its users.
+if [ -e "$1" ] && ! grep -q '^ocserv-stats-v1:' "$1"; then
+    echo 'Existing file has a different format' >&2
+    exit 1
+fi
+tmp=$(mktemp "$1.XXXXXXXX")
+trap 'rm -f "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
+hash=$(/usr/bin/openssl passwd -6)
+printf 'ocserv-stats-v1:%s:%s\n' "$2" "$hash" > "$tmp"
+mv -f "$tmp" "$1"

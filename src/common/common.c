@@ -160,6 +160,10 @@ const char *cmd_request_to_str(unsigned int _cmd)
 		return "latency stats delta";
 	case CMD_SEC_CLI_STATS:
 		return "sm: worker cli stats";
+	case CMD_SEC_STATS_PAGE:
+		return "sm: traffic page";
+	case CMD_SEC_STATS_PAGE_REPLY:
+		return "sm: traffic page reply";
 	case CMD_SEC_OIDC_START:
 		return "sm: oidc start";
 	case CMD_SEC_OIDC_START_REPLY:

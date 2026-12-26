@@ -21,6 +21,7 @@
 #ifndef OC_HTML_H
 #define OC_HTML_H
 
+char *escape_html_text(void *pool, const char *str);
 char *unescape_html(void *pool, const char *html, unsigned int len,
 		    unsigned int *out_len);
 char *unescape_url(void *pool, const char *url, unsigned int len,

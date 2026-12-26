@@ -37,6 +37,7 @@
 #include "common/common.h"
 #include "main.h"
 #include "sec-mod.h"
+#include "sec-mod-traffic.h"
 #include "tlslib.h"
 #include "ipc.pb-c.h"
 #include "sec-mod-sup-config.h"
@@ -336,6 +337,15 @@ static int process_worker_packet(void *pool, int cfd, pid_t pid,
 
 		return ret;
 
+	case CMD_SEC_STATS_PAGE: {
+		StatsPageRequest *req =
+			stats_page_request__unpack(&pa, data.size, data.data);
+		if (!req)
+			return -1;
+		ret = traffic_page(sec, pool, cfd, req);
+		stats_page_request__free_unpacked(req, &pa);
+		return ret;
+	}
 	case CMD_SEC_CLI_STATS: {
 		CliStatsMsg *tmsg;
 
@@ -1060,6 +1070,7 @@ void sec_mod_server(void *main_pool, void *config_pool,
 	memcpy(sec->sso_key.key, sso_key, sizeof(sec->sso_key.key));
 	sec->sso_key.sec_mod_instance_index = sec_mod_instance_index;
 
+	traffic_init(sec);
 	tls_cache_init(sec, &sec->tls_db);
 	sup_config_init(sec);
 
@@ -1146,6 +1157,7 @@ void sec_mod_server(void *main_pool, void *config_pool,
 		FD_SET(cmd_fd_sync, &rd_set);
 		n = MAX(n, cmd_fd_sync);
 
+		traffic_retry(sec);
 		FD_SET(sd, &rd_set);
 		n = MAX(n, sd);
 

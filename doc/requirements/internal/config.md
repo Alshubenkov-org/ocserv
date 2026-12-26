@@ -1172,7 +1172,7 @@ partially-valid config. Positive: the same config with the netmask present
   `[UNDOCUMENTED: candidate REQ-CONFIG-CFG-* if a malformed `[...]` bracket
   (unterminated, nested) is found to have a non-obvious failure mode rather
   than a parse error.]`
-- **`camouflage`/`camouflage_secret`/`camouflage_realm`**: these are
+- **`camouflage`/`camouflage_secret`/`camouflage_realm`/`camouflage-index-file`**: these are
   `[scope: vhost]` `ReloadableConfig` fields parsed by the ordinary
   mechanisms covered by REQ-CONFIG-CFG-002/004; their *behavioral* contract
   (URL-secret gate, 401/404/405 responses) is fully specified in

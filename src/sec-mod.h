@@ -153,6 +153,7 @@ typedef struct client_entry_st {
 	/* the vhost this user is associated with */
 	vhost_cfg_st *vhost;
 
+	struct traffic_connection_st *traffic_connections;
 	uint32_t ipv4_seed;
 } client_entry_st;
 

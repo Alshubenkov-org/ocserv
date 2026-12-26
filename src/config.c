@@ -63,7 +63,7 @@
 #include "common/snapshot.h"
 
 #define OLD_DEFAULT_CFG_FILE "/etc/ocserv.conf"
-#define DEFAULT_CFG_FILE "/etc/ocserv/ocserv.conf"
+#define DEFAULT_CFG_FILE "/usr/local/etc/ocserv/ocserv.conf"
 
 static int parse_syslog_facility(const char *name)
 {
@@ -1458,6 +1458,42 @@ static int cfg_ini_handler(void *_ctx, const char *section, const char *name,
 			if (error_on_vhost(vhost->name, "chroot-dir"))
 				return 0;
 			PREAD_STRING(pool, vhost->static_config.chroot_dir);
+		} else if (strcmp(name, "stats-page-enabled") == 0) {
+			/* The worker receives the active mode in worker_startup_msg. */
+			if (is_worker)
+				goto exit;
+			if (error_on_vhost(vhost->name, "stats-page-enabled"))
+				return 0;
+			if ((strcasecmp(value, "true") == 0) ||
+			    (strcasecmp(value, "yes") == 0))
+				vhost->static_config.stats_page_mode =
+					STATS_PAGE_MODE__ENABLED;
+			else if ((strcasecmp(value, "false") == 0) ||
+				 (strcasecmp(value, "no") == 0))
+				vhost->static_config.stats_page_mode =
+					STATS_PAGE_MODE__DISABLED;
+			else {
+				fprintf(stderr, ERRSTR
+					"stats-page-enabled requires a boolean value\n");
+				return 0;
+			}
+		} else if (strcmp(name, "stats-database") == 0) {
+			if (error_on_vhost(vhost->name, "stats-database") ||
+			    value[0] != '/') {
+				fprintf(stderr, ERRSTR
+					"stats-database requires a global absolute path\n");
+				return 0;
+			}
+			PREAD_STRING(pool, vhost->static_config.stats_database);
+		} else if (strcmp(name, "stats-admin-file") == 0) {
+			if (error_on_vhost(vhost->name, "stats-admin-file") ||
+			    value[0] != '/') {
+				fprintf(stderr, ERRSTR
+					"stats-admin-file requires a global absolute path\n");
+				return 0;
+			}
+			PREAD_STRING(pool,
+				     vhost->static_config.stats_admin_file);
 		} else if (strcmp(name, "server-stats-reset-time") == 0) {
 			/* cannot be modified as it would require sec-mod to
 			 * re-read configuration too */
@@ -1800,6 +1836,8 @@ static int cfg_ini_handler(void *_ctx, const char *section, const char *name,
 		READ_STRING(config->camouflage_secret);
 	} else if (strcmp(name, "camouflage_realm") == 0) {
 		READ_STRING(config->camouflage_realm);
+	} else if (strcmp(name, "camouflage-index-file") == 0) {
+		READ_STRING(config->camouflage_index_file);
 	} else if (strcmp(name, "no-udp") == 0) {
 		READ_TF_VC(no_udp);
 	} else {
@@ -1882,13 +1920,9 @@ static const char *resolve_cfg_file(const char *file, cfg_source_t source)
 	return OLD_DEFAULT_CFG_FILE;
 }
 
-/* Parses @path, or the snapshot of it, as @source sets; errors name @path */
-static void parse_one_file(struct ini_st *ctx, const char *path,
-			   cfg_source_t source)
+static char *config_input_snapshot(const char *path, cfg_source_t source)
 {
 	char *snapshot_file = NULL;
-	const char *to_parse = path;
-	int ret;
 
 	if (source == CFG_FROM_FILES_TO_SNAPSHOT &&
 	    snapshot_create(config_snapshot, path) < 0) {
@@ -1905,11 +1939,20 @@ static void parse_one_file(struct ini_st *ctx, const char *path,
 				path);
 			exit(EXIT_FAILURE);
 		}
-		to_parse = snapshot_file;
 	}
+	return snapshot_file;
+}
+
+/* Parses @path, or the snapshot of it, as @source sets; errors name @path */
+static void parse_one_file(struct ini_st *ctx, const char *path,
+			   cfg_source_t source)
+{
+	char *snapshot_file = config_input_snapshot(path, source);
+	int ret;
 
 	ctx->file = path;
-	ret = ini_parse(to_parse, cfg_ini_handler, ctx);
+	ret = ini_parse(snapshot_file ? snapshot_file : path, cfg_ini_handler,
+			ctx);
 	if (ret > 0) {
 		fprintf(stderr, ERRSTR "config file error in %s line %d\n",
 			path, ret);
@@ -2098,6 +2141,40 @@ cleanup:
 	talloc_free(prefix);
 }
 
+static void load_camouflage_index(vhost_cfg_st *vhost, cfg_source_t source)
+{
+	const char *path = vhost->config->camouflage_index_file;
+	char *snapshot_file;
+	gnutls_datum_t page;
+
+	vhost->camouflage_index = NULL;
+	if (path == NULL)
+		return;
+	if (path[0] != '/') {
+		fprintf(stderr,
+			ERRSTR
+			"camouflage-index-file requires an absolute path: %s\n",
+			path);
+		exit(EXIT_FAILURE);
+	}
+
+	snapshot_file = config_input_snapshot(path, source);
+	if (gnutls_load_file(snapshot_file ? snapshot_file : path, &page) < 0 ||
+	    page.size > INT_MAX) {
+		fprintf(stderr,
+			ERRSTR "cannot load camouflage-index-file: %s\n", path);
+		exit(EXIT_FAILURE);
+	}
+	talloc_free(snapshot_file);
+	vhost->camouflage_index =
+		talloc_memdup(vhost->config, page.data, page.size);
+	gnutls_free(page.data);
+	if (!vhost->camouflage_index) {
+		fprintf(stderr, ERRSTR "out of memory loading %s\n", path);
+		exit(EXIT_FAILURE);
+	}
+}
+
 /* Snapshots the TLS files the worker reads: the certificate, DH parameters
  * and OCSP response of each vhost */
 static void snapshot_tls_files(struct list_head *head)
@@ -2168,12 +2245,25 @@ static void parse_cfg_file(void *pool, const char *file, struct list_head *head,
 	else if (source == CFG_FROM_FILES_TO_SNAPSHOT)
 		snapshot_tls_files(head);
 
+	defvhost = default_vhost(head);
+	if (!ctx.is_worker && !ctx.reload) {
+		struct static_cfg_st *cfg = &defvhost->static_config;
+		if ((cfg->stats_page_mode == STATS_PAGE_MODE__UNCONFIGURED) &&
+		    cfg->stats_admin_file)
+			cfg->stats_page_mode = STATS_PAGE_MODE__ENABLED;
+		if ((cfg->stats_page_mode == STATS_PAGE_MODE__ENABLED) &&
+		    !cfg->stats_admin_file) {
+			fprintf(stderr, ERRSTR
+				"stats-page-enabled = true requires stats-admin-file\n");
+			exit(EXIT_FAILURE);
+		}
+	}
+
 	/* Step 2: apply to each named vhost the default vhost's lists that its
 	 * section did not set (REQ-CONFIG-CFG-010). This must precede step 3,
 	 * which finalizes the default vhost first and adds to its config lists
 	 * computed from the configuration (kkdcp, iroutes, auto-select-group)
 	 * that a named vhost must not inherit. */
-	defvhost = default_vhost(head);
 	list_for_each(head, vhost, list)
 	{
 		if (vhost->cfg_inherited)
@@ -2277,6 +2367,7 @@ static void parse_cfg_file(void *pool, const char *file, struct list_head *head,
 		if (ctx.reload || ctx.is_worker)
 			silent = 1;
 		check_cfg(vhost, defvhost, silent);
+		load_camouflage_index(vhost, source);
 
 		/* the following are only useful in main process */
 		if (!(flags & CFG_FLAG_SECMOD)) {
@@ -2361,6 +2452,9 @@ static void vhost_inherit_static_config(vhost_cfg_st *vhost,
 	VHOST_INHERIT(gid);
 	VHOST_INHERIT(sec_mod_scale);
 	VHOST_INHERIT(stats_reset_time);
+	VHOST_INHERIT_STRDUP(stats_database);
+	VHOST_INHERIT_STRDUP(stats_admin_file);
+	VHOST_INHERIT(stats_page_mode);
 	VHOST_INHERIT_STRDUP(socket_file_prefix);
 	VHOST_INHERIT_STRDUP(occtl_socket_file);
 	VHOST_INHERIT(use_occtl);

@@ -552,6 +552,8 @@ static void send_stats_to_secmod(worker_st *ws, time_t now,
 	if (sd >= 0) {
 		char buf[64];
 
+		msg.accounting_id = ws->accounting_id;
+		msg.has_accounting_id = !!ws->accounting_id;
 		msg.bytes_in = ws->tun_bytes_in;
 		msg.bytes_out = ws->tun_bytes_out;
 		msg.sid.len = sizeof(ws->sid);
@@ -1061,7 +1063,21 @@ restart:
 		}
 	} while (ws->req.headers_complete == 0);
 
-	if ((parser.method == HTTP_GET || parser.method == HTTP_POST) &&
+	if ((ws->stats_page_mode != STATS_PAGE_MODE__UNCONFIGURED) &&
+	    (parser.method == HTTP_GET || parser.method == HTTP_HEAD) &&
+	    strncmp(ws->req.url, "/stats.html", sizeof("/stats.html") - 1) ==
+		    0 &&
+	    (ws->req.url[sizeof("/stats.html") - 1] == 0 ||
+	     ws->req.url[sizeof("/stats.html") - 1] == '?')) {
+		if (ws->stats_page_mode == STATS_PAGE_MODE__ENABLED)
+			response_stats_page(ws, parser.http_minor);
+		else
+			response_404(ws, parser.http_minor);
+		goto finish;
+	}
+
+	if ((parser.method == HTTP_GET || parser.method == HTTP_POST ||
+	     (parser.method == HTTP_HEAD && ws->vhost->camouflage_index)) &&
 	    (WSRCONFIG(ws)->camouflage && ws->camouflage_check_passed == 0)) {
 		check_camouflage_url(ws);
 		if (ws->camouflage_check_passed == 0) {
@@ -1070,6 +1086,12 @@ restart:
 			if (WSRCONFIG(ws)->camouflage_realm)
 				response_401(ws, parser.http_minor,
 					     WSRCONFIG(ws)->camouflage_realm);
+			else if (ws->vhost->camouflage_index &&
+				 parser.method != HTTP_POST &&
+				 (strcmp(ws->req.url, "/") == 0 ||
+				  strcmp(ws->req.url, "/index.html") == 0))
+				response_camouflage_index(ws,
+							  parser.http_minor);
 			else
 				response_404(ws, parser.http_minor);
 			goto finish;

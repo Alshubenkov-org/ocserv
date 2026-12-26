@@ -127,6 +127,7 @@ typedef struct proc_st {
 	/* The SID which acts as a cookie */
 	uint8_t sid[SID_SIZE];
 	unsigned int active_sid;
+	uint64_t accounting_id;
 
 	time_t session_start_time;
 
@@ -295,6 +296,7 @@ typedef struct main_server_st {
 	/* This one is on worker pool */
 	struct worker_st *ws;
 
+	uint64_t next_accounting_id;
 	unsigned int sec_mod_instance_count;
 	sec_mod_instance_st *sec_mod_instances;
 

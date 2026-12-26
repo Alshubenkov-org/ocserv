@@ -1,0 +1,38 @@
+# FreeBSD site configuration. See the release README for initial setup.
+auth = "plain[passwd=/usr/local/etc/ocserv/ocpasswd]"
+server-cert = /usr/local/etc/ocserv/fullchain.pem
+server-key = /usr/local/etc/ocserv/privkey.pem
+run-as-user = _ocserv
+run-as-group = _ocserv
+chroot-dir = /var/run/ocserv/worker
+socket-file = /secmod
+pid-file = /var/run/ocserv/pid
+use-occtl = true
+occtl-socket-file = /var/run/ocserv/occtl.sock
+tcp-port = 443
+udp-port = 443
+device = vpns
+max-clients = 16
+max-same-clients = 2
+tls-priorities = "NORMAL:%SERVER_PRECEDENCE:-VERS-TLS1.0:-VERS-TLS1.1"
+cisco-client-compat = false
+dtls-legacy = false
+camouflage = true
+camouflage-index-file = /usr/local/etc/ocserv/index.html
+
+# Set the address pool and the routes your clients should receive.
+# ipv4-network = 10.77.0.0/24
+# route = 10.77.0.0/24
+# dns = your internal DNS address
+
+# Append a unique camouflage_secret when provisioning this file.
+
+# Worker traffic reports, in seconds.
+stats-report-time = 30
+# Either file setting enables accounting. The administrator file alone uses
+# the default database path below and enables the dashboard.
+# stats-database = /var/db/ocserv/stats.sqlite
+# stats-admin-file = /usr/local/etc/ocserv/stats.admin
+# Set false to return 404 for /stats.html while accounting continues, or true
+# to require the dedicated administrator login. Restart ocserv after editing.
+# stats-page-enabled = false

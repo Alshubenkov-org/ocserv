@@ -404,7 +404,8 @@ REQ-GEN-SEC-003
 **Requirement:** `worker_startup_msg` MUST transfer only file descriptors
 (`cmd_fd`, `conn_fd`, `snapshot_entries[].file_descriptor`) and
 non-cryptographic identifiers (`secmod_addr`, `secmod_socket_base`,
-`secmod_count`, IPs, group lists); it MUST NOT
+`secmod_count`, IPs, group lists) and the main process's active dashboard
+mode so new workers honor the restart boundary; it MUST NOT
 contain private key material or HMAC secrets.
 **Strength:** MUST NOT
 **Status:** DERIVED
