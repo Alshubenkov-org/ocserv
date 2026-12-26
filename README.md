@@ -69,6 +69,23 @@ yum install -y libtasn1-tools pam-devel lz4-devel libseccomp-devel \
 yum install -y rubygem-ronn-ng
 ```
 
+## openSUSE:
+```
+# Basic build tools
+zypper install -y gcc gcc-c++ make meson ninja pkg-config
+# Required
+zypper install -y libgnutls-devel libev-devel readline-devel libtasn1-tools
+# Required when building from git (see "Building from git" below)
+zypper install -y protobuf-c-devel gperf
+# Optional functionality and testing
+zypper install -y pam-devel liblz4-devel libseccomp-devel \
+	libnl3-devel krb5-devel radcli-devel libcurl-devel libcjose-devel \
+	libjansson-devel liboath-devel protobuf-c-devel libtalloc-devel \
+	iperf lcov uid_wrapper pam_wrapper nss_wrapper socket_wrapper \
+	gssntlmssp haproxy iputils freeradius-server gawk gnutls iproute2 \
+	procps jq tcpdump libfaketime
+```
+
 See [README-radius](doc/README-radius.md) for more information on Radius
 dependencies and its configuration.
 
