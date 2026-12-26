@@ -307,8 +307,9 @@ static void header_value_check(struct worker_st *ws, struct http_req_st *req)
 	if (req->value.length == 0)
 		return;
 
-	if (WSSCONFIG(ws)->log_level < OCLOG_SENSITIVE &&
-	    header_is_sensitive(&req->header))
+	if (req->next_header == HEADER_AUTHORIZATION ||
+	    (WSSCONFIG(ws)->log_level < OCLOG_SENSITIVE &&
+	     header_is_sensitive(&req->header)))
 		oclog(ws, LOG_HTTP_DEBUG, "HTTP processing: %.*s: (censored)",
 		      (int)req->header.length, req->header.data);
 	else
@@ -442,6 +443,7 @@ static void header_value_check(struct worker_st *ws, struct http_req_st *req)
 			talloc_free(req->authorization);
 		req->authorization = value;
 		req->authorization_size = value_length;
+		req->authorization_received = true;
 		value = NULL;
 		break;
 	case HEADER_USER_AGENT:
@@ -909,6 +911,12 @@ static void header_check(struct http_req_st *req)
 		req->next_header = p->id;
 		return;
 	}
+	if (req->header.length == sizeof("Authorization") - 1 &&
+	    strncasecmp((const char *)req->header.data, "Authorization",
+			req->header.length) == 0) {
+		req->next_header = HEADER_AUTHORIZATION;
+		return;
+	}
 	req->next_header = 0;
 }
 
@@ -1021,6 +1029,7 @@ void http_req_reset(worker_st *ws)
 	ws->req.headers_complete = 0;
 	ws->req.message_complete = 0;
 	ws->req.body_length = 0;
+	ws->req.authorization_received = false;
 	ws->req.header_bytes = 0;
 	ws->req.spnego_set = 0;
 	ws->req.url[0] = 0;

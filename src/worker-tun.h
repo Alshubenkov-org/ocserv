@@ -19,7 +19,10 @@
 #ifndef OC_WORKER_TUN_H
 #define OC_WORKER_TUN_H
 
-#if defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__DragonFly__)
+#if defined(__FreeBSD__)
+#include <sys/ioctl.h>
+#include <net/if_tun.h>
+#elif defined(__OpenBSD__) || defined(__DragonFly__)
 #include <net/if_var.h>
 #include <netinet/in_var.h>
 #endif
@@ -50,7 +53,7 @@ ssize_t tun_read(int sockfd, void *buf, size_t len);
  * and only that one process may close it.  When the controlling process closes
  * the tunnel, the state is torn down.
  */
-static int tun_claim(int sockfd)
+static inline int tun_claim(int sockfd)
 {
 	return ioctl(sockfd, TUNSIFPID, 0);
 }

@@ -85,6 +85,7 @@ message auth_cookie_reply_msg
 	required bytes sid = 11;
 	required int64 session_start_time = 12;
 	required bytes secmod_addr = 13;
+	optional uint64 accounting_id = 14;
 
 	/* additional config */
 	optional group_cfg_st config = 20;
@@ -144,6 +145,7 @@ message cli_stats_msg
 	optional string ipv4 = 6;
 	optional string ipv6 = 7;
 	optional uint32 discon_reason = 8;
+	optional uint64 accounting_id = 9;
 }
 
 /* UDP_FD */
@@ -160,6 +162,12 @@ message snapshot_entry_msg
 }
 
 /* WORKER_STARTUP */
+enum StatsPageMode {
+	UNCONFIGURED = 0;
+	DISABLED = 1;
+	ENABLED = 2;
+}
+
 message worker_startup_msg
 {
 	enum CONN_TYPE {
@@ -190,6 +198,8 @@ message worker_startup_msg
 	/* at most MAX_SEC_MOD_INSTANCES, which fits in 16 bits; protobuf
 	 * has no 16-bit type */
 	required uint32 secmod_count = 16;
+	/* Workers on FreeBSD reread the file. Use main's active mode until restart. */
+	required StatsPageMode stats_page_mode = 17;
 }
 
 /* SESSION_INFO */
@@ -362,6 +372,7 @@ message sec_get_pk_msg
 /* SECM_SESSION_OPEN */
 message secm_session_open_msg
 {
+	optional uint64 accounting_id = 8;
 	required bytes sid = 1; /* cookie */
 	optional string ipv4 = 6;
 	optional string ipv6 = 7;
@@ -370,6 +381,7 @@ message secm_session_open_msg
 /* SECM_SESSION_CLOSE */
 message secm_session_close_msg
 {
+	optional uint64 accounting_id = 9;
 	required bytes sid = 1; /* cookie */
 	/* field 3 (uptime) removed: session uptime is derived from the
 	 * session creation time in sec-mod, not reported by main */
@@ -464,4 +476,30 @@ message secm_terminate_session_reply_msg
 message snapshot_state_msg
 {
 
+}
+
+/* A dedicated administrator can read one ordered page across all vhosts. */
+enum StatsPeriod { MONTH = 0; TODAY = 1; ALL = 2; }
+message stats_page_request {
+	required bytes authorization = 1;
+	required string remote_ip = 4;
+	required StatsPeriod period = 2;
+	required uint32 page = 3;
+}
+message stats_row {
+	required string host = 1;
+	required string username = 2;
+	required uint64 active = 3;
+	required uint64 active_upload = 4;
+	required uint64 active_download = 5;
+	required uint64 upload = 6;
+	required uint64 download = 7;
+	required int64 updated = 8;
+}
+message stats_page_reply {
+	required uint32 status = 1;
+	repeated stats_row rows = 2;
+	optional int64 last_update = 3;
+	optional bool more = 4;
+	optional bool storage_error = 5;
 }

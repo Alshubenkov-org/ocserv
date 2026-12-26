@@ -251,6 +251,9 @@ struct static_cfg_st {
 #ifdef ANYCONNECT_CLIENT_COMPAT
 	char *cert_hash; /* [scope: vhost (non-reloadable)] */
 #endif
+	char *stats_database; /* [scope: global (non-reloadable)] */
+	char *stats_admin_file; /* [scope: global (non-reloadable)] */
+	StatsPageMode stats_page_mode; /* [scope: global (non-reloadable)] */
 	unsigned int stats_reset_time; /* [scope: global (non-reloadable)] */
 	unsigned int foreground; /* [scope: global (non-reloadable)] */
 	unsigned int no_chdir; /* [scope: global (non-reloadable)] */

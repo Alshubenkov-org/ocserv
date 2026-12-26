@@ -47,6 +47,7 @@
 #include "common/common.h"
 #include "auth/pam.h"
 #include "sec-mod.h"
+#include "sec-mod-traffic.h"
 #include "common/base64-helper.h"
 #include "sec-mod-sup-config.h"
 #include "sec-mod-acct.h"
@@ -619,6 +620,7 @@ int handle_secm_session_open_cmd(sec_mod_st *sec, int fd,
 	e->exptime =
 		time(NULL) + e->vhost->config->cookie_timeout + AUTH_SLACK_TIME;
 	e->in_use++;
+	traffic_open(sec, e, req->accounting_id);
 
 	return 0;
 }
@@ -655,6 +657,9 @@ int handle_secm_session_close_cmd(sec_mod_st *sec, int fd,
 				(pack_size_func)cli_stats_msg__get_packed_size,
 				(pack_func)cli_stats_msg__pack);
 	}
+
+	traffic_report(sec, e, req->accounting_id, req->bytes_in,
+		       req->bytes_out, true);
 
 	/* Acct-Session-Time is the wall-clock lifetime of the logical session
 	 * (now - e->created). Snapshot it at disconnect so the Stop does not
@@ -742,6 +747,9 @@ int handle_sec_auth_stats_cmd(sec_mod_st *sec, const CliStatsMsg *req,
 		       e->acct_info.username, e->acct_info.safe_id);
 		return -1;
 	}
+
+	traffic_report(sec, e, req->accounting_id, req->bytes_in,
+		       req->bytes_out, false);
 
 	/* stats only increase */
 	if (req->bytes_in > e->stats.bytes_in)
@@ -1156,6 +1164,7 @@ void sec_auth_user_deinit(sec_mod_st *sec, client_entry_st *e,
 {
 	vhost_cfg_st *vhost;
 
+	traffic_close_connections(sec, e);
 	vhost = e->vhost;
 
 	seclog(sec, LOG_DEBUG,

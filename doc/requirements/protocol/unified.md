@@ -924,7 +924,12 @@ mode (`camouflage = true`, vhost-scoped), in which the server presents as a
 generic web server to any client that has not yet proven knowledge of a shared
 secret, with no protocol-visible indication that a VPN endpoint exists at the
 URL at all. This is a self-contained extension with two independently-triggered
-response behaviors and one bypass condition:
+response behaviors and one bypass condition. When the dashboard is enabled,
+GET and HEAD on the exact path `/stats.html` first require independent HTTP
+Basic authentication in sec-mod. Setting `stats-page-enabled = false` returns
+404 on this path, including with a query string, valid administrator credentials
+or a configured camouflage realm. Omitting the switch preserves selection by
+`stats-admin-file`. Other paths follow the existing gate:
   - **Pre-authentication URL-secret gate** (`check_camouflage_url` in
     `src/worker-vpn.c`, and its call site): on every
     `GET`/`POST` while `camouflage_check_passed == 0`, the server inspects the
@@ -937,8 +942,11 @@ response behaviors and one bypass condition:
     as if camouflage were not configured. If absent or
     non-matching, the server responds `401 Unauthorized` with
     `WWW-Authenticate: Basic realm="<camouflage_realm>"` if `camouflage_realm`
-    is configured, or `404 Not Found` if it is not, and closes the connection —
-    in either case with **no VPN-specific response body, header, or status
+    is configured. Without a realm, a configured `camouflage-index-file`
+    supplies a public homepage for GET and HEAD on `/` and `/index.html`.
+    These requests return 200 and the HTML representation length; HEAD omits
+    the body. Other requests retain the 404 response. The connection closes
+    with **no VPN-specific response body, header, or status
     code**.
   - **Post-authentication cookie-failure gate** (`cookie_authenticate_or_exit`,
     `src/worker-auth.c:1044-1047`): if cookie authentication on the CONNECT path
@@ -959,12 +967,12 @@ path); `src/worker-vpn.c` (`check_camouflage_url` and its call site); no
 OC-PROTO or AC-CLIENT equivalent — this is a deployment-hardening feature with
 no client-visible "VPN protocol" semantics.
 **Configuration**: `camouflage` (bool, default false), `camouflage_secret`
-(string), `camouflage_realm` (string, optional) — all vhost-scoped
+(string), `camouflage_realm` and `camouflage-index-file` (optional strings) — all vhost-scoped
 (`doc/sample.config`).
 **Security rationale**: anti-fingerprinting / anti-probing. An unauthenticated
 network scanner (or active-probing infrastructure) that connects to the HTTPS
 port without the secret MUST observe a response indistinguishable from a
-generic web server (404, or 401 + realm for a generic HTTP-auth-protected page)
+generic web server (200 with the configured homepage, 404, or 401 + realm for a generic HTTP-auth-protected page)
 — not `config-auth` XML, not a CONNECT/CSTP handshake, and no header
 advertising ocserv, AnyConnect, or OpenConnect support.
 **Negative requirement**: while `camouflage_check_passed == 0`, the server MUST
@@ -978,8 +986,11 @@ a VPN gateway.
     `GET /?<camouflage_secret>&a=b`, processed as `GET /?a=b`.
   - *Negative (secret misplaced)*: `GET /?a=b&<camouflage_secret>`, or the
     secret with characters appended, MUST be treated as carrying no secret.
-  - *Negative (no realm)*: `GET /` (no secret) with `camouflage_realm` unset
+  - *Negative (no realm)*: `GET /` (no secret) with both realm and index file unset
     MUST return `404 Not Found` with no `config-auth`/VPN-identifying content.
+  - *Positive (public homepage)*: GET both index paths and compare the body
+    with the configured file. HEAD returns identical headers and no body.
+    An unrelated path still returns 404. Reject an unreadable index at config load.
   - *Negative (realm configured)*: `GET /` (no secret) with `camouflage_realm`
     set MUST return `401 Unauthorized` + `WWW-Authenticate: Basic
     realm="<camouflage_realm>"`, again with no VPN-identifying content.

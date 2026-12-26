@@ -41,13 +41,30 @@
 #define HTML_404 "<html><body><h1>404 Not Found</h1></body></html>\r\n"
 #define HTML_401 "<html><body><h1>401 Unauthorized</h1></body></html>\r\n"
 
+int response_camouflage_index(worker_st *ws, unsigned int http_ver)
+{
+	const uint8_t *page = ws->vhost->camouflage_index;
+	size_t size = talloc_get_size(page);
+
+	if (cstp_printf(ws,
+			"HTTP/1.%u 200 OK\r\n"
+			"Content-Type: text/html; charset=utf-8\r\n"
+			"Content-Length: %zu\r\n"
+			"Connection: close\r\n\r\n",
+			http_ver, size) < 0)
+		return -1;
+	if (ws->parser->method != HTTP_HEAD && cstp_send(ws, page, size) < 0)
+		return -1;
+	return 0;
+}
+
 int response_404(worker_st *ws, unsigned int http_ver)
 {
 	if (cstp_printf(ws, "HTTP/1.%u 404 Not found\r\n", http_ver) < 0 ||
 	    cstp_printf(ws, "Content-Length: %u\r\n",
 			(unsigned int)(sizeof(HTML_404) - 1)) < 0 ||
 	    cstp_puts(ws, "Connection: close\r\n\r\n") < 0 ||
-	    cstp_puts(ws, HTML_404) < 0)
+	    (ws->parser->method != HTTP_HEAD && cstp_puts(ws, HTML_404) < 0))
 		return -1;
 	return 0;
 }
@@ -60,7 +77,7 @@ int response_401(worker_st *ws, unsigned int http_ver, char *realm)
 	    cstp_printf(ws, "Content-Length: %u\r\n",
 			(unsigned int)(sizeof(HTML_401) - 1)) < 0 ||
 	    cstp_puts(ws, "Connection: close\r\n\r\n") < 0 ||
-	    cstp_puts(ws, HTML_401) < 0)
+	    (ws->parser->method != HTTP_HEAD && cstp_puts(ws, HTML_401) < 0))
 		return -1;
 	return 0;
 }

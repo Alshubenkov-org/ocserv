@@ -188,3 +188,53 @@ char *escape_url(void *pool, const char *url, unsigned int len,
 
 	return msg;
 }
+
+char *escape_html_text(void *pool, const char *str)
+{
+	const char *p;
+	char *out;
+	size_t len = 0;
+
+	for (p = str; *p != 0; p++) {
+		switch (*p) {
+		case '&':
+			len += sizeof("&amp;") - 1;
+			break;
+		case '<':
+			len += sizeof("&lt;") - 1;
+			break;
+		case '>':
+			len += sizeof("&gt;") - 1;
+			break;
+		default:
+			len++;
+		}
+	}
+
+	out = talloc_size(pool, len + 1);
+	if (out == NULL)
+		return NULL;
+
+	len = 0;
+	for (p = str; *p != 0; p++) {
+		switch (*p) {
+		case '&':
+			memcpy(out + len, "&amp;", sizeof("&amp;") - 1);
+			len += sizeof("&amp;") - 1;
+			break;
+		case '<':
+			memcpy(out + len, "&lt;", sizeof("&lt;") - 1);
+			len += sizeof("&lt;") - 1;
+			break;
+		case '>':
+			memcpy(out + len, "&gt;", sizeof("&gt;") - 1);
+			len += sizeof("&gt;") - 1;
+			break;
+		default:
+			out[len++] = *p;
+		}
+	}
+	out[len] = 0;
+
+	return out;
+}

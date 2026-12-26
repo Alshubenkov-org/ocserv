@@ -274,62 +274,6 @@ static int auto_select_cert_group(worker_st *ws)
 
 #ifdef SUPPORT_OIDC_AUTH
 /*
- * Escape the characters which cannot appear in XML character data. Only
- * ampersand and the angle brackets matter for a URL.
- */
-static char *xml_escape(void *pool, const char *str)
-{
-	const char *p;
-	char *out;
-	size_t len = 0;
-
-	for (p = str; *p != 0; p++) {
-		switch (*p) {
-		case '&':
-			len += sizeof("&amp;") - 1;
-			break;
-		case '<':
-			len += sizeof("&lt;") - 1;
-			break;
-		case '>':
-			len += sizeof("&gt;") - 1;
-			break;
-		default:
-			len++;
-		}
-	}
-
-	out = talloc_size(pool, len + 1);
-	if (out == NULL)
-		return NULL;
-
-	len = 0;
-	for (p = str; *p != 0; p++) {
-		switch (*p) {
-		case '&':
-			memcpy(out + len, "&amp;", sizeof("&amp;") - 1);
-			len += sizeof("&amp;") - 1;
-			break;
-		case '<':
-			memcpy(out + len, "&lt;", sizeof("&lt;") - 1);
-			len += sizeof("&lt;") - 1;
-			break;
-		case '>':
-			memcpy(out + len, "&gt;", sizeof("&gt;") - 1);
-			len += sizeof("&gt;") - 1;
-			break;
-		default:
-			out[len++] = *p;
-		}
-	}
-	out[len] = 0;
-
-	return out;
-}
-#endif
-
-#ifdef SUPPORT_OIDC_AUTH
-/*
  * Whether to serve the login form of the browser login. It takes both the
  * administrator and the client: the browser login must be configured
  * (oidc[mode=browser]), and the client must announce single-sign-on-v2 and
@@ -446,7 +390,7 @@ int get_auth_handler2(worker_st *ws, unsigned int http_ver, const char *pmsg,
 			return oidc_auth_handler(ws, http_ver);
 		}
 
-		escaped_url = xml_escape(ws, login_url);
+		escaped_url = escape_html_text(ws, login_url);
 		talloc_free(login_url);
 		if (escaped_url == NULL) {
 			talloc_free(secret_param);
@@ -993,6 +937,7 @@ static int recv_cookie_auth_reply(worker_st *ws)
 				goto cleanup;
 			}
 
+			ws->accounting_id = msg->accounting_id;
 			/* update our sid */
 			memcpy(ws->sid, msg->sid.data, sizeof(ws->sid));
 			ws->sid_set = 1;
@@ -2030,9 +1975,7 @@ int post_auth_handler(worker_st *ws, unsigned int http_ver)
 						 sizeof(HTTP_AUTH_OIDC_PREFIX);
 			} else {
 				oclog(ws, LOG_SENSITIVE,
-				      "Invalid authorization data: %.*s",
-				      req->authorization_size,
-				      req->authorization);
+				      "Invalid authorization data");
 				goto auth_fail;
 			}
 		}
@@ -2048,9 +1991,7 @@ int post_auth_handler(worker_st *ws, unsigned int http_ver)
 				ireq.auth_type |= AUTH_TYPE_GSSAPI;
 			} else {
 				oclog(ws, LOG_SENSITIVE,
-				      "Invalid authorization data: %.*s",
-				      req->authorization_size,
-				      req->authorization);
+				      "Invalid authorization data");
 				goto auth_fail;
 			}
 		}
@@ -2173,9 +2114,7 @@ int post_auth_handler(worker_st *ws, unsigned int http_ver)
 			    req->authorization_size <= 10) {
 				if (req->authorization != NULL)
 					oclog(ws, LOG_SENSITIVE,
-					      "Invalid authorization data: %.*s",
-					      req->authorization_size,
-					      req->authorization);
+					      "Invalid authorization data");
 				else
 					oclog(ws, LOG_HTTP_DEBUG,
 					      "No authorization data");

@@ -235,6 +235,8 @@ ocserv_sources = core_sources + auth_sources + acct_sources + files(
   'main-worker-cmd.c',
   'proc-search.c',
   'route-add.c',
+  'traffic-store.c',
+  'sec-mod-traffic.c',
   'sec-mod.c',
   'sec-mod-auth.c',
   'sec-mod-cookies.c',
@@ -250,8 +252,9 @@ ocserv_sources = core_sources + auth_sources + acct_sources + files(
   'main-limits.c',
 )
 
+sqlite_dep = dependency('sqlite3', version: '>=3.37')
 executable('ocserv', ocserv_sources,
-  dependencies: core_deps,
+  dependencies: core_deps + sqlite_dep,
   include_directories: all_inc,
   install: true,
   install_dir: get_option('sbindir'),
@@ -275,6 +278,7 @@ worker_sources = core_sources + [http_heads_c] + files(
   'worker-proxyproto.c',
   'worker-resume.c',
   'worker-vpn.c',
+  'worker-stats.c',
   'worker-svc.c',
   'worker-tun.c',
   'isolate.c',

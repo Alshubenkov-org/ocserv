@@ -91,6 +91,8 @@ typedef enum {
 	CMD_SEC_OIDC_START_REPLY,
 	CMD_SEC_OIDC_FINISH,
 	CMD_SEC_OIDC_FINISH_REPLY,
+	CMD_SEC_STATS_PAGE,
+	CMD_SEC_STATS_PAGE_REPLY,
 
 	/* from main to sec-mod and vice versa */
 	MIN_SECM_CMD = 239,

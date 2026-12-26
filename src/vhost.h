@@ -43,6 +43,7 @@ typedef struct vhost_cfg_st {
 
 	/* === Reloadable on SIGHUP === */
 	ReloadableConfig *config; /* protobuf-generated reloadable config */
+	uint8_t *camouflage_index; /* owned by config */
 	int *usage_count; /* ref-count for in-flight workers */
 	struct list_head attic; /* old configs awaiting ref-count drain */
 

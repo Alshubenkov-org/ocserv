@@ -1667,3 +1667,28 @@ fail `gss_accept_sec_context()`.
 endpoint; confirm `gss_accept_sec_context` fails (`ERR_AUTH_FAIL`) rather than
 silently accepting a non-SPNEGO mechanism.
 **Links:** REQ-AUTH-AUTH-031, REQ-AUTH-AUTH-032
+
+### REQ-AUTH-ACCT-010 — Per-connection traffic checkpoints and administrator view
+
+**Requirement:** When enabled, sec-mod atomically adds increases in cumulative
+tunneled upload and download to UTC report-day totals for the authenticated
+host and user. Each tunnel opening receives an independent accounting ID.
+Failed storage operations must leave the VPN available and expose a reporting
+error and the last successful update. Restart retains history and clears active
+indicators. The paginated administrator view refreshes every 30 seconds and
+requires a dedicated password file. Sec-mod limits failed logins. The global
+`stats-page-enabled` setting takes effect on restart. When true it requires
+`stats-admin-file`; when omitted the administrator file enables the page.
+When false, both the worker and sec-mod deny dashboard access and configured
+traffic accounting continues using the same database.
+**Strength:** MUST
+**Status:** DERIVED
+**Source:** src/sec-mod-traffic.c, src/worker-stats.c
+**Acceptance:** Replay an interim report, reconnect with the same cookie, open
+two devices, cross midnight and restart. Verify exact totals and active counts.
+With the page enabled, anonymous and VPN-only requests get 401. Authorized GET and HEAD return 200,
+no-store, escaped identities and the same length, with an empty HEAD body.
+Disable the page and verify GET and HEAD return 404 even with the administrator
+password. Transfer traffic while disabled, restart with the page enabled and
+verify that the same login can read the accumulated totals.
+**Links:** REQ-PROTO-COMPAT-006

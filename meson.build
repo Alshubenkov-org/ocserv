@@ -270,7 +270,7 @@ if not adaptive_rate_option.disabled()
   endif
 endif
 
-proc_fs = fs.exists('/proc/self/exe')
+proc_fs = fs.exists('/proc/self/exe') and fs.is_dir('/proc/self/fd')
 
 try_sha2_crypt = cc.has_header('gnu/libc-version.h')
 

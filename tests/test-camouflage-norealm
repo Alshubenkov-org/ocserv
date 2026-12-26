@@ -56,6 +56,40 @@ if [ "${http_result}" != "200" ]; then
 fi
 echo "OK"
 
+cleanup || exit 1
+
+update_config test-camouflage-norealm.config
+page=$(cd "$srcdir/../doc" && pwd)/index.html
+printf 'camouflage-index-file = %s/missing.html\n' "$page" >> "$CONFIG"
+if "$SERV" -t -c "$CONFIG" > /dev/null 2>&1; then
+    echo "FAIL: expected configuration with missing index to fail"
+    exit 1
+fi
+printf 'camouflage-index-file = %s\n' "$page" >> "$CONFIG"
+launch_simple_server -d 1 -f -c "$CONFIG"
+PID=$!
+wait_server "$PID"
+
+body=$(mktemp) || fail "$PID" "could not create response file"
+trap 'rm -f "$body"' EXIT
+base="https://localhost:${PORT}"
+for path in / /index.html; do
+    result=$(curl -ksS -o "$body" -w '%{http_code} %{content_type}' "$base$path")
+    [ "$result" = '200 text/html; charset=utf-8' ] || fail "$PID" "GET $path returned $result"
+    cmp "$page" "$body" || fail "$PID" "GET $path did not match $page"
+    curl -fksS --max-time 10 -X HEAD --ignore-content-length -o "$body" "$base$path" ||
+        fail "$PID" "HEAD $path failed"
+    [ ! -s "$body" ] || fail "$PID" "HEAD $path returned body bytes"
+    headers=$(curl -fksSI "$base$path" | tr -d '\r')
+    echo "$headers" | grep -q '^HTTP/1\.[01] 200 ' || fail "$PID" "HEAD $path did not return 200"
+    echo "$headers" | grep -iq '^Content-Type: text/html; charset=utf-8$' || fail "$PID" "wrong HEAD type for $path"
+    length=$(wc -c < "$page" | tr -d ' ')
+    echo "$headers" | grep -iq "^Content-Length: $length$" || fail "$PID" "wrong HEAD length for $path"
+done
+result=$(curl -ksS -o /dev/null -w '%{http_code}' "$base/missing")
+[ "$result" = 404 ] || fail "$PID" "GET /missing returned $result"
+result=$(curl -ksS -X POST -o /dev/null -w '%{http_code}' "$base/")
+[ "$result" = 404 ] || fail "$PID" "POST / returned $result"
 cleanup
 
 exit 0

@@ -518,6 +518,11 @@ int session_open(sec_mod_instance_st *sec_mod_instance, struct proc_st *proc,
 	if (cookie == NULL || cookie_size != SID_SIZE)
 		return -1;
 
+	if (GETSCONFIG(s)->stats_database || GETSCONFIG(s)->stats_admin_file) {
+		proc->accounting_id = ++s->next_accounting_id;
+		ireq.accounting_id = proc->accounting_id;
+		ireq.has_accounting_id = 1;
+	}
 	ireq.sid.data = (void *)cookie;
 	ireq.sid.len = cookie_size;
 
@@ -757,6 +762,8 @@ int session_close(sec_mod_instance_st *sec_mod_instance, struct proc_st *proc)
 
 	PROTOBUF_ALLOCATOR(pa, proc);
 
+	ireq.accounting_id = proc->accounting_id;
+	ireq.has_accounting_id = !!proc->accounting_id;
 	ireq.bytes_in = proc->bytes_in;
 	ireq.has_bytes_in = 1;
 	ireq.bytes_out = proc->bytes_out;

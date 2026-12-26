@@ -195,6 +195,7 @@ struct http_req_st {
 
 	char *authorization;
 	unsigned int authorization_size;
+	bool authorization_received;
 };
 
 typedef struct dtls_transport_ptr {
@@ -254,6 +255,8 @@ typedef struct worker_st {
 	 * number, see sec_mod_instance_addr() */
 	char *secmod_socket_base;
 	unsigned int secmod_count;
+	StatsPageMode stats_page_mode;
+	uint64_t accounting_id;
 
 	struct sockaddr_storage our_addr; /* our address */
 	socklen_t our_addr_len;
@@ -402,6 +405,8 @@ int post_kkdcp_handler(worker_st *server, unsigned int http_ver);
 int get_svc_handler(worker_st *ws, unsigned int http_ver);
 int post_svc_handler(worker_st *ws, unsigned int http_ver);
 
+int response_stats_page(worker_st *ws, unsigned int http_ver);
+int response_camouflage_index(worker_st *ws, unsigned int http_ver);
 int response_404(worker_st *ws, unsigned int http_ver);
 int response_401(worker_st *ws, unsigned int http_ver, char *realm);
 int get_empty_handler(worker_st *server, unsigned int http_ver);
