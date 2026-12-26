@@ -65,6 +65,8 @@
 #define OLD_DEFAULT_CFG_FILE "/etc/ocserv.conf"
 #define DEFAULT_CFG_FILE "/etc/ocserv/ocserv.conf"
 
+#define DEFAULT_CONFIG_ENTRIES 96
+
 static int parse_syslog_facility(const char *name)
 {
 	unsigned i;
@@ -526,6 +528,38 @@ static void inherit_unset_lists(vhost_cfg_st *vhost,
 	vhost->config = copy;
 }
 
+static int grow_if_needed(void *pool, void *_array, size_t *num, size_t inc)
+{
+	void ***array = (void ***)_array;
+	size_t max, new_max;
+	void *tmp;
+
+	if (array == NULL || num == NULL)
+		return -1;
+
+	if (*array == NULL) {
+		max = DEFAULT_CONFIG_ENTRIES;
+		*num = 0;
+		*array = talloc_array(pool, void *, max);
+		if (*array == NULL)
+			return -1;
+	} else {
+		max = talloc_get_size(*array) / sizeof(void *);
+	}
+
+	if (*num + inc > max) {
+		new_max = MAX(max * 2, *num + inc);
+		if (new_max < DEFAULT_CONFIG_ENTRIES)
+			new_max = DEFAULT_CONFIG_ENTRIES;
+		tmp = talloc_realloc(pool, *array, void *, new_max);
+		if (tmp == NULL)
+			return -1;
+		*array = tmp;
+	}
+
+	return 0;
+}
+
 static void clear_select_groups(ReloadableConfig *config)
 {
 	talloc_free(config->select_groups);
@@ -536,14 +570,11 @@ static void clear_select_groups(ReloadableConfig *config)
 static void add_select_group(ReloadableConfig *config, const char *name,
 			     const char *label)
 {
-	SelectGroup **groups;
 	SelectGroup *group;
 
-	groups = talloc_realloc(config, config->select_groups, SelectGroup *,
-				config->n_select_groups + 1);
-	if (groups == NULL)
+	if (grow_if_needed(config, &config->select_groups,
+			   &config->n_select_groups, 1) < 0)
 		goto fail;
-	config->select_groups = groups;
 
 	group = talloc(config, SelectGroup);
 	if (group == NULL)
@@ -560,7 +591,7 @@ static void add_select_group(ReloadableConfig *config, const char *name,
 			goto fail;
 	}
 
-	groups[config->n_select_groups++] = group;
+	config->select_groups[config->n_select_groups++] = group;
 	return;
 
 fail:
@@ -816,10 +847,8 @@ static void parse_kkdcp(ReloadableConfig *config, char **urlfw,
 		}
 
 		/* add realm to this kkdcp entry */
-		kkdcp->realms = talloc_realloc(kkdcp, kkdcp->realms,
-					       KkdcpRealmConfig *,
-					       kkdcp->n_realms + 1);
-		if (kkdcp->realms == NULL) {
+		if (grow_if_needed(kkdcp, &kkdcp->realms, &kkdcp->n_realms, 1) <
+		    0) {
 			fprintf(stderr, ERRSTR "memory\n");
 			exit(EXIT_FAILURE);
 		}
@@ -3090,16 +3119,10 @@ void remove_pid_file(void)
 int _add_multi_line_val(void *pool, char ***varname, size_t *num,
 			const char *value)
 {
-	char **tmp;
 	char *str;
 
-	if (*varname == NULL)
-		*num = 0;
-
-	tmp = talloc_realloc(pool, *varname, char *, *num + 1);
-	if (tmp == NULL)
+	if (grow_if_needed(pool, varname, num, 1) < 0)
 		return -1;
-	*varname = tmp;
 
 	str = talloc_strdup(*varname, value);
 	if (str == NULL)
