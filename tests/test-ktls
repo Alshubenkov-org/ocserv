@@ -76,8 +76,11 @@ fi
 function finish {
 	echo " * Cleaning up..."
 	test -n "${CPID}" && kill "${CPID}" >/dev/null 2>&1
-	test -n "${PID}" && kill "${PID}" >/dev/null 2>&1
-	wait
+	if test -n "${PID}"; then
+		cleanup
+	else
+		wait
+	fi
 	rm -f "${CONFIG}" "${OUTFILE}" "${CLIOUTFILE}" "${GNUTLS_CONFIG}" \
 		"${OC_OUT}" "${OC_LOG}"
 }
@@ -108,8 +111,10 @@ start_server() {
 	for _line in "$@"; do
 		echo "${_line}" >>"${CONFIG}"
 	done
-	GNUTLS_SYSTEM_PRIORITY_FILE="${GNUTLS_CONFIG}" \
-		${SERV} -p "${PIDFILE}" -f -c "${CONFIG}" -d 1 >"${OUTFILE}" 2>&1 &
+	# VERBOSE keeps the server's log, which the test shows on failure
+	GNUTLS_SYSTEM_PRIORITY_FILE="${GNUTLS_CONFIG}" VERBOSE=1 \
+		launch_simple_server -p "${PIDFILE}" -f -c "${CONFIG}" -d 1 \
+		>"${OUTFILE}" 2>&1
 	PID=$!
 	wait_server "${PID}"
 }
