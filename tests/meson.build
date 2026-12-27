@@ -128,6 +128,13 @@ if oidc_enabled
   )
 endif
 
+ocpasswd_hardening_exe = executable('ocpasswd-hardening',
+  ['ocpasswd-hardening.c'],
+  include_directories: test_inc,
+)
+test('ocpasswd-hardening', ocpasswd_hardening_exe,
+  env: test_env, workdir: test_workdir, timeout: 30)
+
 # --------------------------------------------------------------------------
 # Shell script tests – always run
 # --------------------------------------------------------------------------
