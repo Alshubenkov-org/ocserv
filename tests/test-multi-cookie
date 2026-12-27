@@ -40,12 +40,15 @@ function finish {
   sleep 2
   test -n "${PID}" && kill ${PID} >/dev/null 2>&1
   test -n "${CONFIG}" && rm -f ${CONFIG} >/dev/null 2>&1
-  rm -f "${PIDFILE1}" "${PIDFILE2}" 2>&1
+  rm -f "${PIDFILE1}" "${PIDFILE2}" "${SERVER_LOG}" 2>&1
 }
 trap finish EXIT
 
+SERVER_LOG=$(mktemp)
+
 update_config test-multi-cookie.config
-launch_simple_server -d 1 -f -c "${CONFIG}"
+# VERBOSE keeps the server's log, which the test prints when it fails
+VERBOSE=1 launch_simple_server -d 1 -f -c "${CONFIG}" >"${SERVER_LOG}" 2>&1
 PID=$!
 wait_server $PID
 
@@ -54,6 +57,7 @@ eval `echo "test" | $OPENCONNECT -q localhost:$PORT -u test --authenticate --ser
 
 if [ -z "$COOKIE" ];then
 	echo "Could not obtain cookie"
+	cat "${SERVER_LOG}"
 	exit 1
 fi
 
@@ -71,6 +75,7 @@ sleep 4
 
 if [ ! -f "${PIDFILE2}" ];then
 	echo "It was not possible to establish session!"
+	cat "${SERVER_LOG}"
 	exit 1
 fi
 
@@ -79,6 +84,7 @@ sleep 1
 
 if [ -f "${PIDFILE1}" ];then
 	echo "Initial connection was still running!"
+	cat "${SERVER_LOG}"
 	exit 1
 fi
 
