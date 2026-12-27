@@ -444,6 +444,12 @@ only aggregated when the client stays on the TCP channel (for example with
 `ip mptcp endpoint` and `ip mptcp limits` control which addresses and how
 many subflows each side uses.
 
+As of Linux 7.4, kernel TLS (kTLS) is not available on MPTCP sockets. Where
+ocserv uses kTLS (`ktls = true` in GnuTLS's system-wide configuration, with
+GnuTLS 3.8.13 or later on Linux 6.14 or later), the connections of clients
+that use MPTCP stay in user-space TLS, while those of clients that connect
+with plain TCP use kTLS.
+
 The client address that ocserv logs, shows in `occtl` and sends to RADIUS
 as Calling-Station-Id is that of the connection's first path. It stays the
 same for the whole session, also when the client adds paths, or when the
