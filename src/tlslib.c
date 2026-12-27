@@ -134,14 +134,18 @@ bool cstp_ktls_enabled(worker_st *ws)
 	/* the return type is an enum: convert before comparing with 0 */
 	int flags = gnutls_transport_is_ktls_enabled(ws->session);
 
-	return flags > 0;
+	if (flags > 0)
+		return true;
+	return false;
 }
 
 static bool cstp_ktls_recv_enabled(worker_st *ws)
 {
 	int flags = gnutls_transport_is_ktls_enabled(ws->session);
 
-	return flags > 0 && (flags & GNUTLS_KTLS_RECV) != 0;
+	if (flags > 0 && (flags & GNUTLS_KTLS_RECV) != 0)
+		return true;
+	return false;
 }
 #else
 bool cstp_ktls_enabled(worker_st *ws)
@@ -207,7 +211,9 @@ static ssize_t cstp_rx_packet_size(const cstp_rx_st *rx)
  * from the socket. The socket does not signal data that were already read. */
 bool cstp_recv_pending(worker_st *ws)
 {
-	return cstp_rx_packet_size(&ws->cstp_rx) != 0;
+	if (cstp_rx_packet_size(&ws->cstp_rx) != 0)
+		return true;
+	return false;
 }
 
 /* When the kernel decrypts the received records (kTLS),

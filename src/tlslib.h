@@ -173,7 +173,9 @@ inline static void packet_deinit(void *p)
  * packet type and a zero byte. p must hold at least 8 bytes. */
 static inline bool cstp_header_valid(const uint8_t *p)
 {
-	return p[0] == 'S' && p[1] == 'T' && p[2] == 'F' && p[3] == 1 && !p[7];
+	if (p[0] == 'S' && p[1] == 'T' && p[2] == 'F' && p[3] == 1 && !p[7])
+		return true;
+	return false;
 }
 
 /* The size of the packet, header included, that starts with the valid CSTP

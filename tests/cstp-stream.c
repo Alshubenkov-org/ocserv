@@ -173,20 +173,28 @@ static void expect_packet(worker_st *ws, unsigned int n)
 	uint8_t expected[CSTP_MAX_PACKET_SIZE];
 	size_t size = make_packet(n, expected);
 	gnutls_datum_t data;
+	const char *what = "contents";
 	ssize_t ret;
 
 	ret = recv_packet(ws, &data);
 	if (ret <= 0 || ret != (ssize_t)size || data.size != size ||
-	    memcmp(data.data, expected, size) != 0)
+	    memcmp(data.data, expected, size) != 0) {
+		if (ret < 0)
+			what = gnutls_strerror(ret);
 		fail("packet %u: expected %zu bytes, got %zd (%s)", n, size,
-		     ret, (ret < 0) ? gnutls_strerror(ret) : "contents");
+		     ret, what);
+	}
 }
 
 static void expect_pending(worker_st *ws, bool pending, const char *what)
 {
-	if (cstp_recv_pending(ws) != pending)
-		fail("cstp_recv_pending() is %s %s", pending ? "false" : "true",
-		     what);
+	const char *actual = "true";
+
+	if (cstp_recv_pending(ws) != pending) {
+		if (pending)
+			actual = "false";
+		fail("cstp_recv_pending() is %s %s", actual, what);
+	}
 }
 
 /* PACKETS packets, in TLS records of random sizes */
