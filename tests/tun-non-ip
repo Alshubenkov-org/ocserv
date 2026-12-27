@@ -65,7 +65,7 @@ wait_server $PID
 
 echo " * the session's tun device keeps NOARP..."
 echo "test" | ${CMDNS1} ${OPENCONNECT} -q ${ADDRESS}:${PORT} -u test \
-	--servercert="${SERVERCERT}" -s ${srcdir}/scripts/vpnc-script \
+	--servercert="${SERVERCERT}" --script=/bin/true \
 	--pid-file=${CLIPID} --passwd-on-stdin -b ||
 	{ cat ${SERVER_LOG}; fail $PID "Could not connect to server"; }
 for _i in $(seq 1 10); do
