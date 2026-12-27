@@ -355,6 +355,23 @@ static bool oidc_wants_browser_login(worker_st *ws)
 }
 #endif
 
+#ifdef ANYCONNECT_CLIENT_COMPAT
+/*
+ * The name the client is given for the profile: the last component of
+ * user-profile, which is a path on the server. /profiles/ serves the one
+ * configured file whatever follows it, so the name only decides what the
+ * client calls the profile it saves.
+ */
+static const char *profile_name(const char *path)
+{
+	const char *slash = strrchr(path, '/');
+
+	if ((slash == NULL) || (slash[1] == 0))
+		return path;
+	return slash + 1;
+}
+#endif /* ANYCONNECT_CLIENT_COMPAT */
+
 int get_auth_handler2(worker_st *ws, unsigned int http_ver, const char *pmsg,
 		      unsigned int pcounter)
 {
@@ -1366,10 +1383,10 @@ int post_common_handler(worker_st *ws, unsigned int http_ver, const char *imsg)
 		success_msg_foot = NULL;
 #ifdef ANYCONNECT_CLIENT_COMPAT
 		if (WSRCONFIG(ws)->xml_config_file) {
-			success_msg_foot =
-				talloc_asprintf(ws, OC_SUCCESS_MSG_FOOT_PROFILE,
-						WSRCONFIG(ws)->xml_config_file,
-						WSRCONFIG(ws)->xml_config_hash);
+			success_msg_foot = talloc_asprintf(
+				ws, OC_SUCCESS_MSG_FOOT_PROFILE,
+				profile_name(WSRCONFIG(ws)->xml_config_file),
+				WSRCONFIG(ws)->xml_config_hash);
 		}
 #endif
 
@@ -1473,7 +1490,7 @@ int post_common_handler(worker_st *ws, unsigned int http_ver, const char *imsg)
 			ws,
 			"Set-Cookie: webvpnc=bu:/&p:t&iu:1/&sh:%s&lu:/+CSCOT+/translation-table?textdomain%%3DAnyConnect%%26type%%3Dmanifest&fu:profiles%%2F%s&fh:%s; path=/; Secure; HttpOnly\r\n",
 			WSSCONFIG(ws)->cert_hash,
-			WSRCONFIG(ws)->xml_config_file,
+			profile_name(WSRCONFIG(ws)->xml_config_file),
 			WSRCONFIG(ws)->xml_config_hash);
 	} else {
 		ret = cstp_printf(
@@ -1907,7 +1924,7 @@ int post_auth_handler(worker_st *ws, unsigned int http_ver)
 	unsigned int pcounter = 0;
 
 	if (req->body_length > 0) {
-		oclog(ws, LOG_HTTP_DEBUG, "POST body: '%.*s'",
+		oclog(ws, LOG_SENSITIVE, "POST body: '%.*s'",
 		      (int)req->body_length, req->body);
 	}
 
@@ -2012,7 +2029,7 @@ int post_auth_handler(worker_st *ws, unsigned int http_ver)
 				ireq.user_name = req->authorization +
 						 sizeof(HTTP_AUTH_OIDC_PREFIX);
 			} else {
-				oclog(ws, LOG_HTTP_DEBUG,
+				oclog(ws, LOG_SENSITIVE,
 				      "Invalid authorization data: %.*s",
 				      req->authorization_size,
 				      req->authorization);
@@ -2030,7 +2047,7 @@ int post_auth_handler(worker_st *ws, unsigned int http_ver)
 				ireq.user_name = req->authorization + 10;
 				ireq.auth_type |= AUTH_TYPE_GSSAPI;
 			} else {
-				oclog(ws, LOG_HTTP_DEBUG,
+				oclog(ws, LOG_SENSITIVE,
 				      "Invalid authorization data: %.*s",
 				      req->authorization_size,
 				      req->authorization);
@@ -2155,7 +2172,7 @@ int post_auth_handler(worker_st *ws, unsigned int http_ver)
 			if (req->authorization == NULL ||
 			    req->authorization_size <= 10) {
 				if (req->authorization != NULL)
-					oclog(ws, LOG_HTTP_DEBUG,
+					oclog(ws, LOG_SENSITIVE,
 					      "Invalid authorization data: %.*s",
 					      req->authorization_size,
 					      req->authorization);

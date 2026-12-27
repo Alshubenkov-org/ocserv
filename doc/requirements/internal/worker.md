@@ -115,10 +115,15 @@ MUST install a seccomp filter whose default action is
 explicit allowlist. The allowlist MUST be installed (`seccomp_load`)
 before the worker processes any client-supplied data. `ioctl` is
 allowed ONLY for `SIOCGIFMTU` (`SCMP_A1(SCMP_CMP_EQ, SIOCGIFMTU)`) — no
-other `ioctl` request codes are permitted.
+other `ioctl` request codes are permitted. On 32-bit systems that
+have it, the allowlist MUST include `_llseek` next to `lseek`: 32-bit
+glibc seeks with it, and glibc 2.36's `dprintf()`, which `syslog()` uses
+for the stderr copy of a message (`LOG_PERROR`), writes nothing when that
+seek fails, so the worker's log lines would be lost. `_llseek` permits
+nothing that `lseek` does not, and 64-bit systems do not use it.
 **Strength:** MUST
 **Status:** DERIVED
-**Source:** src/worker-privs.c:71-237
+**Source:** src/worker-privs.c:disable_system_calls()
 **Acceptance:** [SEC] negative, local — with seccomp enabled
 (`ISOLATE_WORKERS=true`, not ASAN/coverage build), attempt to trigger a
 disallowed syscall from the worker (e.g. `socketpair`, `execve`, `ptrace`,
@@ -127,7 +132,9 @@ terminates (under `SCMP_ACT_ERRNO`: the call fails with `ENOSYS` and
 whatever error handling follows; under `SCMP_ACT_TRAP`: the process exits
 via `SIGSYS`/`sigsys_action`). A worker that gained code execution via a
 parsing bug MUST NOT be able to `execve()` a shell or `ptrace()` another
-process.
+process. Positive, CI (i386/Debian job, isolated workers) — tests that read
+the worker's log lines from the server output, such as
+`tests/test-dtls-error-fallback`, find them.
 **Links:** REQ-WORKER-INIT-004
 
 ### REQ-WORKER-INIT-006 — seccomp filter is conditionally relaxed only for socket_wrapper test environments
@@ -374,6 +381,25 @@ the handshake before `verify_certificate_cb()` runs at all, so that branch
 isn't reachable via the standard connection path.
 **Links:** REQ-AUTH-INIT-005, REQ-WORKER-AUTH-007
 
+### REQ-WORKER-AUTH-009 — Client certificate verification enforces RFC 5280 clientAuth EKU when present
+
+**Requirement:** `verify_certificate_cb()` MUST verify peer certificates with
+`gnutls_certificate_verify_peers()` and `GNUTLS_DT_KEY_PURPOSE_OID` set to
+`GNUTLS_KP_TLS_WWW_CLIENT` (`1.3.6.1.5.5.7.3.2`) per RFC 5280 §4.2.1.12.
+When an Extended Key Usage (EKU) extension is present, the certificate MUST
+carry `id-kp-clientAuth` (`1.3.6.1.5.5.7.3.2`) or `anyExtendedKeyUsage`
+(`2.5.29.37.0`); certificates with no EKU extension MUST be accepted, and
+certificates whose EKU omits both OIDs (such as `id-kp-serverAuth`-only)
+MUST be rejected with `GNUTLS_E_CERTIFICATE_ERROR`.
+**Strength:** MUST
+**Status:** DERIVED
+**Source:** src/tlslib.c (`verify_certificate_cb`)
+**Acceptance:** [SEC] positive and negative, `tests/test-pass-cert` —
+connect with `openconnect` using four CA-signed certificates for user `test`:
+`id-kp-clientAuth` (accepted), `anyExtendedKeyUsage` (accepted), absent EKU
+(accepted), and `id-kp-serverAuth`-only (rejected).
+**Links:** REQ-WORKER-AUTH-008
+
 ---
 
 ## SEC
@@ -492,6 +518,22 @@ score now exceeds `max_ban_score`, else `AUTH__REP__OK`)
     that single IP only.
 **Links:** REQ-IPC-080, REQ-MAIN-SEC-002, REQ-MAIN-SEC-005
 
+### REQ-WORKER-SEC-005 — POST bodies and Authorization values are logged only at `LOG_SENSITIVE`
+
+**Requirement:** `post_auth_handler()` in `src/worker-auth.c` MUST log HTTP
+`POST` request bodies (`POST body: ...`) and invalid `Authorization` header
+values (`Invalid authorization data: ...`) only at `LOG_SENSITIVE` (log level
+8), never at `LOG_HTTP_DEBUG` (level 4) or lower.
+**Strength:** MUST
+**Status:** DERIVED
+**Source:** src/worker-auth.c (`post_auth_handler`)
+**Acceptance:** [SEC] negative and positive, `tests/test-log-sensitive` —
+log in with openconnect using a password marker against a server at log
+levels 3, 4, 7, and 8; confirm the password marker appears 0 times at
+levels 3, 4, and 7, and appears in the server log at level 8
+(`LOG_SENSITIVE`); local
+**Links:** —
+
 ---
 
 ## NET
@@ -573,7 +615,7 @@ stop as soon as nothing more is ready, and the TLS and DTLS loops also once
 would find the TUN write slot busy and be dropped. The DTLS loop MUST also
 stop once its session has ended (REQ-WORKER-NET-007). With kernel TLS, the
 TLS loop MUST also handle the packets that its reads have already returned,
-which the socket does not signal (REQ-WORKER-NET-009).
+which the socket does not signal (REQ-WORKER-NET-014).
 **Strength:** MUST
 **Status:** DERIVED
 **Source:** src/worker-vpn.c `READ_BURST_MAX`, `dtls_mainloop()` and
@@ -588,7 +630,7 @@ a loop that waited for one more record would hold back the last reply.
 Negative, CI (root) — the same test: a malformed record within a burst still
 ends the session (REQ-PROTO-DATA-001). The TUN and DTLS loops are exercised
 by every test that sends traffic through the tunnel.
-**Links:** REQ-PROTO-DATA-001, REQ-WORKER-NET-007, REQ-WORKER-NET-009
+**Links:** REQ-PROTO-DATA-001, REQ-WORKER-NET-007, REQ-WORKER-NET-014
 
 ### REQ-WORKER-NET-005 — GnuTLS keeps the worker's TLS session in user space unless kernel TLS works reliably
 
@@ -601,7 +643,7 @@ updates on a kTLS session need Linux 6.14 and GnuTLS 3.8.10, and GnuTLS
 before 3.8.13 gives the kernel a wrong IV for ChaCha20-Poly1305 under TLS
 1.2. Then the worker leaves the transport to GnuTLS, which uses kTLS when
 its configuration has `ktls = true`, and works around the limitations of
-GnuTLS's kTLS: REQ-WORKER-NET-009 (the tunnel's packets), REQ-WORKER-NET-010
+GnuTLS's kTLS: REQ-WORKER-NET-014 (the tunnel's packets), REQ-WORKER-NET-015
 (the authentication's requests), REQ-WORKER-INIT-008 (`uname()`) and
 REQ-PROTO-CTRL-001 (TLS 1.2 rekeys). The main process logs which case
 applies when it starts.
@@ -626,8 +668,8 @@ hold the kTLS keys with GnuTLS 3.8.13 or later on Linux 6.14 or later, and
 have no `tls` ULP otherwise; in both cases traffic through the tunnel over
 TLS 1.3 and TLS 1.2, and a login whose client sends the password 0.5 s
 after the login form, MUST work.
-**Links:** REQ-WORKER-INIT-005, REQ-WORKER-INIT-008, REQ-WORKER-NET-009,
-REQ-WORKER-NET-010, REQ-PROTO-CTRL-001
+**Links:** REQ-WORKER-INIT-005, REQ-WORKER-INIT-008, REQ-WORKER-NET-014,
+REQ-WORKER-NET-015, REQ-PROTO-CTRL-001
 
 ### REQ-WORKER-NET-006: The DTLS handshake starts only after setup completes, and processes the buffered ClientHello without a new socket event
 
@@ -638,14 +680,14 @@ REQ-WORKER-NET-010, REQ-PROTO-CTRL-001
 **Acceptance:** local — (a) Confirm by call graph inspection that all execution logic within `case UP_SETUP:` in `dtls_mainloop()` fully completes before proceeding to `case UP_HANDSHAKE:`. (b) Connect a client to the server and check that DTLS session is established.
 **Links:** —
 
-### REQ-WORKER-NET-007: Ended, failed or replaced DTLS sessions leave no watcher or open socket behind
+### REQ-WORKER-NET-007: Ended, failed or replaced DTLS sessions and sockets leave no watcher or open socket behind
 
-**Requirement:** When a DTLS session reaches EOF, fails its handshake, or is replaced, the worker MUST stop its watcher and close associated socket.
+**Requirement:** When a DTLS session reaches EOF, fails its handshake, fails with a DTLS error (REQ-WORKER-NET-009), or is replaced, or its socket is replaced by one main forwards, the worker MUST stop its watcher and close the old socket; a replaced socket's watcher moves to the new socket, and stays paused if `tun_enqueue_write()` paused it. A UDP socket that main forwards without a ClientHello (`hello = 0`) carries records of an existing session; the worker MUST close it unless the active DTLS session is established (`UP_ACTIVE` or `UP_INACTIVE`) and decrypts the socket's first record, so that the records a client keeps sending after its session ended do not leave a socket behind.
 **Strength:** MUST
 **Status:** DERIVED
-**Source:** src/worker-vpn.c:dtls_mainloop()
-**Acceptance:** local — (a) Confirm by code inspection that the watcher is stopped and its associated socket is closed when `gnutls_record_recv_packet()` returns `0` (EOF) and when the DTLS handshake fails. (b) Connect a client to the server and verify the DTLS session is successfully established. Force a DTLS disconnection while preserving the TCP session (e.g., by blocking the UDP port on the firewall). Wait for the client to establish a new DTLS session. Confirm with `lsof -p <ocserv-worker-pid>` that the worker holds only one open UDP file descriptor.
-**Links:** —
+**Source:** src/worker-vpn.c:dtls_mainloop(), dtls_stop(), dtls_fail(), dtls_set_socket(); src/worker-misc.c:recv_from_new_fd(), handle_commands_from_main()
+**Acceptance:** local — (a) Confirm by code inspection that the watcher is stopped and its associated socket is closed when `gnutls_record_recv_packet()` returns `0` (EOF), when the DTLS handshake fails, and in `dtls_fail()`. CI (TUN) — `tests/test-dtls-error-fallback`: (b) after the server's DTLS session fails, while the client still sends DTLS records, the server logs that it discarded the forwarded UDP socket and the worker holds no UDP socket (`ss -uanp`); (c) after the client establishes a new DTLS session, the worker holds only one UDP socket. CI (TUN) — `tests/test-dtls-port-change`: (d) with an established DTLS session and a DTLS DPD of 90 seconds, change the client's UDP source port with stateless `nft` rewrites in its namespace, as a NAT rebinding would; the worker accepts the socket main forwards, pings through the tunnel succeed over DTLS, and the worker holds one UDP socket, connected to the new port.
+**Links:** REQ-WORKER-NET-009
 
 ### REQ-WORKER-NET-008 — A full-tunnel session is told to send all DNS queries through the VPN
 
@@ -683,7 +725,84 @@ default route since the option was added. An explicit
 `tunnel-all-dns = false` has no effect on a full tunnel.
 **Links:** REQ-CONFIG-CFG-013, REQ-PROTO-CONN-007
 
-### REQ-WORKER-NET-009 — With kernel TLS receive, CSTP packets are split from the decrypted stream
+### REQ-WORKER-NET-009: A DTLS error ends only that DTLS session; the VPN session continues over CSTP
+
+**Requirement:** DTLS is a supplementary channel next to CSTP. When a fatal GnuTLS error occurs on a DTLS session — while sending data, a DPD request or a DPD response, while receiving, or in a rehandshake — or a client requests a DTLS rehandshake sooner than half of `rekey-time` after the last one, or the setup of a new DTLS session fails, the worker MUST end that DTLS session only (REQ-WORKER-NET-007) and MUST NOT terminate the VPN session. Packets that would have used that DTLS session MUST be sent over CSTP, and the worker MUST accept a new DTLS session from the client. A data packet whose DTLS send failed MUST be sent over CSTP instead of being dropped. Errors on the CSTP session or the TUN device, and a client disconnect, terminate the VPN session as before.
+**Strength:** MUST
+**Status:** DERIVED
+**Source:** src/worker-vpn.c:dtls_fail(), dtls_mainloop(), tun_mainloop(), periodic_check(), parse_data(), dtls_watcher_cb()
+**Acceptance:** CI (TUN) — `tests/test-dtls-error-fallback`: (a) with an established DTLS session, make the server's UDP sends fail (`nft` drop on output, `sendto()` returns `EPERM`); the worker's ID in `occtl show user` is unchanged and pings through the tunnel succeed; (b) after the drop rule is removed, the client establishes a new DTLS session in the same worker. `tests/test-dtls-rehandshake` covers the rehandshake (REQ-WORKER-NET-010). local — confirm by code inspection that the too-early rehandshake and the DTLS setup failure paths in `dtls_mainloop()`, and a failed send of a DTLS DPD response in `parse_data()`, end only the DTLS session.
+**Note:** before this requirement these errors terminated the worker, and with it the CSTP connection (#774).
+**Links:** REQ-WORKER-NET-007, REQ-WORKER-NET-010
+
+### REQ-WORKER-NET-010: A DTLS rehandshake runs as event-loop steps and does not hold up CSTP or TUN traffic
+
+**Requirement:** When a client requests a DTLS rehandshake, the worker MUST run it in the `UP_HANDSHAKE` state of that DTLS session, one non-blocking `gnutls_handshake()` step per event, with the same error handling as the handshake of a new DTLS session; it MUST NOT loop until the handshake finishes. While the rehandshake runs, packets for that session MUST be sent over CSTP, and CSTP and TUN traffic MUST continue to be processed. A completed rehandshake MUST return the session to `UP_ACTIVE` without making it the other DTLS slot; a failed one ends the DTLS session (REQ-WORKER-NET-009).
+**Strength:** MUST
+**Status:** DERIVED
+**Source:** src/worker-vpn.c:dtls_mainloop()
+**Acceptance:** CI (TUN) — `tests/test-dtls-rehandshake` with `rekey-method = ssl`: (a) a client-initiated DTLS rehandshake completes ("DTLS rehandshake completed") and pings through the tunnel succeed; (b) once the server has received the first record of a later rehandshake, all further UDP between client and server is dropped (`nft` in the client namespace); pings through the tunnel succeed during the following 30 seconds and the worker's ID in `occtl show user` is unchanged.
+**Note:** before this requirement the rehandshake looped on `GNUTLS_E_AGAIN` over the non-blocking socket until it finished or timed out after 60 seconds, and the worker processed no other traffic meanwhile (#774).
+**Links:** REQ-WORKER-NET-006, REQ-WORKER-NET-009, REQ-WORKER-NET-011
+
+### REQ-WORKER-NET-011: A DTLS handshake that does not complete in time ends that DTLS session
+
+**Requirement:** A DTLS handshake, of a new session or a rehandshake (REQ-WORKER-NET-010), that has not completed within the total timeout set by `gnutls_dtls_set_timeouts()` in `setup_dtls_connection()` (60 seconds) MUST end that DTLS session (REQ-WORKER-NET-009), also when the client sends nothing further. `periodic_check()` MUST therefore run a handshake step for every DTLS session in `UP_HANDSHAKE`, so that GnuTLS reports the timeout at most `PERIODIC_CHECK_TIME` seconds after it expires.
+**Strength:** MUST
+**Status:** DERIVED
+**Source:** src/worker-vpn.c:periodic_check(), dtls_mainloop()
+**Acceptance:** CI (TUN) — `tests/test-dtls-rehandshake`, continuing REQ-WORKER-NET-010 (b): (c) within 110 seconds of the rehandshake (the 60 second timeout, `PERIODIC_CHECK_TIME` and the 10 second period of the timer that calls `periodic_check()`) the server logs "error in DTLS handshake" with the GnuTLS timeout error, and the worker's ID is unchanged; (d) after the drop is removed, the client establishes a new DTLS session in that worker.
+**Note:** before this requirement a handshake step ran only when a datagram arrived, so a handshake with a silent client stayed in `UP_HANDSHAKE` until the client set up a new DTLS session.
+**Links:** REQ-WORKER-NET-009, REQ-WORKER-NET-010
+
+### REQ-WORKER-NET-012: CSTP data selects CSTP for outbound VPN traffic
+
+**Requirement:** When processing a CSTP record whose header and length have
+passed validation, if the active DTLS channel is `UP_ACTIVE` and the record
+type is `AC_PKT_DATA` or `AC_PKT_COMPRESSED`, the worker MUST immediately
+mark that DTLS channel `UP_INACTIVE`, independently of the UDP idle age and
+`switch-to-tcp-timeout`. Outbound VPN data MUST use CSTP while DTLS remains
+inactive. CSTP keepalives, DPD requests or responses, and unknown packet
+types MUST NOT by themselves make this channel selection. A client sends
+VPN data over CSTP while DTLS is up only when DTLS stopped working for it
+(e.g. the UDP path is blocked or broken), so that the worker keeps
+serving that client over CSTP instead of sending into a DTLS channel the
+client no longer receives; keepalives and DPD carry no such signal, as
+the client sends them over CSTP also while DTLS works.
+**Strength:** MUST
+**Status:** DERIVED
+**Source:** src/worker-vpn.c:parse_cstp_data(), parse_data(), tls_mainloop(),
+tun_mainloop()
+**Acceptance:** local — with active DTLS and no intervening DTLS record,
+send a correctly framed CSTP data packet, then a negotiated compressed-data
+packet in a separate run; confirm the next outbound VPN data uses CSTP
+without waiting for a UDP idle interval. Check with recent UDP activity
+and a nonzero `switch-to-tcp-timeout`, and with
+`switch-to-tcp-timeout = 0`. Negative: with the outgoing idle switch
+disabled, send CSTP keepalive, DPD request, DPD response and an unknown type
+separately, then confirm outbound VPN data still uses DTLS. No automated
+test currently distinguishes these channel-selection cases.
+**Note:** The independent UDP-idle policy in `tun_mainloop()` remains
+unchanged; a later DTLS record may reactivate DTLS. Framing validation does
+not imply successful decompression or IP-payload validation.
+**Links:** REQ-WORKER-NET-009, REQ-WORKER-NET-010, REQ-WORKER-NET-011
+
+### REQ-WORKER-NET-013 — Built-in CONNECT headers reply X-CSTP-TCP-Keepalive: false
+
+**Requirement:** The worker's reply to every accepted `CONNECT` MUST carry
+`X-CSTP-TCP-Keepalive: false`, and no other value of that header, because
+ocserv does not enable `SO_KEEPALIVE` on the client socket. Headers the
+administrator adds with `custom-header` are not covered.
+**Strength:** MUST
+**Status:** DERIVED
+**Source:** src/worker-vpn.c `connect_handler()`
+**Acceptance:** CI (tun-tests), `tests/test-cstp-tcp-keepalive` — with no
+`custom-header` configured, open a tunnel and check the `CONNECT` reply:
+positive, `X-CSTP-TCP-Keepalive: false` is present; negative,
+`X-CSTP-TCP-Keepalive: true` is absent.
+**Links:** —
+
+### REQ-WORKER-NET-014 — With kernel TLS receive, CSTP packets are split from the decrypted stream
 
 **Requirement:** When GnuTLS has handed the receive direction of the CSTP
 session to the kernel (`gnutls_transport_is_ktls_enabled()` reports
@@ -722,7 +841,7 @@ the server together, are all answered with the payload that was sent
 `cstp-malformed --oversized`).
 **Links:** REQ-PROTO-DATA-001, REQ-WORKER-NET-004, REQ-WORKER-NET-005
 
-### REQ-WORKER-NET-010 — With kernel TLS receive, the worker waits for the client's HTTP requests as a blocking read does
+### REQ-WORKER-NET-015 — With kernel TLS receive, the worker waits for the client's HTTP requests as a blocking read does
 
 **Requirement:** When GnuTLS has handed the receive direction of the
 session to the kernel and `gnutls_record_recv()` fails with
@@ -747,7 +866,7 @@ form, over the same connection, gets the session cookie (`oc-client.py
 login --pause 0.5`). Negative, the same — a client that sends nothing
 after the login form is disconnected when `auth-timeout` (3 s) expires
 (`oc-client.py idle-login`).
-**Links:** REQ-WORKER-NET-005, REQ-WORKER-NET-009
+**Links:** REQ-WORKER-NET-005, REQ-WORKER-NET-014
 
 ## Completeness notes
 
@@ -763,7 +882,7 @@ after the login form is disconnected when `auth-timeout` (3 s) expires
   before `tun_enqueue_write`.]` How many packets or records the event loop
   reads per wakeup is REQ-WORKER-NET-004. The CSTP length check of the
   kernel TLS receive path, which buffers data by that length, is
-  REQ-WORKER-NET-009.
+  REQ-WORKER-NET-014.
 - **`worker-kkdcp.c`** (GSSAPI KKDCP proxying, 334 lines): not examined in
   this pass. `[UNDOCUMENTED: candidate REQ-WORKER-AUTH-* / REQ-WORKER-NET-*
   covering how KKDCP requests are validated/forwarded — this is a

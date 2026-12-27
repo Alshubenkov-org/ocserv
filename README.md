@@ -33,11 +33,12 @@ configuration while ocserv-main will use the previous configuration.
 # Basic build tools
 apt-get install -y build-essential meson ninja-build pkg-config
 # Required
-apt-get install -y libgnutls28-dev libev-dev libreadline-dev libtasn1-bin
+apt-get install -y libgnutls28-dev nettle-dev libev-dev libreadline-dev
 # Required when building from git (see "Building from git" below)
 apt-get install -y protobuf-c-compiler gperf
-# Optional functionality and testing
-apt-get install -y libpam0g-dev liblz4-dev libseccomp-dev \
+# Optional: enable optional features (when found at configure time) and
+# provide the tools needed to run the test suite
+apt-get install -y libtasn1-bin libpam0g-dev liblz4-dev libseccomp-dev \
 	libnl-route-3-dev libkrb5-dev libradcli-dev \
 	libcurl4-gnutls-dev libcjose-dev libjansson-dev liboath-dev \
 	libprotobuf-c-dev libtalloc-dev libllhttp-dev \
@@ -53,11 +54,12 @@ apt-get install -y ronn
 # Basic build tools
 yum install -y meson ninja-build gcc pkgconf-pkg-config
 # Required
-yum install -y gnutls-devel libev-devel readline-devel libtasn1-tools
+yum install -y gnutls-devel nettle-devel libev-devel readline-devel
 # Required when building from git (see "Building from git" below)
 yum install -y protobuf-c-compiler gperf
-# Optional functionality and testing
-yum install -y pam-devel lz4-devel libseccomp-devel \
+# Optional: enable optional features (when found at configure time) and
+# provide the tools needed to run the test suite
+yum install -y libtasn1-tools pam-devel lz4-devel libseccomp-devel \
 	libnl3-devel krb5-devel radcli-devel libcurl-devel cjose-devel \
 	jansson-devel liboath-devel protobuf-c-devel libtalloc-devel \
 	llhttp-devel iperf3 lcov uid_wrapper \
@@ -89,6 +91,48 @@ $ meson test -C build
 
 `meson setup build` configures the build into a `build/` subdirectory.
 `ninja -C build` compiles. `meson test -C build` runs the test suite.
+
+## Running the test suite in a virtual machine
+
+Most tests need root, network namespaces and `/dev/net/tun`; without them they
+are skipped or fail. `contrib/run-test-suite-vng.sh` builds ocserv and runs the
+whole test suite as root inside a [virtme-ng](https://github.com/arighi/virtme-ng)
+(vng) virtual machine under QEMU, without changing the host. It needs Fedora,
+`virtme-ng`, QEMU and access to `/dev/kvm`, and installs the other build and
+test dependencies with `sudo dnf`.
+
+The quick way, from your own shell, shares the host's root filesystem
+(read-only) with the VM and boots the host kernel:
+```
+$ contrib/run-test-suite-vng.sh --host-root
+```
+Missing build and test dependencies are installed on the host.
+
+To isolate the run from the host, give the VM its own Fedora root
+filesystem. Create it once, and refresh it from time to time with the same
+command:
+```
+$ contrib/run-test-suite-vng.sh --build-root
+```
+This installs the dependencies and a kernel into `~/tmp/vng-roots/default/`
+with `sudo dnf --installroot`, then makes you the owner of every file in it.
+Run it as your normal user; the script calls `sudo` itself. Then:
+```
+$ contrib/run-test-suite-vng.sh
+```
+The VM boots that rootfs and its own kernel, and sees no host files except
+the rootfs, the source tree (read-only) and the log directory, so the test
+suite can also be run by a user or tool without access to the rest of the
+host. Without `--build-root`, a run creates the rootfs or adds missing
+packages first; `--no-install` makes it fail instead of running `sudo`. Set
+`VNG_ROOT=<name>` to use `~/tmp/vng-roots/<name>/` instead of `default`.
+
+Run specific tests with `--tests`, and see all options with `--help`:
+```
+$ contrib/run-test-suite-vng.sh --tests test-pass,kerberos
+$ VERBOSE=1 contrib/run-test-suite-vng.sh --tests kerberos
+```
+The results are written to `vng-logs/meson-logs/testlog.txt`.
 
 ## Listing and changing build options
 
@@ -186,20 +230,22 @@ $ certtool --generate-self-signed --load-privkey server-key.pem --outfile server
 ```
 (make sure you enable encryption or signing)
 
-The server reads `/etc/ocserv/ocserv.conf` unless `--config` is given. Start
-from the annotated [sample.config](doc/sample.config), which documents every
-option but references test files by relative paths:
+The server reads `/etc/ocserv/ocserv.conf`, and the drop-in files of
+`/etc/ocserv/ocserv.conf.d/`, unless `--config` is given. Start from the
+annotated [ocserv.conf](doc/ocserv.conf) which documents every option,
+and from the example virtual host in [ocserv.conf.d](doc/ocserv.conf.d/80-www.example.com.conf):
 ```
-# install -d -m 0755 /etc/ocserv
-# install -m 0600 doc/sample.config /etc/ocserv/ocserv.conf
+# install -d -m 0755 /etc/ocserv /etc/ocserv/ocserv.conf.d
+# install -m 0600 doc/ocserv.conf /etc/ocserv/ocserv.conf
 ```
 
 Create a dedicated user and group for the unprivileged worker processes
 (e.g., `ocserv`) and set them in the `run-as-user` and `run-as-group` options.
 Then at least select the authentication method (`auth`), set `server-cert` and
 `server-key` to the absolute paths of your certificate and key, configure the
-address pool, DNS and routes, and remove the example virtual hosts you do not
-use. Check the result with:
+address pool, DNS and routes. Add each virtual host, if any, as a file of
+`/etc/ocserv/ocserv.conf.d/` following the example; ocserv(8) describes how
+drop-in files are named and ordered. Check the result with:
 ```
 # /usr/local/sbin/ocserv --test-config --config /etc/ocserv/ocserv.conf
 ```

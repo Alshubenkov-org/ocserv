@@ -103,8 +103,9 @@ invalidate requirements or use-cases other than the one you set out to change:
 - A requirement that's wrong for reasons unrelated to your change belongs in its own
   dedicated merge request — with rationale and evidence it doesn't break other
   use-cases — not bundled into this one.
-- Run the full local test suite (`ninja -C build test`), not just the test for the
-  area you changed — requirements frequently span files (e.g. config scope/
+- Run the full local test suite (in a VM as described under "Running the Test Suite in
+  a VM" below; avoid `nijna -C build test` as it needs root permissions), not just the test
+  for the area you changed — requirements frequently span files (e.g. config scope/
   inheritance, IPC message contracts) and a regression often shows up as a failure
   in a test you didn't expect to touch.
 - If your change affects config scope, inheritance, or vhost behavior, also run
@@ -210,13 +211,61 @@ OCSERV_TEST_REQUIRE_MPTCP=1  # Fail test-listen-mptcp, not skip it, without MPTC
   (and `random-net2.sh`) instead. Addresses configured on an interface MUST come from
   these; routes, DNS and other data-only addresses MUST use documentation ranges
   (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24, 2001:db8::/32). Enforced by
-  `tests/check-test-addresses.py` (**REQ-GEN-TEST-010**)
+  `tests/check-test-addresses.py` (**REQ-TEST-USE-006**)
 - `tests/certs/` — Test certificates and keys
 - `tests/common.sh` — Shared utilities (requires the `openconnect` client)
-- `tests/*.c` — Unit tests for specific components
+- `tests/*.c` — Unit tests for specific components, and shims, PAM modules and
+  helper programs that shell tests load or run
+- A test that starts ocserv MUST be a shell script sourcing `tests/common.sh`, starting
+  ocserv through its `launch_*` helpers or in the namespaces of `tests/ns.sh`, and taking
+  its port, config, networks and client from the harness (**REQ-TEST-USE-001**)
+- `tests/oc-client.py` — Client for what `openconnect` cannot do or show (server offers,
+  requests a conforming client would not send, malformed HTTP); run it through
+  `oc_client`/`oc_run` of `common.sh` and add a command to it rather than building
+  requests in a test. Python is only for a tool doing a step shell and the existing
+  tools cannot (**REQ-TEST-USE-002**)
 
 New functionality requires both **positive** and **negative** test cases.
 Register new tests in `tests/meson.build`.
+
+### Running the Test Suite in a VM
+
+Most tests need root, network namespaces and `/dev/net/tun`. Without root on
+the host, they skip or fail. `contrib/run-test-suite-vng.sh` runs `meson setup`,
+`ninja` and `meson test` in a virtme-ng (vng) guest instead, where they run as
+root without touching the host (requirements: `doc/requirements/contrib/run-test-suite.md`).
+
+As an agent, run it in rootfs mode with `--no-install`:
+
+```bash
+# Full suite
+contrib/run-test-suite-vng.sh --no-install
+
+# Specific tests (comma-separated, or repeat --tests)
+contrib/run-test-suite-vng.sh --no-install --tests test-pass,kerberos
+
+# Server output in the logs
+VERBOSE=1 contrib/run-test-suite-vng.sh --no-install --tests kerberos
+```
+
+- The guest boots the Fedora rootfs in `~/tmp/vng-roots/default/` and the kernel
+  installed in it. It sees no host files except that rootfs, the source tree
+  (read-only) and the log directory, and needs only QEMU and `/dev/kvm`.
+- Always pass `--no-install`. Building or completing the rootfs runs `sudo dnf`,
+  which an agent cannot do. If the script reports that the rootfs is missing
+  or lacks packages, stop and ask the user to run
+  `contrib/run-test-suite-vng.sh --build-root`. Do not try to work around it.
+- Do not use `--host-root`. It shares the host's root filesystem and is meant
+  for the user's own shell.
+- Results are in `vng-logs/meson-logs/testlog.txt`; the krb5 daemon logs from
+  `tests/kerberos` are copied next to it. The script's exit status is the test
+  suite's.
+- `VERBOSE`, `COVERAGE`, `ISOLATE_WORKERS`, `DISABLE_ASAN_BROKEN_TESTS` and
+  `OCSERV_TEST_REQUIRE_MPTCP` are forwarded to the tests. Other variables are not.
+- A full run takes several minutes; run it in the background and wait for it to
+  finish rather than polling.
+- After changing `contrib/run-test-suite-vng.sh` itself, run
+  `contrib/test-run-test-suite-vng.sh` (no VM, no root).
 
 ---
 
@@ -261,8 +310,8 @@ Register new tests in `tests/meson.build`.
 
 - `ocserv.8.md` — Main server man page; authoritative description of all configuration
   options, their defaults, and expected behavior
-- `sample.config` — Annotated reference configuration; authoritative for option scope
-  and default values
+- `ocserv.conf` (also `sample.config`) and `ocserv.conf.d/` — Annotated reference
+  configuration and its example drop-in; authoritative for option scope and default values
 - `ocpasswd.8.md` — Password management tool man page
 - `occtl.8.md` — Control and monitoring tool man page
 
@@ -350,12 +399,14 @@ defaults that change behavior. Every configurable behavior must be expressible i
 
 ### Code Style
 
-See **REQ-GEN-STYLE-001** through **REQ-GEN-STYLE-006** for the normative
+See **REQ-GEN-STYLE-001** through **REQ-GEN-STYLE-007** for the normative
 rules. In brief:
 
 - C99 standard; Linux kernel coding style (tabs, 8-space tab width, 80-column limit)
 - `clang-format --dry-run -Werror` must pass on all files under `src/` and `tests/`
 - Header guards: `#ifndef FILENAME_H` / `#define FILENAME_H` / `#endif /* FILENAME_H */`
+- License header (recommended, see `CONTRIBUTING.md`): a new file starts with
+  `SPDX-License-Identifier: GPL-2.0-or-later`, optionally followed by a copyright line
 - `#ifdef` in function bodies: ≤ 1 nesting level, ≤ 5 lines per branch; optional
   features use the stub pattern; `#endif` always annotated
 - Struct tags and typedefs end in `_st`; legacy `_ctx` names are tolerated, but
@@ -366,15 +417,20 @@ rules. In brief:
   are never re-implemented, at any size — call, generalize, or share the existing
   code
 - In new or modified code, parenthesize sub-expressions that use a different
-  operator than the one applied to them (`(a > (b / 2)) ? b : (a * 2)`); do not
-  reformat untouched code for this
+  operator than the one applied to them (`return (a > (b / 2)) ? b : (a * 2);`);
+  do not reformat untouched code for this
+- For readability, test conditions in `if`/`else`, not in values: no comparison,
+  `&&` or `||` in an assignment, initializer, `return` or call argument
+  (`return x == 0;` becomes an `if`); `!` alone is fine; `?:` only as a whole
+  `return` value with a simple condition; turn a version test into a named
+  boolean once (`empty_value_clears`), and pass that
 - **Comments:** Prefer self-documenting code. Add a comment only when the *why* is
   non-obvious: a hidden constraint, a protocol expectation, or a workaround. Do not
   comment what the code does; well-named identifiers already do that.
 
 ### Testing New Functionality
 
-See **REQ-GEN-TEST-001** and **REQ-GEN-TEST-002** (`doc/requirements/internal/testing.md`)
+See **REQ-TEST-MR-001** and **REQ-TEST-MR-002** (`doc/requirements/internal/testing.md`)
 for the normative rules. In brief:
 
 - Write a **positive test** and a **negative test** for every feature or fix.
@@ -443,7 +499,9 @@ Before working on a subsystem, read the relevant doc:
 - [ ] `clang-format --dry-run -Werror` passes on every modified file under `src/` and `tests/`
 - [ ] `ninja -C build` succeeds
 - [ ] Relevant test passes: `meson test -C build <test-name>`
-- [ ] Full suite passes: `ninja -C build test` (no regressions in unrelated tests)
+- [ ] Full suite passes: `ninja -C build test`, or
+      `contrib/run-test-suite-vng.sh --no-install` when you lack root
+      (no regressions in unrelated tests)
 - [ ] Existing `doc/requirements/` entries touching the changed files/functions
       still hold (none silently contradicted)
 - [ ] Every commit has `Signed-off-by:`
@@ -465,15 +523,6 @@ and includes a cross-compilation job (i386/Debian). CI also checks:
 
 - `Signed-off-by` on all commits
 - `clang-format` on all `src/` and `tests/` files (excluding generated and vendored code)
-
-To run CI jobs locally with podman/docker:
-
-```bash
-./run-ci-local.sh quick    # Fast validation
-./run-ci-local.sh debian   # Single platform
-./run-ci-local.sh core     # Core platforms
-./run-ci-local.sh all      # Full matrix (~1–2 hours)
-```
 
 ---
 

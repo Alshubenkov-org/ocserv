@@ -17,7 +17,7 @@
 
 /* Unit test for cstp_recv_stream_packet(), which splits CSTP packets out of
  * what gnutls_record_recv() returns when the kernel decrypts the TLS records
- * (kTLS, REQ-WORKER-NET-009): there, one read returns several records, the
+ * (kTLS, REQ-WORKER-NET-014): there, one read returns several records, the
  * last one possibly in part. kTLS cannot be enabled on the socketpair used
  * here, so the peer writes the CSTP stream in TLS records of random sizes
  * instead: packets start and end anywhere in the records that are read. */

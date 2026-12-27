@@ -31,6 +31,7 @@
 #include <talloc.h>
 #include <sys/stat.h>
 #include "common/common.h"
+#include "gnulib/cloexec.h"
 
 #include "ccan/htable/htable.h"
 #include "ccan/hash/hash.h"
@@ -167,6 +168,24 @@ cleanup:
 	}
 }
 
+/* Removes the entries of the files whose name begins with @prefix, so that
+ * a file no longer in use is not handed to the processes started later */
+void snapshot_remove_prefix(struct snapshot_t *snapshot, const char *prefix)
+{
+	struct htable_iter iter;
+	size_t len = strlen(prefix);
+	snapshot_entry_t *entry = htable_first(&snapshot->ht, &iter);
+
+	while (entry != NULL) {
+		if (strncmp(entry->name, prefix, len) == 0) {
+			htable_delval(&snapshot->ht, &iter);
+			close(entry->fd);
+			talloc_free(entry);
+		}
+		entry = htable_next(&snapshot->ht, &iter);
+	}
+}
+
 void snapshot_terminate(struct snapshot_t *snapshot)
 {
 	struct htable_iter iter;
@@ -178,6 +197,22 @@ void snapshot_terminate(struct snapshot_t *snapshot)
 		talloc_free(entry);
 		entry = htable_next(&snapshot->ht, &iter);
 	}
+}
+
+/* Lets the snapshot descriptors survive an exec; only for the child that
+ * executes the worker, which receives them by number (REQ-CONFIG-SEC-003) */
+int snapshot_set_inheritable(struct snapshot_t *snapshot)
+{
+	struct htable_iter iter;
+	snapshot_entry_t *entry = htable_first(&snapshot->ht, &iter);
+
+	while (entry != NULL) {
+		if (set_cloexec_flag(entry->fd, false) < 0)
+			return -1;
+		entry = htable_next(&snapshot->ht, &iter);
+	}
+
+	return 0;
 }
 
 int snapshot_create(struct snapshot_t *snapshot, const char *filename)
@@ -202,7 +237,7 @@ int snapshot_create(struct snapshot_t *snapshot, const char *filename)
 	}
 
 	umask(006);
-	fd_out = mkstemp(tmp_file_name);
+	fd_out = mkostemp(tmp_file_name, O_CLOEXEC);
 	if (fd_out == -1) {
 		int err = errno;
 

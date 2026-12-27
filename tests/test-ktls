@@ -18,7 +18,7 @@
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #
 
-# Kernel TLS (#766, REQ-WORKER-NET-005, -009, -010). The server runs with a
+# Kernel TLS (#766, REQ-WORKER-NET-005, -014, -015). The server runs with a
 # GnuTLS configuration that enables kTLS. The test exits with 77 if
 # gnutls-cli, with the same configuration, completes a handshake with the
 # server without getting kTLS on its own connection (GnuTLS built without

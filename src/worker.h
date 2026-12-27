@@ -449,6 +449,7 @@ int complete_vpn_info(worker_st *ws, struct vpn_st *vinfo);
 
 int send_tun_mtu(worker_st *ws, unsigned int mtu);
 int handle_commands_from_main(struct worker_st *ws);
+void dtls_set_socket(struct dtls_st *dtls, int fd, UdpFdMsg *msg);
 int disable_system_calls(struct worker_st *ws);
 void ocsigaltstack(struct worker_st *ws);
 
@@ -493,10 +494,5 @@ int parse_proxy_proto_header(struct worker_st *ws, int fd);
 void cookie_authenticate_or_exit(worker_st *ws);
 
 int add_owasp_headers(worker_st *ws);
-
-/* after that time (secs) of inactivity in the UDP part, connection switches to
- * TCP (if activity occurs there).
- */
-#define UDP_SWITCH_TIME 15
 
 #endif

@@ -459,7 +459,7 @@ at `LOG_INFO` and returns -1 (closes connection — confirmed: callers of
 `internal/worker.md`'s main I/O loop description). When GnuTLS has handed the
 receive direction to the kernel (kTLS), record boundaries are not visible to
 the worker, which delimits frames by their length field instead
-(REQ-WORKER-NET-009): the magic bytes, byte 7, and a frame size of at most
+(REQ-WORKER-NET-014): the magic bytes, byte 7, and a frame size of at most
 2^14 bytes (one TLS record) are checked as soon as the header has arrived, and
 a violation closes the connection ("unexpected CSTP header"), but a frame
 split across records, or several frames in one record, are not detected
@@ -473,7 +473,7 @@ OC-PROTO itself does not mandate the close-on-violation behavior (it is silent);
 OCSERV's choice (close) is the only behavior on record from any source, so there
 is no competing variant — this is "MAJORITY of 1 source that addresses the
 question at all."
-**Links**: REQ-PROTO-CONN-006, REQ-WORKER-NET-009
+**Links**: REQ-PROTO-CONN-006, REQ-WORKER-NET-014
 
 ### REQ-PROTO-DATA-002
 **Requirement**: The CSTP/DTLS payload type byte MUST be one of `0x00` (DATA),
@@ -900,8 +900,9 @@ AC-CLIENT-AUTH-012, AC-CLIENT-AUTH-013, REQ-PROTO-AUTH-005
 additionally serve a fixed set of Cisco-ASA-portal-mimicking URLs
 (`/profiles/*`, `/VPNManifest.xml`, `/1/*`, `/+CSCOT+/*`, `/logout`) and MUST,
 when `xml_config_file` is configured, (a) append a `<vpn-profile-manifest>` XML
-fragment referencing `/profiles/<xml_config_file>` to the auth-success body, and
-(b) set a `webvpnc=` cookie advertising the same profile URI and a SHA1 hash.
+fragment referencing `/profiles/<name>`, `<name>` being the file name of
+`xml_config_file`, to the auth-success body, and (b) set a `webvpnc=` cookie
+advertising the same profile URI and a SHA1 hash.
 `/profiles/<anything>` always serves the single configured `xml_config_file`
 regardless of the URL suffix (confirmed: no path-traversal exposure via this
 mechanism, since the suffix is not used for file selection at all).
@@ -1088,6 +1089,11 @@ implementation to support both.
 **Acceptance**: with `compression = true` and no `compression-algo-priority`
 override, both `oc-lz4` and `lzs` are available for negotiation (subject to
 `no_compress_limit`, `src/config.c:785-786`, `DEFAULT_NO_COMPRESS_LIMIT`).
+Compressing an LZS packet produces the same bytes regardless of previously
+compressed packets: reordering, duplicating or omitting other packets MUST
+NOT change its output. Each compressed packet decompresses independently,
+including when packets are received out of order or some are lost
+(`tests/lzs-order.c`).
 **Divergence**: classified MAJORITY (not UNIVERSAL) because "support both" is
 OCSERV's choice, not a cross-source agreement — OC-PROTO names them but a
 hypothetical implementation supporting only one would not violate OC-PROTO.

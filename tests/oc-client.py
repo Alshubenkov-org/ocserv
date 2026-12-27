@@ -323,9 +323,10 @@ def cstp_record(payload, packet_type=AC_PKT_DATA):
 
 class Tunnel:
     """A tunnel opened with a CONNECT that carries a session cookie, over
-    which IPv4 packets travel in CSTP records."""
+    which IPv4 packets travel in CSTP records. Each (name, value) of
+    extra_headers is added to the CONNECT request."""
 
-    def __init__(self, server, cookie):
+    def __init__(self, server, cookie, extra_headers=()):
         self.server = server
         server.conn.connect()
         self.tls = server.conn.sock
@@ -336,7 +337,10 @@ class Tunnel:
                    "X-CSTP-Version: 1\r\n"
                    "X-CSTP-Hostname: cstp-burst\r\n"
                    "X-CSTP-Address-Type: IPv4\r\n"
-                   "\r\n" % (server.conn.host, server.user_agent, cookie))
+                   "%s"
+                   "\r\n" % (server.conn.host, server.user_agent, cookie,
+                             "".join("%s: %s\r\n" % h
+                                     for h in extra_headers)))
         first, _, headers = request.partition("\r\n")
         server.trace(">", first, headers.replace("\r\n", "\n"))
         self.tls.sendall(request.encode())
@@ -566,6 +570,9 @@ def cmd_login(server, args):
 
 @command("connect",
          *LOGIN_ARGS,
+         arg("--dtls-ciphers", metavar="LIST",
+             help="ask for legacy DTLS: send X-DTLS-CipherSuite: LIST, "
+             "sent as given even if the server supports none of it"),
          arg("--hold", type=float, default=0,
              help="seconds to keep the tunnel open after printing the "
              "headers"))
@@ -581,8 +588,14 @@ def cmd_connect(server, args):
     result = cmd_login(server, args)
     if result != OK:
         return result
+    headers = []
+    if args.dtls_ciphers is not None:
+        # the server offers no DTLS to a client that sends no master
+        # secret, so a cipher list alone would never be answered
+        headers = [("X-DTLS-Master-Secret", os.urandom(48).hex()),
+                   ("X-DTLS-CipherSuite", args.dtls_ciphers)]
     try:
-        tun = Tunnel(server, server.cookies["webvpn"])
+        tun = Tunnel(server, server.cookies["webvpn"], headers)
     except ConnectRefused as e:
         server.report(str(e))
         return REFUSED
@@ -729,14 +742,19 @@ def cmd_cstp_echo(server, args):
     to back, each record in its own TLS record. The worker reads the one
     record there is, and must then go back to its event loop to forward
     the reply from the TUN device. Succeeds if every request is answered
-    within the timeout, refuses if one is not."""
+    within the timeout, refuses if one is not, or if a data packet which
+    is neither IPv4 nor IPv6 arrives."""
     tun = Tunnel(server, args.cookie)
     ident = os.getpid() & 0xFFFF
     replies = set()
+    non_ip = []
 
     def answered(seqs, what):
         def handle(packet_type, payload):
-            if packet_type == AC_PKT_DATA:
+            if packet_type == AC_PKT_DATA and \
+                    (not payload or (payload[0] >> 4) not in (4, 6)):
+                non_ip.append(payload[:8].hex())
+            elif packet_type == AC_PKT_DATA:
                 seq = echo_reply_seq(payload, args.target, tun.address,
                                      ident)
                 if seq is not None:
@@ -759,6 +777,10 @@ def cmd_cstp_echo(server, args):
     tun.send(tun.echo_requests(args.target, ident, burst))
     if not answered(burst, "%d echo requests sent back to back"
                     % args.count):
+        return REFUSED
+    if non_ip:
+        server.report("%d data packet(s) neither IPv4 nor IPv6, starting %s"
+                      % (len(non_ip), ", ".join(non_ip)))
         return REFUSED
     return OK
 

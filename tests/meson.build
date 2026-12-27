@@ -50,6 +50,8 @@ unit_tests = {
   'proxyproto-v2':  {'src': ['proxyproto-v2.c'], 'args': [], 'timeout': 30},
   'route-sanity-check': {'src': ['route-sanity-check.c'], 'args': ['-DUNDER_TEST'], 'timeout': 30},
   'sec-mod-instance': {'src': ['sec-mod-instance.c'], 'args': [], 'timeout': 30},
+  'lzs-diff':       {'src': ['lzs-diff.c', 'lzs-ref.c', '../src/lzs.c'], 'args': [], 'timeout': 300},
+  'lzs-order':      {'src': ['lzs-order.c', '../src/lzs.c'], 'args': [], 'timeout': 30},
 }
 
 foreach name, cfg : unit_tests
@@ -89,7 +91,7 @@ if maxmind_dep.found() and python3.found()
 endif
 
 # cstp-stream: CSTP packets split from a TLS byte stream, as with kernel TLS
-# (REQ-WORKER-NET-009). Textually includes tlslib.c so that the static
+# (REQ-WORKER-NET-014). Textually includes tlslib.c so that the static
 # cstp_recv_stream_packet() is accessible from the test.
 cstp_stream_exe = executable('cstp-stream', 'cstp-stream.c',
   dependencies: test_base_deps + [gnutls_dep],
@@ -191,14 +193,15 @@ if have_cwrap
   test_env.set('SYSLOG_SHIM', syslog_shim.full_path())
 
   cwrap_scripts = [
-    'test-pass', 'test-pass-cert', 'test-pass-cert-rfc822name',
+    'test-pass', 'test-profile-name', 'test-pass-cert', 'test-pass-cert-rfc822name',
     'test-cert', 'test-group-pass', 'test-pass-group-cert',
     'test-pass-group-cert-no-pass', 'test-sighup',
     'test-enc-key', 'test-sighup-key-change',
     'test-san-cert', 'test-pass-opt-cert',
-    'test-cert-opt-pass',
+    'test-cert-opt-pass', 'test-log-sensitive',
     'haproxy-auth', 'test-maintenance', 'resumption',
     'test-group-name', 'flowcontrol', 'banner', 'invalid-configs',
+    'test-config-dropins',
     'haproxy-proxyproto', 'haproxy-proxyproto-v1',
     'drain-server', 'drain-server-fail',
     'test-ignore-querystring-of-post',
@@ -328,7 +331,8 @@ endif
 # tun tests (require /dev/net/tun)
 if get_option('tun-tests')
   foreach s : ['no-route-default', 'no-route-group', 'test-route-default',
-               'test-fw-env-routes']
+               'test-fw-env-routes', 'test-legacy-dtls-ciphers',
+               'test-cstp-tcp-keepalive']
     test(s, find_program(s),
       env:     test_env,
       timeout: 180,
@@ -376,11 +380,13 @@ if get_option('root-tests')
     'test-user-config', 'test-append-routes', 'test-ban',
     'multiple-routes', 'json', 'test-udp-listen-host',
     'test-max-same-1', 'test-vhost-udp-port-inheritance',
-    'apple-ios', 'ipv6-iface', 'test-no-udp',
+    'apple-ios', 'ipv6-iface', 'tun-non-ip', 'test-no-udp',
     'test-cstp-send-hang', 'test-cstp-burst', 'test-mtu-connect',
     'disconnect-user', 'disconnect-user2', 'terminate-commands',
     'ping-leases', 'test-ban-local', 'test-client-bypass-protocol',
-    'ipv6-small-net', 'test-camouflage', 'test-camouflage-norealm',
+    'ipv6-small-net', 'ipv6-lease-random', 'test-ip-stable-cookie-reconnect',
+    'test-camouflage',
+    'test-camouflage-norealm',
     'vhost-traffic', 'defvhost-traffic', 'test-ktls',
     'test-occtl', 'test-occtl-commands', 'no-ipv6-ocv3',
     'test-config-per-group', 'test-config-per-group-url-pass',
@@ -388,6 +394,8 @@ if get_option('root-tests')
     'terminate-user-multi-secmod', 'test-occtl-fd-inherit',
     'test-rekey-tls13', 'test-rekey-tls12', 'test-listen-mptcp',
     'test-listen-mptcp-fallback', 'test-listen-families',
+    'test-dtls-error-fallback', 'test-dtls-port-change',
+    'test-dtls-rehandshake',
   ]
 
   foreach s : root_scripts

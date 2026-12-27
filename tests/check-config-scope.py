@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """
-Validate that [scope:] annotations in doc/sample.config are consistent
+Validate that [scope:] annotations in doc/ocserv.conf (also doc/sample.config) and
+the drop-ins of doc/ocserv.conf.d/ are consistent
 with the actual config parsing code in src/config.c and src/sup-config/file.c.
 
 Scope vocabulary:
@@ -31,6 +32,12 @@ Checks performed:
   (j) Every option in src/sup-config/file.c is named in the list of options
       allowed in per-user and per-group files, above config-per-user in
       sample.config.
+  (k) cfg_ini_handler() and read_list_option() in config.c change a list
+      (an option that may be given multiple times) only with READ_LIST or
+      READ_STRINGS, which clear it on an empty value (REQ-CONFIG-CFG-014).
+  (l) The options read_list_option() reads are those that the description
+      of config-version in sample.config lists as cleared by an empty value.
+  (m) tests/config-inherit.c clears each of them with an empty value.
 
 Exit code: 0 on success, 1 if any errors are found.
 """
@@ -42,8 +49,10 @@ import os
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(SCRIPT_DIR)
 
-SAMPLE_CONFIG = os.path.join(ROOT, "doc", "sample.config")
+SAMPLE_CONFIG = os.path.join(ROOT, "doc", "ocserv.conf")
+SAMPLE_DROPINS = os.path.join(ROOT, "doc", "ocserv.conf.d")
 CONFIG_C = os.path.join(ROOT, "src", "config.c")
+CONFIG_INHERIT_C = os.path.join(ROOT, "tests", "config-inherit.c")
 SUP_CONFIG_FILE = os.path.join(ROOT, "src", "sup-config", "file.c")
 VPN_H = os.path.join(ROOT, "src", "vpn.h")
 
@@ -51,6 +60,16 @@ VPN_H = os.path.join(ROOT, "src", "vpn.h")
 def read_file(path):
     with open(path, "r") as f:
         return f.read()
+
+
+def read_sample_config():
+    """The sample configuration file followed by its drop-ins, in the order
+    ocserv reads them (sample.config is a link to it)"""
+    names = sorted(n for n in os.listdir(SAMPLE_DROPINS)
+                   if n.endswith(".conf") and not n.startswith("."))
+    return "\n".join([read_file(SAMPLE_CONFIG)] +
+                     [read_file(os.path.join(SAMPLE_DROPINS, n))
+                      for n in names])
 
 
 # ---------------------------------------------------------------------------
@@ -141,12 +160,61 @@ SPELLINGS = {
 # ---------------------------------------------------------------------------
 # Step 3b: Parse src/config.c — options read by cfg_ini_handler()
 # ---------------------------------------------------------------------------
+def function_body(text, signature):
+    start = text.index(signature)
+    return text[start:text.index("\n}\n", start)]
+
+
+OPTION_NAME = re.compile(r'strcmp\s*\(\s*name\s*,\s*"([^"]+)"')
+
+
 def extract_config_options(text):
-    """Return set of option names cfg_ini_handler() reads."""
-    start = text.index("static int cfg_ini_handler(")
-    end = text.index("\n}\n", start)
-    pattern = re.compile(r'strcmp\s*\(\s*name\s*,\s*"([^"]+)"')
-    return set(pattern.findall(text[start:end]))
+    """Return set of option names cfg_ini_handler() reads: those it compares
+    by name, and those of read_list_option(), which it calls first."""
+    return (set(OPTION_NAME.findall(
+                function_body(text, "static int cfg_ini_handler("))) |
+            extract_list_options(text))
+
+
+def extract_list_options(text):
+    """Return the option names read_list_option() reads."""
+    options = set(OPTION_NAME.findall(
+        function_body(text, "static int read_list_option(")))
+    if not options:
+        raise SystemExit("check-config-scope: no options found in "
+                         "read_list_option() in src/config.c")
+    return options
+
+
+LIST_MACROS = re.compile(r'\b(?:READ_LIST|READ_STRINGS)\s*\(')
+# a list is changed through its count, or by a function that adds to it
+LIST_CHANGE = re.compile(
+    r'(?:->|\.)(?:n_\w+|\w+_size)\b|'
+    r'\b(?:_add_multi_line_val|add_list_value|add_ports|cfg_parse_ports|'
+    r'read_select_group|add_select_group|clear_select_groups|add_group)\s*\(')
+
+
+def without_list_macros(body):
+    """Return body without the calls of READ_LIST and READ_STRINGS."""
+    out, i = [], 0
+    while True:
+        m = LIST_MACROS.search(body, i)
+        if m is None:
+            return "".join(out + [body[i:]])
+        out.append(body[i:m.start()])
+        depth, i = 1, m.end()
+        while depth:
+            depth += {"(": 1, ")": -1}.get(body[i], 0)
+            i += 1
+
+
+def extract_cleared_list(text):
+    """Return the options the description of config-version says an empty
+    value clears, or None if it is not found."""
+    m = re.search(r'given multiple times\s*\n#\s*\(([^)]*)\)', text)
+    if m is None:
+        return None
+    return {w.strip() for w in re.sub(r'\n#', ' ', m.group(1)).split(",")}
 
 
 # ---------------------------------------------------------------------------
@@ -292,7 +360,7 @@ def extract_static_vhost_fields(text):
 def main():
     errors = []
 
-    sample_text = read_file(SAMPLE_CONFIG)
+    sample_text = read_sample_config()
     config_c_text = read_file(CONFIG_C)
     sup_config_text = read_file(SUP_CONFIG_FILE)
     vpn_h_text = read_file(VPN_H)
@@ -459,6 +527,42 @@ def main():
                     f"from the per-user/per-group option list in "
                     f"sample.config"
                 )
+
+    # (k) A list changes only through READ_LIST/READ_STRINGS
+    for func in ("static int cfg_ini_handler(", "static int read_list_option("):
+        body = without_list_macros(function_body(config_c_text, func))
+        for m in LIST_CHANGE.finditer(body):
+            errors.append(
+                f"config.c: {func[len('static int '):-1]}() changes a list "
+                f"with '{m.group(0).strip()}' outside READ_LIST or "
+                f"READ_STRINGS, so an empty value would not clear it"
+            )
+
+    # (l) read_list_option() reads the options documented as clearable
+    list_opts = {SPELLINGS.get(o, o) for o in extract_list_options(config_c_text)}
+    cleared = extract_cleared_list(sample_text)
+    if cleared is None:
+        errors.append("sample.config: the list of options an empty value "
+                      "clears, in the description of config-version, was "
+                      "not found")
+    else:
+        for opt in sorted(list_opts - cleared):
+            errors.append(f"config.c: read_list_option() reads '{opt}' but "
+                          f"the description of config-version in "
+                          f"sample.config does not list it")
+        for opt in sorted(cleared - list_opts):
+            errors.append(f"sample.config: config-version lists '{opt}' "
+                          f"but read_list_option() does not read it")
+
+    # (m) Each list option is cleared in tests/config-inherit.c
+    inherit_text = read_file(CONFIG_INHERIT_C)
+    for opt in sorted(list_opts):
+        names = [o for o in extract_list_options(config_c_text)
+                 if SPELLINGS.get(o, o) == opt]
+        if not any(re.search(r'"' + re.escape(n) + r' =( \\"\\")?\\n"',
+                             inherit_text) for n in names):
+            errors.append(f"tests/config-inherit.c: no test clears '{opt}' "
+                          f"with an empty value")
 
     # Report
     if errors:

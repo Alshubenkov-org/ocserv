@@ -145,6 +145,10 @@ static void set_net_priority(worker_st *ws, int fd, int priority);
 static void set_socket_timeout(worker_st *ws, int fd);
 
 static void link_mtu_set(worker_st *ws, struct dtls_st *dtls, unsigned int mtu);
+static int dtls_fail(worker_st *ws, struct dtls_st *dtls, const char *op,
+		     int err);
+static int dtls_mainloop(worker_st *ws, struct dtls_st *dtls,
+			 struct timespec *tnow);
 
 static int test_for_tcp_health_probe(struct worker_st *ws);
 
@@ -1552,9 +1556,8 @@ static int periodic_check(worker_st *ws, struct timespec *tnow,
 		ws->buffer[0] = AC_PKT_DPD_OUT;
 
 		ret = dtls_send(DTLS_ACTIVE(ws), ws->buffer, data_mtu + 1);
-		DTLS_FATAL_ERR_CMD(ret, exit_worker_reason(ws, REASON_ERROR));
-
-		if (now - ws->last_msg_udp > DPD_MAX_TRIES * dpd) {
+		if (dtls_fail(ws, DTLS_ACTIVE(ws), "send", ret) == 0 &&
+		    now - ws->last_msg_udp > DPD_MAX_TRIES * dpd) {
 			oclog(ws, LOG_ERR,
 			      "have not received UDP message or DPD for very long; disabling UDP port");
 			DTLS_ACTIVE(ws)->udp_state = UP_INACTIVE;
@@ -1592,6 +1595,13 @@ static int periodic_check(worker_st *ws, struct timespec *tnow,
 			link_mtu_set(ws, DTLS_ACTIVE(ws), max);
 		}
 	}
+
+	/* GnuTLS reports a handshake timeout only from a handshake step,
+	 * and a silent client triggers none (REQ-WORKER-NET-011) */
+	if (DTLS_ACTIVE(ws)->udp_state == UP_HANDSHAKE)
+		dtls_mainloop(ws, DTLS_ACTIVE(ws), tnow);
+	if (DTLS_INACTIVE(ws)->udp_state == UP_HANDSHAKE)
+		dtls_mainloop(ws, DTLS_INACTIVE(ws), tnow);
 
 cleanup:
 	ws->last_periodic_check = now;
@@ -1672,6 +1682,53 @@ static void dtls_stop(struct dtls_st *dtls)
 	}
 }
 
+/* Main forwards a new socket for an established session when the client's
+ * address changes; its watcher moves to that socket before the old one is
+ * closed, and stays paused if tun_enqueue_write() paused it
+ * (REQ-WORKER-NET-007).
+ */
+void dtls_set_socket(struct dtls_st *dtls, int fd, UdpFdMsg *msg)
+{
+	int watching = ev_is_active(&dtls->io);
+
+	if (watching)
+		ev_io_stop(worker_loop, &dtls->io);
+	if (dtls->dtls_tptr.fd != -1)
+		close(dtls->dtls_tptr.fd);
+	if (dtls->dtls_tptr.msg != NULL)
+		udp_fd_msg__free_unpacked(dtls->dtls_tptr.msg, NULL);
+
+	dtls->dtls_tptr.msg = msg;
+	dtls->dtls_tptr.fd = fd;
+
+	ev_io_set(&dtls->io, fd, EV_READ);
+	if (watching)
+		ev_io_start(worker_loop, &dtls->io);
+}
+
+/* DTLS only supplements CSTP: a fatal error ends the DTLS session, its
+ * traffic goes over CSTP, and the client may set up a new DTLS session
+ * (REQ-WORKER-NET-009). Returns 1 if the session was ended, 0 otherwise.
+ */
+static int dtls_fail(worker_st *ws, struct dtls_st *dtls, const char *op,
+		     int err)
+{
+	if (err >= 0 || gnutls_error_is_fatal(err) == 0)
+		return 0;
+
+	if (err == GNUTLS_E_FATAL_ALERT_RECEIVED)
+		oclog(ws, LOG_ERR, "error in DTLS %s: %s: %s", op,
+		      gnutls_strerror(err),
+		      gnutls_alert_get_name(
+			      gnutls_alert_get(dtls->dtls_session)));
+	else
+		oclog(ws, LOG_ERR, "error in DTLS %s: %s", op,
+		      gnutls_strerror(err));
+
+	dtls_stop(dtls);
+	return 1;
+}
+
 /* Returns 1 if a DTLS record was read, 0 if none was, and a negative value
  * on error. */
 static int dtls_mainloop(worker_st *ws, struct dtls_st *dtls,
@@ -1688,7 +1745,10 @@ static int dtls_mainloop(worker_st *ws, struct dtls_st *dtls,
 		oclog(ws, LOG_TRANSFER_DEBUG, "received %d byte(s) (DTLS)",
 		      ret);
 
-		DTLS_FATAL_ERR_CMD(ret, exit_worker_reason(ws, REASON_ERROR));
+		if (dtls_fail(ws, dtls, "receive", ret)) {
+			ret = 0;
+			goto cleanup;
+		}
 
 		if (ret == 0) {
 			oclog(ws, LOG_INFO,
@@ -1699,8 +1759,9 @@ static int dtls_mainloop(worker_st *ws, struct dtls_st *dtls,
 			    tnow->tv_sec - dtls->last_dtls_rehandshake <
 				    WSRCONFIG(ws)->rekey_time / 2) {
 				oclog(ws, LOG_INFO,
-				      "client requested DTLS rehandshake too soon");
-				ret = -1;
+				      "client requested DTLS rehandshake too soon; ending the DTLS session");
+				dtls_stop(dtls);
+				ret = 0;
 				goto cleanup;
 			}
 
@@ -1710,17 +1771,12 @@ static int dtls_mainloop(worker_st *ws, struct dtls_st *dtls,
 			oclog(ws, LOG_DEBUG,
 			      "client requested rehandshake on DTLS channel");
 
-			do {
-				ret = gnutls_handshake(dtls->dtls_session);
-			} while (ret == GNUTLS_E_AGAIN ||
-				 ret == GNUTLS_E_INTERRUPTED);
-
-			GNUTLS_ALERT_PRINT(ws, dtls->dtls_session, ret);
-			DTLS_FATAL_ERR_CMD(
-				ret, exit_worker_reason(ws, REASON_ERROR));
-			oclog(ws, LOG_DEBUG, "DTLS rehandshake completed");
-
+			/* the ClientHello is already buffered by GnuTLS, so
+			 * the first step cannot wait for a socket event
+			 * (REQ-WORKER-NET-010) */
 			dtls->last_dtls_rehandshake = tnow->tv_sec;
+			dtls->udp_state = UP_HANDSHAKE;
+			goto hsk_restart;
 		} else if (ret >= 1) {
 			received = 1;
 			/* where we receive any DTLS UDP packet we reset the state
@@ -1747,7 +1803,8 @@ static int dtls_mainloop(worker_st *ws, struct dtls_st *dtls,
 	case UP_SETUP:
 		ret = setup_dtls_connection(ws, dtls);
 		if (ret < 0) {
-			ret = -1;
+			dtls_stop(dtls);
+			ret = 0;
 			goto cleanup;
 		}
 
@@ -1759,25 +1816,28 @@ static int dtls_mainloop(worker_st *ws, struct dtls_st *dtls,
 	case UP_HANDSHAKE:
 hsk_restart:
 		ret = gnutls_handshake(dtls->dtls_session);
-		if (ret < 0 && gnutls_error_is_fatal(ret) != 0) {
-			if (ret == GNUTLS_E_FATAL_ALERT_RECEIVED)
-				oclog(ws, LOG_ERR,
-				      "error in DTLS handshake: %s: %s",
-				      gnutls_strerror(ret),
-				      gnutls_alert_get_name(gnutls_alert_get(
-					      dtls->dtls_session)));
-			else
-				oclog(ws, LOG_ERR,
-				      "error in DTLS handshake: %s",
-				      gnutls_strerror(ret));
-			dtls_stop(dtls);
+		if (dtls_fail(ws, dtls, "handshake", ret))
 			break;
-		}
 
 		if (ret == GNUTLS_E_LARGE_PACKET) {
 			/* adjust mtu */
 			mtu_not_ok(ws, dtls);
 			goto hsk_restart;
+		} else if (ret == GNUTLS_E_GOT_APPLICATION_DATA) {
+			/* in a rehandshake, a data record of the current
+			 * epoch; drop it as a lost datagram */
+			ret = dtls_recv_packet(dtls, &data, &packet);
+			packet_deinit(packet);
+			packet = NULL;
+			if (ret > 0)
+				goto hsk_restart;
+			dtls_fail(ws, dtls, "receive", ret);
+			break;
+		} else if (ret == 0 && dtls == DTLS_ACTIVE(ws)) {
+			/* a rehandshake; new sessions start in the inactive
+			 * slot (UP_SETUP) */
+			dtls->udp_state = UP_ACTIVE;
+			oclog(ws, LOG_DEBUG, "DTLS rehandshake completed");
 		} else if (ret == 0) {
 			unsigned int data_mtu;
 
@@ -1841,15 +1901,6 @@ static int tls_mainloop(struct worker_st *ws, struct timespec *tnow)
 			if (ret < 0) {
 				oclog(ws, LOG_ERR, "error parsing CSTP data");
 				goto cleanup;
-			}
-
-			if ((ret == AC_PKT_DATA || ret == AC_PKT_COMPRESSED) &&
-			    DTLS_ACTIVE(ws)->udp_state == UP_ACTIVE) {
-				/* client switched to TLS for some reason */
-				if (tnow->tv_sec - ws->udp_recv_time >
-				    UDP_SWITCH_TIME)
-					DTLS_ACTIVE(ws)->udp_state =
-						UP_INACTIVE;
 			}
 		}
 
@@ -2000,9 +2051,6 @@ static int tun_mainloop(struct worker_st *ws, struct timespec *tnow)
 			dtls_to_send.data[7] = dtls_type;
 			ret = dtls_send(DTLS_ACTIVE(ws), dtls_to_send.data + 7,
 					dtls_to_send.size + 1);
-			DTLS_FATAL_ERR_CMD(
-				ret, exit_worker_reason(ws, REASON_ERROR));
-
 			if (ret == GNUTLS_E_LARGE_PACKET) {
 				mtu_not_ok(ws, DTLS_ACTIVE(ws));
 
@@ -2012,6 +2060,10 @@ static int tun_mainloop(struct worker_st *ws, struct timespec *tnow)
 			} else if (ret >= 1 + DATA_MTU(ws, ws->link_mtu) &&
 				   WSRCONFIG(ws)->try_mtu != 0) {
 				mtu_ok(ws, DTLS_ACTIVE(ws));
+			} else {
+				/* a failed session is no longer UP_ACTIVE, so
+				 * the packet is sent over CSTP below */
+				dtls_fail(ws, DTLS_ACTIVE(ws), "send", ret);
 			}
 		}
 
@@ -2609,9 +2661,12 @@ static int connect_handler(worker_st *ws)
 		SEND_ERR(ret);
 	}
 
+	/* ocserv does not enable SO_KEEPALIVE on the client socket.
+	 * Advertising true does not match server behavior and causes mobile
+	 * Cisco Secure Client to close the TLS tunnel on suspend. */
 	ret = cstp_puts(ws, "X-CSTP-Disconnected-Timeout: none\r\n"
 			    "X-CSTP-Keep: true\r\n"
-			    "X-CSTP-TCP-Keepalive: true\r\n"
+			    "X-CSTP-TCP-Keepalive: false\r\n"
 			    "X-CSTP-License: accept\r\n");
 	SEND_ERR(ret);
 
@@ -2901,6 +2956,7 @@ static int parse_data(struct worker_st *ws, uint8_t *buf, size_t buf_size,
 				oclog(ws, LOG_TRANSFER_DEBUG,
 				      "received DTLS DPD; error in sending response: %s",
 				      gnutls_strerror(ret));
+				dtls_fail(ws, DTLS_ACTIVE(ws), "send", ret);
 			} else {
 				oclog(ws, LOG_TRANSFER_DEBUG,
 				      "received DTLS DPD; sent response (%d bytes)",
@@ -3029,7 +3085,8 @@ static int parse_cstp_data(struct worker_st *ws, uint8_t *buf, size_t buf_size,
 		return -1;
 	}
 
-	if (buf[6] == AC_PKT_DATA && DTLS_ACTIVE(ws)->udp_state == UP_ACTIVE) {
+	if ((buf[6] == AC_PKT_DATA || buf[6] == AC_PKT_COMPRESSED) &&
+	    DTLS_ACTIVE(ws)->udp_state == UP_ACTIVE) {
 		/* if we received a data packet in the CSTP channel we assume that
 		 * our peer wants to switch to it as the communication channel */
 		DTLS_ACTIVE(ws)->udp_state = UP_INACTIVE;
@@ -3147,7 +3204,7 @@ static void tls_watcher_cb(EV_P_ ev_io *w, int revents)
 	 * watcher: a further packet would find the TUN write slot busy and be
 	 * dropped. With kTLS, one read can return more packets than a burst
 	 * handles, and the socket does not signal those that are left: handle
-	 * them too, without reading again (REQ-WORKER-NET-009). */
+	 * them too, without reading again (REQ-WORKER-NET-014). */
 	for (i = 0; i < READ_BURST_MAX || cstp_recv_pending(ws); i++) {
 		ret = tls_mainloop(ws, &tnow);
 		if (ret < 0) {
@@ -3245,7 +3302,7 @@ static void tun_write_watcher_cb(EV_P_ ev_io *w, int revents)
 	ws->tun_pending_len = 0;
 
 	ev_io_start(EV_A_ & tls_watcher);
-	/* packets that a kTLS read has already returned (REQ-WORKER-NET-009) */
+	/* packets that a kTLS read has already returned (REQ-WORKER-NET-014) */
 	if (cstp_recv_pending(ws))
 		ev_feed_event(EV_A_ & tls_watcher, EV_READ);
 	if (DTLS_ACTIVE(ws)->udp_state > UP_WAIT_FD)

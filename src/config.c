@@ -26,6 +26,8 @@
 #include <pwd.h>
 #include <grp.h>
 #include <fcntl.h>
+#include <errno.h>
+#include <sys/stat.h>
 #include <limits.h>
 #include "common/common.h"
 #include "ip-util.h"
@@ -104,14 +106,6 @@ static void vhost_inherit_static_config(vhost_cfg_st *vhost,
 #define ERRSTR "error: "
 #define WARNSTR "warning: "
 #define NOTESTR "note: "
-
-#define READ_MULTI_LINE(varname, num)                                       \
-	{                                                                   \
-		if (_add_multi_line_val(pool, &varname, &num, value) < 0) { \
-			fprintf(stderr, ERRSTR "memory\n");                 \
-			exit(EXIT_FAILURE);                                 \
-		}                                                           \
-	}
 
 #define PREAD_STRING(pool, varname)                         \
 	{                                                   \
@@ -532,16 +526,6 @@ static void inherit_unset_lists(vhost_cfg_st *vhost,
 	vhost->config = copy;
 }
 
-/* Adds one value of an option that may be given several times */
-static void add_list_value(void *pool, char ***list, size_t *size,
-			   const char *value)
-{
-	if (_add_multi_line_val(pool, list, size, value) < 0) {
-		fprintf(stderr, ERRSTR "memory\n");
-		exit(EXIT_FAILURE);
-	}
-}
-
 static void clear_select_groups(ReloadableConfig *config)
 {
 	talloc_free(config->select_groups);
@@ -606,13 +590,163 @@ static void read_select_group(ReloadableConfig *config, const char *value)
 	talloc_free(label);
 }
 
+/* Adds one value of an option that may be given multiple times */
+static int add_list_value(void *pool, char ***list, size_t *size,
+			  const char *value)
+{
+	if (_add_multi_line_val(pool, list, size, value) < 0) {
+		fprintf(stderr, ERRSTR "memory\n");
+		exit(EXIT_FAILURE);
+	}
+	return 0;
+}
+
+static int add_ports(void *pool, FwPortSt ***ports, size_t *size,
+		     const char *value)
+{
+	if (cfg_parse_ports(pool, ports, size, value) < 0) {
+		fprintf(stderr, ERRSTR "cannot parse restrict-user-to-ports\n");
+		return -1;
+	}
+	return 0;
+}
+
+static int add_group(ReloadableConfig *config, const char *value)
+{
+	read_select_group(config, value);
+	return 0;
+}
+
+/* Every option that may be given multiple times is read with READ_LIST,
+ * in read_list_option(), so that with config-version 2 an empty value clears
+ * it (REQ-CONFIG-CFG-014); check-config-scope.py rejects any other change of
+ * a list in the configuration parser. If @clear is set, the list is cleared;
+ * otherwise, if @value is not NULL, @add adds a value, and @ret is set to 0
+ * if that fails. A cleared option is left with an allocated array of no
+ * values, which a named vhost does not inherit, while an option never given
+ * has none. The elements of some lists are not allocated under the array, so
+ * each is freed. */
+#define READ_LIST(clear, value, pool, list, num, add, ret)               \
+	do {                                                             \
+		size_t _i;                                               \
+		if (clear) {                                             \
+			for (_i = 0; (list) != NULL && _i < (num); _i++) \
+				talloc_free((list)[_i]);                 \
+			talloc_free(list);                               \
+			(num) = 0;                                       \
+			(list) = talloc_size(pool, 0);                   \
+			if ((list) == NULL) {                            \
+				fprintf(stderr, ERRSTR "memory\n");      \
+				exit(EXIT_FAILURE);                      \
+			}                                                \
+		} else if ((value) != NULL && (add) < 0) {               \
+			(ret) = 0;                                       \
+		}                                                        \
+	} while (0)
+/* READ_LIST for a list of strings, which adds @added: @value, or the value
+ * as written for an option that must not be sanitized */
+#define READ_STRINGS(clear, value, pool, list, num, added, ret) \
+	READ_LIST(clear, value, pool, list, num,                \
+		  add_list_value(pool, &(list), &(num), added), ret)
+
+/* Reads @name if it is an option that may be given multiple times: returns 1
+ * if it was read, 0 on a configuration error, and -1 for any other option.
+ * Without @empty_value_clears, an empty value is handled as by ocserv 1.6.1
+ * (REQ-CONFIG-INIT-004): "" is ignored, and nothing at all is added as an
+ * empty value. */
+static int read_list_option(vhost_cfg_st *vhost, const char *name,
+			    const char *value, const char *raw,
+			    bool empty_value_clears)
+{
+	ReloadableConfig *config = vhost->config;
+	NetworkConfig *network = config->network;
+	bool clear = false;
+	bool startup = false;
+	int ret = 1;
+
+	if (empty_value_clears) {
+		if (value == NULL || value[0] == 0)
+			clear = true;
+	}
+
+	/* a reload does not change the non-reloadable options */
+	if (vhost->auth_init == 0)
+		startup = true;
+
+	if (strcmp(name, "auth") == 0) {
+		if (startup)
+			READ_STRINGS(clear, value, vhost, vhost->auth,
+				     vhost->auth_size, value, ret);
+	} else if (strcmp(name, "enable-auth") == 0) {
+		if (startup)
+			READ_STRINGS(clear, value, vhost, vhost->eauth,
+				     vhost->eauth_size, value, ret);
+	} else if (strcmp(name, "server-cert") == 0) {
+		if (startup)
+			READ_STRINGS(clear, value, vhost,
+				     vhost->static_config.cert,
+				     vhost->static_config.cert_size, value,
+				     ret);
+	} else if (strcmp(name, "server-key") == 0) {
+		if (startup)
+			READ_STRINGS(clear, value, vhost,
+				     vhost->static_config.key,
+				     vhost->static_config.key_size, value, ret);
+#ifdef HAVE_GSSAPI
+	} else if (strcmp(name, "kkdcp") == 0) {
+		/* not under the config, which inherit_unset_lists() replaces */
+		READ_STRINGS(clear, value, vhost, vhost->urlfw,
+			     vhost->urlfw_size, value, ret);
+#endif /* HAVE_GSSAPI */
+	} else if (strcmp(name, "route") == 0) {
+		READ_STRINGS(clear, value, network, network->routes,
+			     network->n_routes, value, ret);
+	} else if (strcmp(name, "no-route") == 0) {
+		READ_STRINGS(clear, value, network, network->no_routes,
+			     network->n_no_routes, value, ret);
+	} else if (strcmp(name, "dns") == 0 || strcmp(name, "ipv4-dns") == 0 ||
+		   strcmp(name, "ipv6-dns") == 0) {
+		READ_STRINGS(clear, value, network, network->dns,
+			     network->n_dns, value, ret);
+	} else if (strcmp(name, "nbns") == 0 ||
+		   strcmp(name, "ipv4-nbns") == 0 ||
+		   strcmp(name, "ipv6-nbns") == 0) {
+		READ_STRINGS(clear, value, network, network->nbns,
+			     network->n_nbns, value, ret);
+	} else if (strcmp(name, "split-dns") == 0) {
+		READ_STRINGS(clear, value, config, config->split_dns,
+			     config->n_split_dns, value, ret);
+	} else if (strcmp(name, "custom-header") == 0) {
+		READ_STRINGS(clear, value, config, config->custom_header,
+			     config->n_custom_header, value, ret);
+	} else if (strcmp(name, "included-http-headers") == 0) {
+		/* the values can contain trailing blanks and double quotes */
+		READ_STRINGS(clear, value, config,
+			     config->included_http_headers,
+			     config->n_included_http_headers, raw, ret);
+	} else if (strcmp(name, "select-group") == 0) {
+		READ_LIST(clear, value, config, config->select_groups,
+			  config->n_select_groups, add_group(config, value),
+			  ret);
+	} else if (strcmp(name, "restrict-user-to-ports") == 0) {
+		READ_LIST(clear, value, config, config->fw_ports,
+			  config->n_fw_ports,
+			  add_ports(config, &config->fw_ports,
+				    &config->n_fw_ports, value),
+			  ret);
+	} else {
+		return -1;
+	}
+	return ret;
+}
+
 /* A named vhost without 'auth' takes enable-auth and acct from the default
  * vhost along with its auth (REQ-CONFIG-CFG-011), so setting either of them
  * in its section is a configuration error. */
 static void refuse_without_auth(vhost_cfg_st *vhost, const char *option,
-				bool set)
+				const void *value)
 {
-	if (!set)
+	if (value == NULL)
 		return;
 
 	fprintf(stderr,
@@ -722,10 +856,10 @@ static void parse_kkdcp(ReloadableConfig *config, char **urlfw,
 }
 
 /* A named vhost that does not set kkdcp inherits the default vhost's
- * (REQ-CONFIG-CFG-010) */
+ * (REQ-CONFIG-CFG-010); one that cleared it has none (REQ-CONFIG-CFG-014) */
 static void load_kkdcp(vhost_cfg_st *vhost, vhost_cfg_st *defvhost)
 {
-	if (vhost->urlfw_size > 0)
+	if (vhost->urlfw != NULL)
 		parse_kkdcp(vhost->config, vhost->urlfw, vhost->urlfw_size);
 	else if (defvhost != NULL && defvhost->urlfw_size > 0)
 		parse_kkdcp(vhost->config, defvhost->urlfw,
@@ -982,7 +1116,25 @@ struct ini_st {
 	unsigned int is_worker;
 	const char *file;
 	void *pool;
+	bool empty_value_clears; /* config-version 2, REQ-CONFIG-CFG-014 */
+	bool reads_dropins; /* config-version 2, REQ-CONFIG-INIT-005 */
+	bool options_seen;
+	bool in_dropin;
 };
+
+/* A named vhost took the default vhost's configuration, which it does when
+ * its section is first entered (REQ-CONFIG-CFG-002) */
+static bool named_vhost_entered(struct list_head *head)
+{
+	vhost_cfg_st *vhost = NULL;
+
+	list_for_each(head, vhost, list)
+	{
+		if (vhost->name != NULL && vhost->cfg_inherited)
+			return true;
+	}
+	return false;
+}
 
 static bool error_on_vhost(const char *vname, const char *oname)
 {
@@ -995,6 +1147,38 @@ static bool error_on_vhost(const char *vname, const char *oname)
 	}
 
 	return false;
+}
+
+/* config-version selects the rules the configuration is parsed by, and so
+ * must precede every other option (REQ-CONFIG-INIT-004) */
+static int read_config_version(struct ini_st *ctx, vhost_cfg_st *vhost,
+			       const char *value)
+{
+	if (error_on_vhost(vhost->name, "config-version"))
+		return 0;
+
+	if (ctx->options_seen) {
+		fprintf(stderr, ERRSTR
+			"'config-version' must be the first option of the configuration file\n");
+		return 0;
+	}
+
+	if (value == NULL)
+		value = "";
+
+	if (strcmp(value, "1") != 0 && strcmp(value, "2") != 0) {
+		fprintf(stderr,
+			ERRSTR
+			"unsupported 'config-version' value '%s'; the supported versions are 1 and 2\n",
+			value);
+		return 0;
+	}
+
+	if (strcmp(value, "2") == 0) {
+		ctx->empty_value_clears = true;
+		ctx->reads_dropins = true;
+	}
+	return 1;
 }
 
 static char *idna_map(void *pool, const char *name, unsigned int size)
@@ -1055,6 +1239,15 @@ static int cfg_ini_handler(void *_ctx, const char *section, const char *name,
 	defvhost = vhost = default_vhost(ctx->head);
 
 	assert(defvhost != NULL);
+
+	if (ctx->in_dropin && (section == NULL || section[0] == 0) &&
+	    named_vhost_entered(ctx->head)) {
+		fprintf(stderr,
+			ERRSTR
+			"%s: '%s' is outside a virtual host section, but a virtual host section precedes it; set it in an earlier file\n",
+			ctx->file, name);
+		return 0;
+	}
 
 	if (section != NULL && section[0] != 0) {
 		char *vname;
@@ -1147,6 +1340,22 @@ static int cfg_ini_handler(void *_ctx, const char *section, const char *name,
 	}
 
 	value = sanitize_config_value(vhost->pool, _value);
+
+	if (strcmp(name, "config-version") == 0) {
+		ret = read_config_version(ctx, vhost, value);
+		ctx->options_seen = true;
+		talloc_free(value);
+		return ret;
+	}
+	ctx->options_seen = true;
+
+	ret = read_list_option(vhost, name, value, _value,
+			       ctx->empty_value_clears);
+	if (ret >= 0) {
+		talloc_free(value);
+		return ret;
+	}
+
 	if (value == NULL)
 		return 1;
 
@@ -1154,11 +1363,7 @@ static int cfg_ini_handler(void *_ctx, const char *section, const char *name,
 	if (vhost->auth_init == 0) {
 		pool = vhost;
 
-		if (strcmp(name, "auth") == 0) {
-			READ_MULTI_LINE(vhost->auth, vhost->auth_size);
-		} else if (strcmp(name, "enable-auth") == 0) {
-			READ_MULTI_LINE(vhost->eauth, vhost->eauth_size);
-		} else if (strcmp(name, "acct") == 0) {
+		if (strcmp(name, "acct") == 0) {
 			vhost->acct = talloc_strdup(pool, value);
 		} else if (strcmp(name, "listen-host") == 0) {
 			if (error_on_vhost(vhost->name, "listen-host"))
@@ -1210,12 +1415,6 @@ static int cfg_ini_handler(void *_ctx, const char *section, const char *name,
 				return 0;
 			}
 			vhost->static_config.gid = grp->gr_gid;
-		} else if (strcmp(name, "server-cert") == 0) {
-			READ_MULTI_LINE(vhost->static_config.cert,
-					vhost->static_config.cert_size);
-		} else if (strcmp(name, "server-key") == 0) {
-			READ_MULTI_LINE(vhost->static_config.key,
-					vhost->static_config.key_size);
 		} else if (strcmp(name, "debug-no-secmod-stats") == 0) {
 			READ_TF(vhost->static_config.debug_no_secmod_stats);
 		} else if (strcmp(name, "dh-params") == 0) {
@@ -1319,11 +1518,6 @@ static int cfg_ini_handler(void *_ctx, const char *section, const char *name,
 		READ_TF_VC(listen_proxy_proto);
 	} else if (strcmp(name, "append-routes") == 0) {
 		READ_TF_VC(append_routes);
-#ifdef HAVE_GSSAPI
-	} else if (strcmp(name, "kkdcp") == 0) {
-		/* not under the config, which inherit_unset_lists() replaces */
-		add_list_value(vhost, &vhost->urlfw, &vhost->urlfw_size, value);
-#endif
 	} else if (strcmp(name, "tunnel-all-dns") == 0) {
 		READ_TF_VC(tunnel_all_dns);
 	} else if (strcmp(name, "keepalive") == 0) {
@@ -1448,14 +1642,6 @@ static int cfg_ini_handler(void *_ctx, const char *section, const char *name,
 		READ_TF_VC(ping_leases);
 	} else if (strcmp(name, "restrict-user-to-routes") == 0) {
 		READ_TF_VC(restrict_user_to_routes);
-	} else if (strcmp(name, "restrict-user-to-ports") == 0) {
-		ret = cfg_parse_ports(pool, &config->fw_ports,
-				      &config->n_fw_ports, value);
-		if (ret < 0) {
-			fprintf(stderr,
-				ERRSTR "cannot parse restrict-user-to-ports\n");
-			return 0;
-		}
 	} else if (strcmp(name, "tls-priorities") == 0) {
 		READ_STRING(config->priorities);
 	} else if (strcmp(name, "mtu") == 0) {
@@ -1584,40 +1770,12 @@ static int cfg_ini_handler(void *_ctx, const char *section, const char *name,
 				return 0;
 			}
 		}
-	} else if (strcmp(name, "custom-header") == 0) {
-		add_list_value(pool, &config->custom_header,
-			       &config->n_custom_header, value);
-	} else if (strcmp(name, "split-dns") == 0) {
-		add_list_value(pool, &config->split_dns, &config->n_split_dns,
-			       value);
-	} else if (strcmp(name, "included-http-headers") == 0) {
-		/* Don't use sanitized input since http header values can contain
-		 * optional trailing blanks and double quotes */
-		add_list_value(pool, &config->included_http_headers,
-			       &config->n_included_http_headers, _value);
-	} else if (strcmp(name, "route") == 0) {
-		add_list_value(config->network, &config->network->routes,
-			       &config->network->n_routes, value);
-	} else if (strcmp(name, "no-route") == 0) {
-		add_list_value(config->network, &config->network->no_routes,
-			       &config->network->n_no_routes, value);
 	} else if (strcmp(name, "default-select-group") == 0) {
 		READ_STRING(config->default_select_group);
 	} else if (strcmp(name, "select-group-by-url") == 0) {
 		READ_TF_VC(select_group_by_url);
 	} else if (strcmp(name, "auto-select-group") == 0) {
 		READ_TF_VC(auto_select_group);
-	} else if (strcmp(name, "select-group") == 0) {
-		read_select_group(config, value);
-	} else if (strcmp(name, "dns") == 0 || strcmp(name, "ipv4-dns") == 0 ||
-		   strcmp(name, "ipv6-dns") == 0) {
-		add_list_value(config->network, &config->network->dns,
-			       &config->network->n_dns, value);
-	} else if (strcmp(name, "nbns") == 0 ||
-		   strcmp(name, "ipv4-nbns") == 0 ||
-		   strcmp(name, "ipv6-nbns") == 0) {
-		add_list_value(config->network, &config->network->nbns,
-			       &config->network->n_nbns, value);
 	} else if (strcmp(name, "route-add-cmd") == 0) {
 		if (error_on_vhost(vhost->name, "route-add-cmd"))
 			return 0;
@@ -1680,135 +1838,335 @@ static void replace_file_with_snapshot(char **file_name)
 	*file_name = snapshot_file_name;
 }
 
-#define CONFIG_ERROR(filename, err)                                            \
-	{                                                                      \
-		if (err > 0)                                                   \
-			fprintf(stderr,                                        \
-				ERRSTR "config file error in line %d\n", err); \
-		else                                                           \
-			fprintf(stderr, ERRSTR "cannot load config file %s\n", \
-				filename);                                     \
+/* Where the configuration file and its drop-ins are read from: on Linux,
+ * main snapshots each file and parses the snapshot, so that the workers
+ * parse the same bytes, and a worker parses the snapshot without opening
+ * the files; sec-mod, and every process elsewhere, reads the files
+ * (REQ-CONFIG-SEC-001) */
+typedef enum cfg_source_t {
+	CFG_FROM_FILES,
+	CFG_FROM_FILES_TO_SNAPSHOT,
+	CFG_FROM_SNAPSHOT
+} cfg_source_t;
+
+static cfg_source_t cfg_source(unsigned int flags)
+{
+#if defined(PROC_FS_SUPPORTED)
+	if (flags & CFG_FLAG_WORKER)
+		return CFG_FROM_SNAPSHOT;
+	/* only main starts workers, sec-mod has no use for a snapshot */
+	if (!(flags & CFG_FLAG_SECMOD))
+		return CFG_FROM_FILES_TO_SNAPSHOT;
+#endif /* PROC_FS_SUPPORTED */
+	return CFG_FROM_FILES;
+}
+
+/* The configuration file: @file, or the old default file if @file is the
+ * default one and cannot be read */
+static const char *resolve_cfg_file(const char *file, cfg_source_t source)
+{
+	char *snapshot_file = NULL;
+
+	if (strcmp(file, DEFAULT_CFG_FILE) != 0)
+		return file;
+
+	if (source == CFG_FROM_SNAPSHOT) {
+		if (snapshot_lookup_filename(config_snapshot, file,
+					     &snapshot_file) == 0) {
+			talloc_free(snapshot_file);
+			return file;
+		}
+	} else if (access(file, R_OK) == 0) {
+		return file;
 	}
+	return OLD_DEFAULT_CFG_FILE;
+}
+
+/* Parses @path, or the snapshot of it, as @source sets; errors name @path */
+static void parse_one_file(struct ini_st *ctx, const char *path,
+			   cfg_source_t source)
+{
+	char *snapshot_file = NULL;
+	const char *to_parse = path;
+	int ret;
+
+	if (source == CFG_FROM_FILES_TO_SNAPSHOT &&
+	    snapshot_create(config_snapshot, path) < 0) {
+		fprintf(stderr, ERRSTR "cannot snapshot config file %s\n",
+			path);
+		exit(EXIT_FAILURE);
+	}
+
+	if (source != CFG_FROM_FILES) {
+		if (snapshot_lookup_filename(config_snapshot, path,
+					     &snapshot_file) < 0) {
+			fprintf(stderr,
+				ERRSTR "cannot find snapshot for file %s\n",
+				path);
+			exit(EXIT_FAILURE);
+		}
+		to_parse = snapshot_file;
+	}
+
+	ctx->file = path;
+	ret = ini_parse(to_parse, cfg_ini_handler, ctx);
+	if (ret > 0) {
+		fprintf(stderr, ERRSTR "config file error in %s line %d\n",
+			path, ret);
+		exit(EXIT_FAILURE);
+	} else if (ret < 0) {
+		fprintf(stderr, ERRSTR "cannot load config file %s\n", path);
+		exit(EXIT_FAILURE);
+	}
+	talloc_free(snapshot_file);
+}
+
+/* A drop-in is named *.conf, and is not hidden */
+static bool is_dropin_name(const char *name)
+{
+	size_t len = strlen(name);
+
+	if (name[0] == '.')
+		return false;
+	if (len <= 5)
+		return false;
+	if (strcmp(name + (len - 5), ".conf") != 0)
+		return false;
+	return true;
+}
+
+static int cmp_paths(const void *a, const void *b)
+{
+	return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+static void add_dropin_path(void *pool, char ***paths, size_t *n,
+			    const char *path)
+{
+	if (_add_multi_line_val(pool, paths, n, path) < 0) {
+		fprintf(stderr, ERRSTR "memory\n");
+		exit(EXIT_FAILURE);
+	}
+}
+
+/* The paths of the drop-ins in @dir, in name order */
+static char **list_dropins(struct ini_st *ctx, const char *dir, size_t *n)
+{
+	bool silent = false;
+	char **paths = NULL;
+	struct dirent *entry;
+	struct stat st;
+	char *path;
+	DIR *d;
+	int ret;
+
+	if (ctx->reload || ctx->is_worker)
+		silent = true;
+
+	*n = 0;
+	d = opendir(dir);
+	if (d == NULL) {
+		if (errno == ENOENT)
+			return NULL;
+		fprintf(stderr, ERRSTR "cannot open %s: %s\n", dir,
+			strerror(errno));
+		exit(EXIT_FAILURE);
+	}
+
+	for (;;) {
+		/* readdir() returns NULL both at the end and on error */
+		errno = 0;
+		entry = readdir(d);
+		if (entry == NULL)
+			break;
+
+		if (entry->d_name[0] == '.')
+			continue;
+
+		path = talloc_asprintf(ctx->pool, "%s/%s", dir, entry->d_name);
+		if (path == NULL) {
+			fprintf(stderr, ERRSTR "memory\n");
+			exit(EXIT_FAILURE);
+		}
+
+		if (!is_dropin_name(entry->d_name)) {
+			if (!silent)
+				fprintf(stderr,
+					NOTESTR
+					"ignoring %s: not a .conf file\n",
+					path);
+			talloc_free(path);
+			continue;
+		}
+
+		ret = stat(path, &st);
+		if (ret != 0 && errno != ENOENT) {
+			fprintf(stderr, ERRSTR "cannot access %s: %s\n", path,
+				strerror(errno));
+			exit(EXIT_FAILURE);
+		}
+
+		/* a dangling link is skipped, and a FIFO would block the
+		 * parse */
+		if (ret != 0 || !S_ISREG(st.st_mode)) {
+			if (!silent)
+				fprintf(stderr,
+					NOTESTR
+					"ignoring %s: not a regular file\n",
+					path);
+		} else {
+			add_dropin_path(ctx->pool, &paths, n, path);
+		}
+		talloc_free(path);
+	}
+	if (errno != 0) {
+		fprintf(stderr, ERRSTR "cannot read %s: %s\n", dir,
+			strerror(errno));
+		exit(EXIT_FAILURE);
+	}
+	closedir(d);
+
+	if (*n > 0)
+		qsort(paths, *n, sizeof(paths[0]), cmp_paths);
+	return paths;
+}
+
+/* The paths of the drop-ins in @dir that main snapshotted, in name order */
+static char **list_snapshot_dropins(struct ini_st *ctx, const char *dir,
+				    size_t *n)
+{
+	size_t len = strlen(dir);
+	struct htable_iter iter;
+	const char *name;
+	char **paths = NULL;
+	int fd, ret;
+
+	*n = 0;
+	for (ret = snapshot_first(config_snapshot, &iter, &fd, &name); ret == 0;
+	     ret = snapshot_next(config_snapshot, &iter, &fd, &name)) {
+		if (strncmp(name, dir, len) == 0 && name[len] == '/' &&
+		    strchr(name + len + 1, '/') == NULL &&
+		    is_dropin_name(name + len + 1))
+			add_dropin_path(ctx->pool, &paths, n, name);
+	}
+
+	if (*n > 0)
+		qsort(paths, *n, sizeof(paths[0]), cmp_paths);
+	return paths;
+}
+
+/* Parses the drop-ins of @cfg_file after it, with config-version = 2 */
+static void parse_dropins(struct ini_st *ctx, const char *cfg_file,
+			  cfg_source_t source)
+{
+	char *dir, *prefix;
+	char **paths;
+	size_t n, i;
+
+	dir = talloc_asprintf(ctx->pool, "%s.d", cfg_file);
+	prefix = talloc_asprintf(ctx->pool, "%s/", dir);
+	if (dir == NULL || prefix == NULL) {
+		fprintf(stderr, ERRSTR "memory\n");
+		exit(EXIT_FAILURE);
+	}
+
+	/* also when the drop-ins are no longer read, after a reload */
+	if (source == CFG_FROM_FILES_TO_SNAPSHOT)
+		snapshot_remove_prefix(config_snapshot, prefix);
+
+	if (!ctx->reads_dropins)
+		goto cleanup;
+
+	if (source == CFG_FROM_SNAPSHOT)
+		paths = list_snapshot_dropins(ctx, dir, &n);
+	else
+		paths = list_dropins(ctx, dir, &n);
+
+	ctx->in_dropin = true;
+	for (i = 0; i < n; i++) {
+		if (!ctx->reload && !ctx->is_worker)
+			fprintf(stderr, NOTESTR "parsing drop-in %s\n",
+				paths[i]);
+		parse_one_file(ctx, paths[i], source);
+	}
+	ctx->in_dropin = false;
+	ctx->file = cfg_file;
+	talloc_free(paths);
+
+cleanup:
+	talloc_free(dir);
+	talloc_free(prefix);
+}
+
+/* Snapshots the TLS files the worker reads: the certificate, DH parameters
+ * and OCSP response of each vhost */
+static void snapshot_tls_files(struct list_head *head)
+{
+	vhost_cfg_st *vhost = NULL;
+	size_t index;
+
+	list_for_each(head, vhost, list)
+	{
+		snapshot_create(config_snapshot,
+				vhost->static_config.dh_params_file);
+		snapshot_create(config_snapshot, vhost->config->ocsp_response);
+		for (index = 0; index < vhost->static_config.cert_size;
+		     index++) {
+			snapshot_create(config_snapshot,
+					vhost->static_config.cert[index]);
+		}
+	}
+}
+
+/* Has the worker read the TLS files from the snapshot */
+static void replace_tls_files_with_snapshot(struct list_head *head)
+{
+	vhost_cfg_st *vhost = NULL;
+	size_t index;
+
+	list_for_each(head, vhost, list)
+	{
+		replace_file_with_snapshot(
+			&vhost->static_config.dh_params_file);
+		replace_file_with_snapshot(&vhost->config->ocsp_response);
+		for (index = 0; index < vhost->static_config.cert_size;
+		     index++) {
+			replace_file_with_snapshot(
+				&vhost->static_config.cert[index]);
+		}
+	}
+}
 
 static void parse_cfg_file(void *pool, const char *file, struct list_head *head,
 			   unsigned int flags)
 {
-	int ret, silent = 0;
+	int silent = 0;
 	ReloadableConfig *config;
 	struct ini_st ctx;
 	vhost_cfg_st *vhost = NULL;
 	vhost_cfg_st *defvhost;
+	cfg_source_t source = cfg_source(flags);
+	const char *cfg_file;
+
+	if (file == NULL) {
+		fprintf(stderr, ERRSTR "no config file!\n");
+		exit(EXIT_FAILURE);
+	}
+	cfg_file = resolve_cfg_file(file, source);
 
 	memset(&ctx, 0, sizeof(ctx));
-	ctx.file = file;
 	ctx.pool = pool;
 	ctx.reload = (flags & CFG_FLAG_RELOAD) ? 1 : 0;
 	ctx.is_worker = (flags & CFG_FLAG_WORKER) ? 1 : 0;
 	ctx.head = head;
 
-#if defined(PROC_FS_SUPPORTED)
-	// Worker always reads from snapshot
-	if ((flags & CFG_FLAG_WORKER) == CFG_FLAG_WORKER) {
-		char *snapshot_file = NULL;
+	parse_one_file(&ctx, cfg_file, source);
+	parse_dropins(&ctx, cfg_file, source);
 
-		if ((snapshot_lookup_filename(config_snapshot, file,
-					      &snapshot_file) < 0) &&
-		    (snapshot_lookup_filename(config_snapshot,
-					      OLD_DEFAULT_CFG_FILE,
-					      &snapshot_file) < 0)) {
-			fprintf(stderr,
-				ERRSTR "snapshot_lookup failed for file %s\n",
-				file);
-			exit(EXIT_FAILURE);
-		}
-
-		ret = ini_parse(snapshot_file, cfg_ini_handler, &ctx);
-		if (ret != 0) {
-			CONFIG_ERROR(file, ret);
-			exit(EXIT_FAILURE);
-		}
-		talloc_free(snapshot_file);
-
-		// Walk the config, replacing filename with the snapshot equivalent
-		list_for_each(head, vhost, list)
-		{
-			size_t index;
-
-			replace_file_with_snapshot(
-				&vhost->static_config.dh_params_file);
-			replace_file_with_snapshot(
-				&vhost->config->ocsp_response);
-			for (index = 0; index < vhost->static_config.cert_size;
-			     index++) {
-				replace_file_with_snapshot(
-					&vhost->static_config.cert[index]);
-			}
-		}
-	} else {
-		const char *local_cfg_file = file;
-
-		if (local_cfg_file == NULL) {
-			fprintf(stderr, ERRSTR "no config file!\n");
-			exit(EXIT_FAILURE);
-		}
-
-		/* parse configuration
-		*/
-		ret = ini_parse(local_cfg_file, cfg_ini_handler, &ctx);
-		if (ret < 0 && strcmp(file, DEFAULT_CFG_FILE) == 0) {
-			local_cfg_file = OLD_DEFAULT_CFG_FILE;
-			ret = ini_parse(local_cfg_file, cfg_ini_handler, &ctx);
-		}
-
-		if (ret != 0) {
-			CONFIG_ERROR(local_cfg_file, ret);
-			exit(EXIT_FAILURE);
-		}
-
-		ret = snapshot_create(config_snapshot, local_cfg_file);
-		if (ret < 0) {
-			fprintf(stderr,
-				ERRSTR "cannot snapshot config file %s\n",
-				local_cfg_file);
-			exit(EXIT_FAILURE);
-		}
-		list_for_each(head, vhost, list)
-		{
-			size_t index;
-
-			snapshot_create(config_snapshot,
-					vhost->static_config.dh_params_file);
-			snapshot_create(config_snapshot,
-					vhost->config->ocsp_response);
-			for (index = 0; index < vhost->static_config.cert_size;
-			     index++) {
-				snapshot_create(
-					config_snapshot,
-					vhost->static_config.cert[index]);
-			}
-		}
-	}
-#else
-	const char *local_cfg_file = file;
-
-	if (local_cfg_file == NULL) {
-		fprintf(stderr, ERRSTR "no config file!\n");
-		exit(EXIT_FAILURE);
-	}
-
-	/* parse configuration
-	*/
-	ret = ini_parse(local_cfg_file, cfg_ini_handler, &ctx);
-	if (ret < 0 && file != NULL && strcmp(file, DEFAULT_CFG_FILE) == 0) {
-		local_cfg_file = OLD_DEFAULT_CFG_FILE;
-		ret = ini_parse(local_cfg_file, cfg_ini_handler, &ctx);
-	}
-
-	if (ret != 0) {
-		CONFIG_ERROR(local_cfg_file, ret);
-		exit(EXIT_FAILURE);
-	}
-#endif
+	if (source == CFG_FROM_SNAPSHOT)
+		replace_tls_files_with_snapshot(head);
+	else if (source == CFG_FROM_FILES_TO_SNAPSHOT)
+		snapshot_tls_files(head);
 
 	/* Step 2: apply to each named vhost the default vhost's lists that its
 	 * section did not set (REQ-CONFIG-CFG-010). This must precede step 3,
@@ -1838,19 +2196,25 @@ static void parse_cfg_file(void *pool, const char *file, struct list_head *head,
 				 * figure_auth_funcs is skipped and auth_methods will
 				 * be populated by vhost_inherit_static_config below. */
 				if (vhost->name == NULL ||
+				    vhost->auth != NULL ||
 				    default_vhost(head)
 						    ->static_config
 						    .auth_methods == 0) {
+					const char *problem =
+						"was not specified";
+
+					if (vhost->auth != NULL)
+						problem =
+							"was cleared and has no value";
 					fprintf(stderr,
 						ERRSTR
-						"%sthe 'auth' configuration option was not specified!\n",
-						PREFIX_VHOST(vhost));
+						"%sthe 'auth' configuration option %s!\n",
+						PREFIX_VHOST(vhost), problem);
 					exit(EXIT_FAILURE);
 				}
 				refuse_without_auth(vhost, "enable-auth",
-						    vhost->eauth_size > 0);
-				refuse_without_auth(vhost, "acct",
-						    vhost->acct != NULL);
+						    vhost->eauth);
+				refuse_without_auth(vhost, "acct", vhost->acct);
 			} else {
 				figure_auth_funcs(vhost, PREFIX_VHOST(vhost),
 						  &vhost->static_config,
@@ -2005,7 +2369,7 @@ static void vhost_inherit_static_config(vhost_cfg_st *vhost,
 	/* --- [scope: vhost (non-reloadable)] — inherit if not set --- */
 
 	/* TLS credentials */
-	if (vhost->static_config.cert_size == 0 &&
+	if (vhost->static_config.cert == NULL &&
 	    defvhost->static_config.cert_size > 0) {
 		vhost->static_config.cert_size =
 			defvhost->static_config.cert_size;
@@ -2015,7 +2379,7 @@ static void vhost_inherit_static_config(vhost_cfg_st *vhost,
 			vhost->static_config.cert[i] = talloc_strdup(
 				vhost->pool, defvhost->static_config.cert[i]);
 	}
-	if (vhost->static_config.key_size == 0 &&
+	if (vhost->static_config.key == NULL &&
 	    defvhost->static_config.key_size > 0) {
 		vhost->static_config.key_size =
 			defvhost->static_config.key_size;

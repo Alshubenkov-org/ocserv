@@ -212,7 +212,7 @@ bool cstp_recv_pending(worker_st *ws)
 
 /* When the kernel decrypts the received records (kTLS),
  * gnutls_record_recv_packet() fails (GnuTLS bug #1968: workaround, see
- * REQ-WORKER-NET-009), and gnutls_record_recv() returns the data of as many
+ * REQ-WORKER-NET-014), and gnutls_record_recv() returns the data of as many
  * records as fit, the last one possibly in part. The CSTP channel is then
  * read as a stream, split into packets with the length in their header. */
 static ssize_t cstp_recv_stream_packet(worker_st *ws, gnutls_datum_t *data)
@@ -289,7 +289,7 @@ ssize_t cstp_recv(worker_st *ws, void *data, size_t data_size)
 			/* GnuTLS reads kTLS sockets with MSG_DONTWAIT
 			 * (lib/system/ktls.c:1044 in 3.8.13), but this one
 			 * blocks: wait for data as recv() would, until the
-			 * auth-timeout alarm (REQ-WORKER-NET-010) */
+			 * auth-timeout alarm (REQ-WORKER-NET-015) */
 			struct pollfd pfd = { ws->conn_fd, POLLIN, 0 };
 
 			if (poll(&pfd, 1, -1) >= 0)
@@ -493,9 +493,18 @@ static int verify_certificate_cb(gnutls_session_t session)
 	}
 
 	/* This verification function uses the trusted CAs in the credentials
-	 * structure. So you must have installed one or more CA certificates.
+	 * structure and enforces RFC 5280 id-kp-clientAuth EKU when present.
 	 */
-	ret = gnutls_certificate_verify_peers2(session, &status);
+	{
+		gnutls_typed_vdata_st vdata = {
+			.type = GNUTLS_DT_KEY_PURPOSE_OID,
+			.data = (unsigned char *)GNUTLS_KP_TLS_WWW_CLIENT,
+			.size = 0,
+		};
+
+		ret = gnutls_certificate_verify_peers(session, &vdata, 1,
+						      &status);
+	}
 	if (ret == GNUTLS_E_NO_CERTIFICATE_FOUND) {
 		goto no_cert;
 	}

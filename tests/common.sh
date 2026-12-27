@@ -32,9 +32,13 @@ if test -z "${OPENCONNECT}" || ! test -x ${OPENCONNECT};then
 	exit 1
 fi
 
+# Only the traffic fixtures opt out of the worker data limit under ASan.
+# Its internal allocations can exhaust the headroom during bulk transfers.
+asan_worker_memory=""
 if test "${DISABLE_ASAN_BROKEN_TESTS}" = 1;then
 	echo "Disabling worker isolation to enable asan"
 	ISOLATE_WORKERS=false
+	asan_worker_memory="limit-worker-memory = false"
 fi
 
 if test -z "${NO_NEED_ROOT}";then
@@ -85,7 +89,7 @@ _subst_placeholders() {
 	fi
 
 	# a VPN network placeholder without a value would silently produce
-	# a broken config; see REQ-GEN-TEST-008
+	# a broken config; see REQ-TEST-LIB-001
 	for _var in $(grep -o '@VPN[A-Z0-9_]*@' "$1" | tr -d @ | sort -u); do
 		if test -z "$(value_of ${_var})"; then
 			echo "FAIL: $1 uses @${_var}@ but ${_var} is not set; source random-vpnnet.sh (or random-net.sh) before update_config" >&2
@@ -105,6 +109,7 @@ _subst_placeholders() {
 	       -e 's|@GROUP@|'${group}'|g' \
 	       -e 's|@SRCDIR@|'${srcdir}'|g' \
 	       -e 's|@ISOLATE_WORKERS@|'${ISOLATE_WORKERS}'|g' \
+	       -e "s|@ASAN_WORKER_MEMORY@|$asan_worker_memory|g" \
 	       -e 's|@OTP_FILE@|'${OTP_FILE}'|g' \
 	       -e 's|@CRLNAME@|'${CRLNAME}'|g' \
 	       -e 's|@PORT@|'${PORT}'|g' \
@@ -146,7 +151,7 @@ update_config_dir() {
 
 # update_raddb: gives this test a private copy of the FreeRADIUS directory
 # in $RADDB_DIR, with the users file materialized so that its framed
-# addresses fall in the test's generated networks; see REQ-GEN-TEST-010
+# addresses fall in the test's generated networks; see REQ-TEST-USE-006
 update_raddb() {
 	rm -rf "raddb.$$.tmp"
 	cp -r "${RADDB_DIR}" "raddb.$$.tmp"
@@ -224,10 +229,20 @@ _syslog_shim_ld_preload() {
 	fi
 }
 
+# syslog_shim_check_recorded PID: fails the test (killing PID) if the shim
+# recorded no syslog message, so that a syslog entry point the shim does
+# not intercept fails loudly instead of letting every "not logged" check
+# pass on an empty $SYSLOG_SHIM_OUT.
+syslog_shim_check_recorded() {
+	if ! grep -q '^MSG ' "${SYSLOG_SHIM_OUT}" 2>/dev/null; then
+		fail $1 "expected syslog messages in ${SYSLOG_SHIM_OUT}, got none; ocserv's syslog entry point is not intercepted by tests/syslog-shim.c"
+	fi
+}
+
 launch_simple_sr_server() {
 	preload="libsocket_wrapper.so:libuid_wrapper.so$(_syslog_shim_ld_preload)"
 	if test -n "${VERBOSE}" && test "${VERBOSE}" -ge 1;then
-		LD_PRELOAD=${preload} UID_WRAPPER=1 UID_WRAPPER_ROOT=1 $SERV $* -d 3 &
+		LD_PRELOAD=${preload} UID_WRAPPER=1 UID_WRAPPER_ROOT=1 $SERV -d 3 $* &
 	else
 		LD_PRELOAD=${preload} UID_WRAPPER=1 UID_WRAPPER_ROOT=1 $SERV $* >/dev/null 2>&1 &
 	fi
@@ -311,10 +326,12 @@ require_oc_client() {
 }
 
 # oc_client [OPTIONS] COMMAND [ARGS]: runs tests/oc-client.py
-# (REQ-GEN-TEST-014) against the server at ADDRESS:PORT, through
+# (REQ-TEST-LIB-004) against the server at ADDRESS:PORT, through
 # socket_wrapper when the test uses it, or at localhost:PORT otherwise
+# OC_CMDNS, if set, is a command prefix the client runs under, such as
+# ${CMDNS1} to run it in a network namespace (ns.sh)
 oc_client() {
-	env ${SOCKDIR:+LD_PRELOAD=libsocket_wrapper.so} \
+	${OC_CMDNS} env ${SOCKDIR:+LD_PRELOAD=libsocket_wrapper.so} \
 		python3 "${srcdir}/oc-client.py" \
 		--address ${ADDRESS:-localhost} --port ${PORT} "$@"
 }
