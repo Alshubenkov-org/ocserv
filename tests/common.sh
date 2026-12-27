@@ -434,14 +434,27 @@ wait_file_contents() {
 }
 
 # Find a port number not currently in use.
+# On Linux, draw it below the range of local ports that the kernel picks for
+# outgoing connections (ip_local_port_range): a port in that range that is
+# free here can be taken by a client connection of another test before the
+# server binds it.
 GETPORT='
     rc=0
     unset myrandom
+    port_max=65000
+    if test -r /proc/sys/net/ipv4/ip_local_port_range; then
+        # not with read: dash reads the file a byte at a time and gets
+        # only its first digit
+        port_ephemeral=$(cut -f1 /proc/sys/net/ipv4/ip_local_port_range)
+        if test "$port_ephemeral" -gt 3000 2>/dev/null; then
+            port_max=$(($port_ephemeral - 1))
+        fi
+    fi
     while test $rc = 0; do
         if test -n "$RANDOM"; then myrandom=$(($RANDOM + $RANDOM)); fi
         if test -z "$myrandom"; then myrandom=$(date +%N | sed s/^0*//); fi
         if test -z "$myrandom"; then myrandom=0; fi
-        PORT="$(((($$<<15)|$myrandom) % 63001 + 2000))"
+        PORT="$(((($$<<15)|$myrandom) % ($port_max - 1999) + 2000))"
         check_if_port_in_use $PORT;rc=$?
     done
 '
