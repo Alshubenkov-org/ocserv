@@ -515,9 +515,14 @@ REQ-TEST-LIB-003
       MUST fail the test with a message naming the placeholder; it MUST
       NOT substitute an empty string.
   (c) **Port**: `GETPORT`, evaluated by the test, sets `PORT` to a random
-      port between 2000 and 65000, redrawn while `check_if_port_in_use`
-      finds it in the output of `ss` or `netstat`; `have_port_finder` MUST
-      exit 1 when neither is found.
+      port from 2000 up to, but not including, the first port of the
+      range in `/proc/sys/net/ipv4/ip_local_port_range`, from which the
+      kernel picks the local port of outgoing connections, so that no
+      client connection of another test can take it before the server
+      binds it; up to 65000 when that file cannot be read or its range
+      starts at 3000 or lower. The port is redrawn while
+      `check_if_port_in_use` finds it in the output of `ss` or `netstat`;
+      `have_port_finder` MUST exit 1 when neither is found.
   (d) **Launch**: `launch_simple_server`, `launch_simple_sr_server`
       (socket_wrapper and uid_wrapper), `launch_simple_pam_server` and
       `launch_simple_sr_pam_server` (pam_wrapper, nss_wrapper and
@@ -562,7 +567,9 @@ containing `@VPNNET@` without sourcing `random-vpnnet.sh`; confirm it prints
 materialization no `@PLACEHOLDER@` remains in the generated files. Running
 `disconnect-user` and `disconnect-user2` concurrently (`meson test -C build
 disconnect-user disconnect-user2 --repeat 10`) MUST show no `Cannot find
-device` message in either test's log and no timeout.
+device` message in either test's log and no timeout. local — with the
+default `ip_local_port_range` of Linux (32768 to 60999), no port that
+`GETPORT` sets is above 32767, under bash and under dash.
 **Links:** REQ-TEST-USE-001, REQ-TEST-USE-004, REQ-TEST-USE-005,
 REQ-TEST-ENV-001, REQ-TEST-LIB-003, REQ-TEST-LIB-004
 
