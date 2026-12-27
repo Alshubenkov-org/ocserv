@@ -28,6 +28,10 @@
 - The client profile (user-profile) is advertised by its file name rather
   than by its path on the server. Clients store the profile under the name
   advertised, so the name they show changes.
+- The bundled inih was updated to r63. It fixes a one-byte stack buffer
+  under-read on a configuration line of 2047 bytes or more followed by a
+  NUL byte (CVE-2025-71450), and a read error on a configuration file is
+  now reported instead of ending the file there.
 
 
 * Version 1.6.1 (released 2026-12-05)
