@@ -67,7 +67,10 @@ function finish {
   echo -e "${USERPASS}\n${USERPASS}" | /usr/sbin/kadmin.local -q "delete_principal -force ${USERNAME}"
   echo -e "${USERPASS}\n${USERPASS}" | /usr/sbin/kadmin.local -q "delete_principal -force HTTP/kerberos.test"
   rm -f /etc/krb5-keytab
-  grep kerberos.test /etc/hosts && sed '$d' /etc/hosts
+  if test "${HOSTS_ADDED}" = 1; then
+    grep -v ' kerberos\.test$' /etc/hosts >"${OUTFILE}.hosts" && cat "${OUTFILE}.hosts" >/etc/hosts
+    rm -f "${OUTFILE}.hosts"
+  fi
   #undef Fedora33 the krb5kdc doesn't create a PID file
   killall krb5kdc
 }
@@ -106,7 +109,10 @@ echo " * addprinc keytab"
 /usr/sbin/kadmin.local -q "xst -norandkey -k /etc/krb5-keytab HTTP/kerberos.test@KERBEROS.TEST"
 test $? = 0 || exit 1
 
-grep kerberos.test /etc/hosts || echo "${ADDRESS} kerberos.test" >> /etc/hosts
+if ! grep -q kerberos.test /etc/hosts; then
+  echo "${ADDRESS} kerberos.test" >> /etc/hosts
+  HOSTS_ADDED=1
+fi
 
 mkdir -p /etc/ocserv
 cp ${srcdir}/certs/ca.pem /etc/ocserv
