@@ -543,7 +543,11 @@ REQ-TEST-LIB-003
       `oc_run`.
   (g) **Waiting**: `wait_ns_port` and `wait_file_contents` poll for a
       listening port in the server namespace or a pattern in a file, and
-      exit 1 with a message on timeout.
+      exit 1 with a message on timeout; `wait_client_dtls FILE PID
+      [MAX_SECS]` polls the output FILE of the openconnect client PID
+      until it reports "Established DTLS", and returns non-zero, without
+      exiting, when the client exits first or after MAX_SECS (default
+      15), so that a test can also expect a client to be rejected.
 **Strength:** MUST / MUST NOT
 **Status:** DERIVED
 **Source:** `tests/common.sh` (`DEFAULT_ROUTE_FILE` export,
@@ -554,7 +558,8 @@ REQ-TEST-LIB-003
 `cleanup_client_server()`, `require_oc_client()`, `oc_client()`, `oc_run()`,
 `oc_fail()`, `oc_expect()`, `oc_expect_not()`, `oc_value()`,
 `have_port_finder()`, `check_if_port_in_use()`, `wait_ns_port()`,
-`wait_file_contents()`, `GETPORT`); `tests/scripts/vpnc-script`
+`wait_file_contents()`, `wait_client_dtls()`, `GETPORT`);
+`tests/scripts/vpnc-script`
 (`set_default_route()`, `reset_default_route()`); `tests/data/raddb/users`.
 **Acceptance:** local, negative — call `update_config` on a template
 containing `@VPNNET@` without sourcing `random-vpnnet.sh`; confirm it prints

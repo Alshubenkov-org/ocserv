@@ -433,6 +433,20 @@ wait_file_contents() {
 	exit 1
 }
 
+# wait_client_dtls FILE PID [MAX_SECS]
+# Poll until the openconnect client PID reports "Established DTLS" in its
+# output FILE. Returns 1 if the client exits first or after MAX_SECS.
+wait_client_dtls() {
+	local file="$1" pid="$2" max="${3:-15}" elapsed=0
+	while [ "${elapsed}" -lt "${max}" ]; do
+		grep -q "Established DTLS" "${file}" 2>/dev/null && return 0
+		kill -0 "${pid}" 2>/dev/null || return 1
+		sleep 1
+		elapsed=$((elapsed + 1))
+	done
+	return 1
+}
+
 # Find a port number not currently in use.
 GETPORT='
     rc=0

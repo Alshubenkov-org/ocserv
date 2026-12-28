@@ -41,8 +41,7 @@ rm -f $TMPFILE
 echo "$pass" | $OPENCONNECT -q localhost:$PORT $opts -C "$COOKIE" --servercert=pin-sha256:xp3scfzy3rOQsv9NcOve/8YVVv+pHr4qNCXEXrNl5s8= --script=/bin/true --verbose --pid-file pidx.$$ >$TMPFILE 2>&1 &
 CPID=$!
 
-sleep 3
-grep "Established DTLS" $TMPFILE >/dev/null 2>&1
+wait_client_dtls $TMPFILE $CPID
 if test $? != 0;then
 	cat $TMPFILE
 	rm -f $TMPFILE

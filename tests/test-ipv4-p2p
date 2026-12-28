@@ -49,8 +49,7 @@ rm -f $TMPFILE
 echo "$user" | $OPENCONNECT -v localhost:$PORT -u $user -C "$COOKIE" --servercert=$SERVERCERT --script=/bin/true >$TMPFILE 2>&1 &
 CPID=$!
 
-sleep 3
-if ! grep "Established DTLS" $TMPFILE >/dev/null 2>&1;then
+if ! wait_client_dtls $TMPFILE $CPID;then
 	kill $CPID 2>/dev/null
 	return 1
 fi
