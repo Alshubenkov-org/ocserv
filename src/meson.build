@@ -181,6 +181,7 @@ auth_sources = files(
   'auth/pam.c',
   'auth/plain.c',
   'auth/radius.c',
+  'radius-async.c',
   'auth-unix.c',
 )
 
@@ -211,7 +212,7 @@ if pam_dep.found()
   core_deps += pam_dep
 endif
 if radcli_dep.found()
-  core_deps += radcli_dep
+  core_deps += [radcli_dep, radcli2_dep]
 endif
 if gssapi_dep.found()
   core_deps += [gssapi_dep, tasn1_dep]
@@ -235,7 +236,7 @@ ocserv_sources = core_sources + auth_sources + acct_sources + files(
   'main-worker-cmd.c',
   'proc-search.c',
   'route-add.c',
-  'sec-mod.c',
+  'sec-mod.c', 'sec-mod-ipc.c',
   'sec-mod-auth.c',
   'sec-mod-cookies.c',
   'sec-mod-db.c',

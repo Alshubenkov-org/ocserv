@@ -465,6 +465,77 @@ mock module with a counting `auth_deinit`; call
 entry, including entries that never reached `PS_AUTH_COMPLETED`.
 **Links:** —
 
+## IPC — event-driven connections
+
+### REQ-SECMOD-IPC-001 — Independent requests make progress under load
+
+**Requirement:** sec-mod MUST handle IPC in a single-threaded event loop.
+
+- Neither main nor sec-mod waits synchronously for a peer that may itself
+  be waiting for it. A stalled connection does not block unrelated work.
+- Worker IPC uses the file descriptors available to the process without
+  a separate connection count limit. Buffered frames and pending operations
+  remain bounded. Overload does not discard replies to accepted requests.
+- On `EMFILE` or `ENFILE` from `accept()`, sec-mod MUST suspend worker
+  acceptance and retry after a one-second timer. Existing channels, timers
+  and cancellation MUST keep working. Shutdown MUST cancel any pending retry.
+- Each operation completes, times out or is cancelled exactly once. Late
+  replies cannot revive a cancelled operation or affect another request.
+
+**Strength:** MUST
+**Status:** REVIEW
+**Source:** issue #648, `src/sec-mod-ipc.c`, `src/sec-mod-auth.c`
+**Acceptance:** local — while one worker sends an incomplete frame, verify
+that another receives `SecGetPkMsg.pk` and `bits` before the first times out.
+Under repeated descriptor exhaustion, check that main commands progress
+between spaced retries and the queued worker is served after recovery
+(`secmod-accept-emfile`, `secmod-accept-enfile`). Keep the process out
+of descriptors across three retries and verify progress on both main
+channels, one warning and admission of the original worker after recovery
+(`secmod-accept-emfile-sustained`). Verify that shutdown during a pause
+leaves no active listener or timer (`secmod-accept-shutdown`).
+Fill the ordinary reply queue to its production threshold. Verify that
+another ordinary message is refused, that a reserved session reply still
+fits, and that the second main channel progresses independently. Resume
+reading and verify ordered replies (`secmod-main-backpressure`).
+With all open reservations in use, queue all 64 ordinary frames and 256
+deferred replies before reading any of them. Check the order, rejection
+of an excess reply and reuse of the full reservation budget after draining
+(`secmod-main-full-queue`).
+At capacity, verify
+that an excess open is refused, cancellation still works and a new open
+can use the released capacity (`secmod-main-pending-replies`,
+`secmod-main-open-ceiling`).
+With main unable to send, expire an unsent open and cancel a partially
+sent one. Verify that only the transmitted open reaches sec-mod and its
+`request_id` matches `cancel_request_id` (`main-open-backpressure`).
+**Links:** REQ-IPC-001, REQ-IPC-002
+
+### REQ-SECMOD-STATS-001 — Retain authentication failures across IPC backpressure
+
+**Requirement:** During periodic maintenance each sec-mod instance sends
+a `CMD_SECM_STATS` message (`SecmStatsMsg`) to main. Its
+`secmod_auth_failures` field counts failures since the last successful
+enqueue or statistics reset. Main adds this delta to the authentication
+failure counters displayed by `occtl show status`.
+
+If the output queue rejects the message, sec-mod MUST retain the delta
+and include it with any new failures in the next report. A successful
+enqueue MUST consume the delta exactly once. The configured
+`server-stats-reset-time` reset still applies.
+**Strength:** MUST
+**Status:** REVIEW
+**Source:** `src/sec-mod.c` (`send_stats_to_main`),
+`src/sec-mod-ipc.c` (`sec_mod_send_msg`), `src/main-sec-mod-cmd.c`
+(`CMD_SECM_STATS`, `update_auth_failures`)
+**Acceptance:** local, `radius-stats-backpressure` — disable periodic statistics
+reset, pause main and fill sec-mod's output queue with these reports. Cause
+three real authentication failures, attempt multiple reports while congested,
+then resume main. The next successful report MUST expose all three failures
+through occtl. A further report MUST NOT count them again, and one subsequent
+failure MUST increase the total to four. Always resume main during test cleanup.
+**Links:** REQ-SECMOD-IPC-001
+
 ## Completeness notes
 
 - **Vtable gap**: `auth_mod_st` fields `vhost_deinit` and `group_list` have

@@ -31,6 +31,18 @@ typedef struct passwd_msg_st {
 	unsigned int counter;
 } passwd_msg_st;
 
+/* The caller retains this operation until completion or cancellation.
+ * A backend returning ERR_AUTH_PENDING completes exactly once, from loop,
+ * after the initiating function returns (never inline).
+ * auth_cancel must remove all watchers and prevent any later completion. */
+typedef struct auth_async_st {
+	struct ev_loop *loop;
+	/* The backend stores the result in its authentication context
+	 * before notifying the owner of the pending password check. */
+	void (*complete)(void *data, int result);
+	void *data;
+} auth_async_st;
+
 typedef struct auth_mod_st {
 	unsigned int type;
 	unsigned int
@@ -41,6 +53,10 @@ typedef struct auth_mod_st {
 			 const common_auth_init_st *);
 	int (*auth_msg)(void *ctx, void *pool, passwd_msg_st *);
 	int (*auth_pass)(void *ctx, const char *pass, unsigned int pass_len);
+	int (*auth_pass_async)(void *ctx, const char *pass,
+			       unsigned int pass_len,
+			       const auth_async_st *operation);
+	void (*auth_cancel)(void *ctx);
 	int (*auth_group)(void *ctx, const char *suggested, char *groupname,
 			  int groupname_size);
 	int (*auth_user)(void *ctx, char *groupname, int groupname_size);

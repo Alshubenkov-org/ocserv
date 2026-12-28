@@ -37,28 +37,6 @@
 
 #include <radcli/radcli.h>
 
-#ifndef VENDOR_BIT_SIZE
-#define VENDOR_BIT_SIZE 16
-#define VENDOR_MASK 0xffff
-#else
-#define VENDOR_MASK 0xffffffff
-#endif
-
-#define VATTRID_SET(a, v) \
-	((a) | ((uint64_t)((v) & VENDOR_MASK)) << VENDOR_BIT_SIZE)
-
-#define RAD_GROUP_NAME PW_CLASS
-/* Microsoft - RFC 2548 */
-#define MS_PRIMARY_DNS_SERVER VATTRID_SET(28, 311)
-#define MS_SECONDARY_DNS_SERVER VATTRID_SET(29, 311)
-/* Roaring Penguin */
-#define RP_UPSTREAM_SPEED_LIMIT VATTRID_SET(1, 10055)
-#define RP_DOWNSTREAM_SPEED_LIMIT VATTRID_SET(2, 10055)
-
-#if RADCLI_VERSION_NUMBER < 0x010207
-#define CHALLENGE_RC 3
-#endif
-
 #define MAX_CHALLENGES 16
 
 static void radius_vhost_init(void **_vctx, void *pool, void *additional)
@@ -73,17 +51,12 @@ static void radius_vhost_init(void **_vctx, void *pool, void *additional)
 	if (vctx == NULL)
 		goto fail;
 
-	vctx->rh = rc_read_config(config->config);
-	if (vctx->rh == NULL) {
+	/* The built-in dictionary supplies User-Password hiding even when
+	 * the site dictionary omits the encryption flag. */
+	vctx->rh = radius_context_new(vctx, config->config,
+				      config->nas_identifier);
+	if (vctx->rh == NULL)
 		goto fail;
-	}
-
-	if (config->nas_identifier) {
-		strlcpy(vctx->nas_identifier, config->nas_identifier,
-			sizeof(vctx->nas_identifier));
-	} else {
-		vctx->nas_identifier[0] = 0;
-	}
 
 	if (config->group_separator) {
 		strlcpy(vctx->group_separator, config->group_separator,
@@ -93,11 +66,6 @@ static void radius_vhost_init(void **_vctx, void *pool, void *additional)
 			sizeof(vctx->group_separator));
 	}
 
-	if (rc_read_dictionary(vctx->rh, rc_conf_str(vctx->rh, "dictionary")) !=
-	    0) {
-		fprintf(stderr, "error reading the radius dictionary\n");
-		exit(EXIT_FAILURE);
-	}
 	*_vctx = vctx;
 
 	return;
@@ -111,14 +79,13 @@ static void radius_vhost_deinit(void *_vctx)
 	struct radius_vhost_ctx *vctx = _vctx;
 
 	if (vctx->rh != NULL)
-		rc_destroy(vctx->rh);
+		radius_async_deinit(vctx);
 }
 
 static int radius_auth_init(void **ctx, void *pool, void *_vctx,
 			    const common_auth_init_st *info)
 {
 	struct radius_st *pctx;
-	char *default_realm;
 	struct radius_vhost_ctx *vctx = _vctx;
 
 	if (info->username == NULL || info->username[0] == 0) {
@@ -139,15 +106,8 @@ static int radius_auth_init(void **ctx, void *pool, void *_vctx,
 	pctx->vctx = vctx;
 	pctx->passwd_counter = 0;
 
-	default_realm = rc_conf_str(pctx->vctx->rh, "default_realm");
-
-	if ((strchr(info->username, '@') == NULL) && default_realm &&
-	    default_realm[0] != 0) {
-		snprintf(pctx->username, sizeof(pctx->username), "%s@%s",
-			 info->username, default_realm);
-	} else {
-		strlcpy(pctx->username, info->username, sizeof(pctx->username));
-	}
+	/* Keep the local identity intact across challenge rounds. */
+	strlcpy(pctx->username, info->username, sizeof(pctx->username));
 	pctx->id = info->id;
 
 	if (info->user_agent)
@@ -166,14 +126,19 @@ static int radius_auth_group(void *ctx, const char *suggested, char *groupname,
 			     int groupname_size)
 {
 	struct radius_st *pctx = ctx;
+	const struct radius_attrs_st *accepted = pctx->accepted;
 	unsigned int i;
 
 	groupname[0] = 0;
 
+	/* Before an Access-Accept there is no group membership to verify. */
+	if (accepted == NULL)
+		return (suggested == NULL) ? 0 : -1;
+
 	if (suggested != NULL) {
-		for (i = 0; i < pctx->groupnames_size; i++) {
-			if (strcmp(suggested, pctx->groupnames[i]) == 0) {
-				strlcpy(groupname, pctx->groupnames[i],
+		for (i = 0; i < accepted->groupnames_size; i++) {
+			if (strcmp(suggested, accepted->groupnames[i]) == 0) {
+				strlcpy(groupname, accepted->groupnames[i],
 					groupname_size);
 				return 0;
 			}
@@ -186,8 +151,8 @@ static int radius_auth_group(void *ctx, const char *suggested, char *groupname,
 		return -1;
 	}
 
-	if (pctx->groupnames_size > 0 && groupname[0] == 0) {
-		strlcpy(groupname, pctx->groupnames[0], groupname_size);
+	if ((accepted->groupnames_size > 0) && (groupname[0] == 0)) {
+		strlcpy(groupname, accepted->groupnames[0], groupname_size);
 	}
 
 	return 0;
@@ -199,7 +164,7 @@ static int radius_auth_user(void *ctx, char *username, int username_size)
 	return -1;
 }
 
-static void append_route(struct radius_st *pctx, const char *route,
+static void append_route(struct radius_attrs_st *pctx, const char *route,
 			 unsigned int len)
 {
 	unsigned int i;
@@ -231,429 +196,390 @@ static void append_route(struct radius_st *pctx, const char *route,
 	}
 }
 
-/* Parses group of format "OU=group1<sep>group2<sep>group3" */
-static void parse_groupnames(struct radius_st *pctx, char *full)
+/* Keep Class values provisional. A later Service-Type can still reject
+ * the entire reply, so defer all group diagnostics until validation. */
+static void parse_groupnames(struct radius_attrs_st *cfg, const char *full,
+			     const char *sep, bool *truncated)
 {
-	char *p, *p2;
-	const char *sep = pctx->vctx->group_separator;
+	char *groups;
 
-	if (pctx->groupnames_size >= MAX_GROUPS) {
-		oc_syslog(
-			LOG_WARNING,
-			"radius-auth: cannot handle more than %d groups, ignoring group string %s",
-			MAX_GROUPS, full);
-	} else if (strncmp(full, "OU=", 3) == 0) {
-		oc_syslog(LOG_DEBUG, "radius-auth: found group string %s",
-			  full);
-		full += 3;
+	/* All Class attributes share one limit, including plain group names. */
+	if (cfg->groupnames_size >= MAX_GROUPS) {
+		*truncated = true;
+		return;
+	}
 
-		p = talloc_strdup(pctx, full);
-		if (p == NULL)
-			return;
+	/* Only the OU= form uses the configured group separator. */
+	if (strncmp(full, "OU=", 3) != 0) {
+		groups = talloc_strdup(cfg, full);
+		if (groups != NULL)
+			cfg->groupnames[cfg->groupnames_size++] = groups;
+		return;
+	}
 
-		p2 = strsep(&p, sep);
-		while (p2 != NULL) {
-			pctx->groupnames[pctx->groupnames_size++] = p2;
-
-			oc_syslog(LOG_DEBUG, "radius-auth: found group %s", p2);
-
-			p2 = strsep(&p, sep);
-
-			if (pctx->groupnames_size == MAX_GROUPS) {
-				if (p2)
-					oc_syslog(
-						LOG_WARNING,
-						"radius-auth: cannot handle more than %d groups, ignoring trailing group(s) %s",
-						MAX_GROUPS, p2);
-				break;
-			}
+	/* The split names borrow storage owned by the provisional settings. */
+	groups = talloc_strdup(cfg, full + 3);
+	while (groups != NULL) {
+		if (cfg->groupnames_size >= MAX_GROUPS) {
+			*truncated = true;
+			break;
 		}
-	} else {
-		oc_syslog(LOG_DEBUG, "radius-auth: found group string %s",
-			  full);
-		p = talloc_strdup(pctx, full);
-		if (p == NULL)
-			return;
-		pctx->groupnames[pctx->groupnames_size++] = p;
+		cfg->groupnames[cfg->groupnames_size++] = strsep(&groups, sep);
 	}
 }
 
-/* Returns 0 if the user is successfully authenticated, and sets the appropriate group name.
- */
-static int radius_auth_pass(void *ctx, const char *pass, unsigned int pass_len)
+/* Apply only well-typed values so a malformed duplicate never erases
+ * a timer or rate limit already decoded from this reply. */
+static void radius_integer(const radcli_avp *avp, uint32_t *output)
 {
-	struct radius_st *pctx = ctx;
-	VALUE_PAIR *send = NULL, *recvd = NULL;
-	uint32_t service;
-	char route[72];
-	char txt[64];
-	VALUE_PAIR *vp;
-	int ret;
+	uint32_t value;
 
-	/* send Access-Request */
-	oc_syslog(LOG_DEBUG,
-		  "radius-auth: communicating username (%s) and password",
-		  pctx->username);
-	if (rc_avpair_add(pctx->vctx->rh, &send, PW_USER_NAME, pctx->username,
-			  -1, 0) == NULL) {
-		oc_syslog(
-			LOG_ERR,
-			"%s:%u: error in constructing radius message for user '%s'",
-			__func__, __LINE__, pctx->username);
+	if ((radcli_attr_def_type(radcli_avp_def(avp)) ==
+	     RADCLI_TYPE_INTEGER) &&
+	    (radcli_avp_get_uint32(avp, &value) == 0))
+		*output = value;
+}
+
+/* Reserved Framed-IP-Address values request NAS-side assignment. The
+ * same bit patterns are valid for other attributes, including masks. */
+static void radius_ip4(const radcli_avp *avp, char output[MAX_IP_STR],
+		       bool framed)
+{
+	uint32_t value;
+
+	if ((radcli_attr_def_type(radcli_avp_def(avp)) != RADCLI_TYPE_IPADDR) ||
+	    (radcli_avp_get_uint32(avp, &value) < 0))
+		return;
+	if (framed && ((value == UINT32_MAX) || (value == (UINT32_MAX - 1))))
+		return;
+	value = htonl(value);
+	inet_ntop(AF_INET, &value, output, MAX_IP_STR);
+}
+
+/* Resolve definitions once in the dictionary that decoded the reply.
+ * Process attributes in wire order, keeping repeated routes and groups
+ * and the last usable value for each scalar. */
+static int apply_accept_attrs(struct radius_st *pctx,
+			      const radcli_avp_list *attrs)
+{
+	radcli_ctx *rh = pctx->vctx->rh;
+	const radcli_attr_def *service =
+		radcli_dict_lookup_num(rh, PW_SERVICE_TYPE, 0);
+	const radcli_attr_def *class_attr =
+		radcli_dict_lookup_num(rh, PW_CLASS, 0);
+	const radcli_attr_def *ip4 =
+		radcli_dict_lookup_num(rh, PW_FRAMED_IP_ADDRESS, 0);
+	const radcli_attr_def *ip4_mask =
+		radcli_dict_lookup_num(rh, PW_FRAMED_IP_NETMASK, 0);
+	const radcli_attr_def *dns1 = radcli_dict_lookup_num(rh, 28, 311);
+	const radcli_attr_def *dns2 = radcli_dict_lookup_num(rh, 29, 311);
+	const radcli_attr_def *ip6_addr =
+		radcli_dict_lookup_num(rh, PW_FRAMED_IPV6_ADDRESS, 0);
+	const radcli_attr_def *delegated =
+		radcli_dict_lookup_num(rh, PW_DELEGATED_IPV6_PREFIX, 0);
+	const radcli_attr_def *ip6_prefix =
+		radcli_dict_lookup_num(rh, PW_FRAMED_IPV6_PREFIX, 0);
+	const radcli_attr_def *dns6 =
+		radcli_dict_lookup_num(rh, PW_DNS_SERVER_IPV6_ADDRESS, 0);
+	const radcli_attr_def *route4 =
+		radcli_dict_lookup_num(rh, PW_FRAMED_ROUTE, 0);
+	const radcli_attr_def *route6 =
+		radcli_dict_lookup_num(rh, PW_FRAMED_IPV6_ROUTE, 0);
+	const radcli_attr_def *interim =
+		radcli_dict_lookup_num(rh, PW_ACCT_INTERIM_INTERVAL, 0);
+	const radcli_attr_def *timeout =
+		radcli_dict_lookup_num(rh, PW_SESSION_TIMEOUT, 0);
+	const radcli_attr_def *rx = radcli_dict_lookup_num(rh, 1, 10055);
+	const radcli_attr_def *tx = radcli_dict_lookup_num(rh, 2, 10055);
+	radcli_avp_iter it = radcli_avp_list_iter(attrs);
+	const radcli_avp *avp;
+	const char *text;
+	unsigned int prefix;
+	uint32_t value;
+	struct in6_addr ip6;
+	char address[MAX_IP_STR], route[MAX_IP_STR + 8];
+	bool groups_truncated = false;
+	struct radius_attrs_st *cfg = talloc_zero(pctx, struct radius_attrs_st);
+
+	/* Groups and routes belong to the provisional settings until every
+	 * Service-Type in the reply has been checked. */
+	if (cfg == NULL) {
+		oc_syslog(LOG_ERR,
+			  "radius-auth: cannot allocate session settings");
 		return ERR_AUTH_FAIL;
 	}
-
-	if (rc_avpair_add(pctx->vctx->rh, &send, PW_USER_PASSWORD, (char *)pass,
-			  -1, 0) == NULL) {
-		oc_syslog(
-			LOG_ERR,
-			"%s:%u: error in constructing radius message for user '%s'",
-			__func__, __LINE__, pctx->username);
-		ret = ERR_AUTH_FAIL;
-		goto cleanup;
-	}
-
-	if (pctx->our_ip[0] != 0) {
-		struct in_addr in;
-		struct in6_addr in6;
-
-		if (inet_pton(AF_INET, pctx->our_ip, &in) != 0) {
-			in.s_addr = ntohl(in.s_addr);
-			if (rc_avpair_add(pctx->vctx->rh, &send,
-					  PW_NAS_IP_ADDRESS, (char *)&in,
-					  sizeof(struct in_addr), 0) == NULL) {
+	while ((avp = radcli_avp_iter_next(&it)) != NULL) {
+		const radcli_attr_def *def = radcli_avp_def(avp);
+		if (def == NULL)
+			continue;
+		if (def == service) {
+			/* A conflicting service invalidates even earlier attributes. */
+			if ((radcli_avp_get_uint32(avp, &value) == 0) &&
+			    (value != PW_FRAMED)) {
 				oc_syslog(
-					LOG_ERR,
-					"%s:%u: error in constructing radius message for user '%s'",
-					__func__, __LINE__, pctx->username);
-				ret = ERR_AUTH_FAIL;
-				goto cleanup;
+					LOG_NOTICE,
+					"radius-auth: unsupported Service-Type %u for user '%s'",
+					value, pctx->username);
+				talloc_free(cfg);
+				return ERR_AUTH_CONTINUE;
 			}
-		} else if (inet_pton(AF_INET6, pctx->our_ip, &in6) != 0) {
-			if (rc_avpair_add(pctx->vctx->rh, &send,
-					  PW_NAS_IPV6_ADDRESS, (char *)&in6,
-					  sizeof(struct in6_addr), 0) == NULL) {
+		} else if (def == class_attr) {
+			/* Each Class can name one group or a list of groups. */
+			text = radcli_avp_get_cstr(avp);
+			if (text != NULL)
+				parse_groupnames(cfg, text,
+						 pctx->vctx->group_separator,
+						 &groups_truncated);
+		} else if (def == ip4) {
+			/* Only the host address has special assignment sentinels. */
+			radius_ip4(avp, cfg->ipv4, true);
+		} else if (def == ip4_mask) {
+			radius_ip4(avp, cfg->ipv4_mask, false);
+		} else if (def == dns1) {
+			radius_ip4(avp, cfg->ipv4_dns1, false);
+		} else if (def == dns2) {
+			radius_ip4(avp, cfg->ipv4_dns2, false);
+		} else if (def == ip6_addr) {
+			/* A host address supplies the legacy /64 network default. */
+			if ((radcli_avp_get_ip6(avp, &ip6, &prefix) == 0) &&
+			    inet_ntop(AF_INET6, &ip6, cfg->ipv6,
+				      sizeof(cfg->ipv6))) {
+				strlcpy(cfg->ipv6_net, cfg->ipv6,
+					sizeof(cfg->ipv6_net));
+				cfg->ipv6_subnet_prefix = 64;
+			}
+		} else if (def == delegated) {
+			/* radcli validates and expands the wire-encoded prefix. */
+			if ((radcli_avp_get_ip6(avp, &ip6, &prefix) == 0) &&
+			    inet_ntop(AF_INET6, &ip6, cfg->ipv6,
+				      sizeof(cfg->ipv6)))
+				cfg->ipv6_subnet_prefix = prefix;
+		} else if (def == ip6_prefix) {
+			/* Framed prefixes become routes, not delegated addresses. */
+			if ((radcli_avp_get_ip6(avp, &ip6, &prefix) == 0) &&
+			    inet_ntop(AF_INET6, &ip6, address,
+				      sizeof(address))) {
+				snprintf(route, sizeof(route), "%s/%u", address,
+					 prefix);
+				append_route(cfg, route, strlen(route));
+			}
+		} else if (def == dns6) {
+			/* Keep two resolvers and report every additional address. */
+			if (radcli_avp_get_ip6(avp, &ip6, &prefix) < 0)
+				continue;
+			if (!cfg->ipv6_dns1[0])
+				inet_ntop(AF_INET6, &ip6, cfg->ipv6_dns1,
+					  MAX_IP_STR);
+			else if (!cfg->ipv6_dns2[0])
+				inet_ntop(AF_INET6, &ip6, cfg->ipv6_dns2,
+					  MAX_IP_STR);
+			else if (inet_ntop(AF_INET6, &ip6, address,
+					   sizeof(address)))
 				oc_syslog(
-					LOG_ERR,
-					"%s:%u: error in constructing radius message for user '%s'",
-					__func__, __LINE__, pctx->username);
-				ret = ERR_AUTH_FAIL;
-				goto cleanup;
-			}
+					LOG_NOTICE,
+					"radius-auth: cannot handle more than 2 DNS servers, ignoring additional DNS server from RADIUS: %s",
+					address);
+		} else if ((def == route4) || (def == route6)) {
+			/* Text routes use the shared CIDR validation and ownership. */
+			text = radcli_avp_get_cstr(avp);
+			if (text)
+				append_route(cfg, text, strlen(text));
+		} else if (def == interim) {
+			/* Timers and bandwidth limits use the last valid integer. */
+			radius_integer(avp, &cfg->interim_interval_secs);
+		} else if (def == timeout) {
+			radius_integer(avp, &cfg->session_timeout_secs);
+		} else if (def == rx) {
+			radius_integer(avp, &cfg->rx_per_sec);
+		} else if (def == tx) {
+			radius_integer(avp, &cfg->tx_per_sec);
 		}
 	}
 
-	if (pctx->vctx->nas_identifier[0] != 0) {
-		if (rc_avpair_add(pctx->vctx->rh, &send, PW_NAS_IDENTIFIER,
-				  pctx->vctx->nas_identifier, -1, 0) == NULL) {
+	/* Publish and report only groups from a fully validated reply.
+	 * Report the shared limit once, without printing discarded names. */
+	pctx->accepted = cfg;
+	if (groups_truncated)
+		oc_syslog(LOG_WARNING,
+			  "radius-auth: ignoring groups beyond the limit of %d",
+			  MAX_GROUPS);
+	for (unsigned int i = 0; i < cfg->groupnames_size; i++)
+		oc_syslog(LOG_DEBUG, "radius-auth: found group %s",
+			  cfg->groupnames[i]);
+	return 0;
+}
+
+/* Keep the transport outcome separate from the native RADIUS reply code.
+ * Log failures before the retry decision, without copying reply text to
+ * the log. A successful Access-Accept needs no prompt lookup. */
+static int radius_auth_result(struct radius_st *pctx, int status,
+			      radcli_code code, const radcli_avp_list *attrs)
+{
+	radcli_ctx *rh = pctx->vctx->rh;
+
+	pctx->pass_msg[0] = 0;
+	if (status != RADCLI_OK) {
+		/* No reply code or attributes are valid on transport failure. */
+		const char *reason = "error";
+		if (status == RADCLI_TIMEOUT)
+			reason = "timeout";
+		oc_syslog(LOG_NOTICE,
+			  "radius-auth: no reply for user '%s' (%s)",
+			  pctx->username, reason);
+		return ERR_AUTH_UNAVAILABLE;
+	} else if (code == RADCLI_CODE_ACCESS_ACCEPT) {
+		/* An unsupported service follows the normal rejection policy. */
+		int ret = apply_accept_attrs(pctx, attrs);
+		if (ret != ERR_AUTH_CONTINUE)
+			return ret;
+	} else if (code == RADCLI_CODE_ACCESS_REJECT) {
+		oc_syslog(LOG_NOTICE,
+			  "radius-auth: Access-Reject for user '%s'",
+			  pctx->username);
+	} else if (code != RADCLI_CODE_ACCESS_CHALLENGE) {
+		oc_syslog(LOG_NOTICE,
+			  "radius-auth: unexpected reply %d for user '%s'",
+			  code, pctx->username);
+		return ERR_AUTH_UNAVAILABLE;
+	}
+
+	/* Only prompts and unsuccessful replies can reach the client here.
+	 * The helper returns the full length even when the buffer is short. */
+	if ((status == RADCLI_OK) && (attrs != NULL)) {
+		int len = radcli_avp_concat_str_by_num(
+			pctx->pass_msg, sizeof(pctx->pass_msg), attrs, rh,
+			PW_REPLY_MESSAGE, 0, "\n");
+		if (len >= (int)sizeof(pctx->pass_msg))
 			oc_syslog(
-				LOG_ERR,
-				"%s:%u: error in constructing radius message for user '%s'",
-				__func__, __LINE__, pctx->username);
-			ret = ERR_AUTH_FAIL;
-			goto cleanup;
+				LOG_WARNING,
+				"radius-auth: Reply-Message truncated for user '%s'",
+				pctx->username);
+	}
+	if ((status == RADCLI_OK) && (code == RADCLI_CODE_ACCESS_CHALLENGE)) {
+		const void *state;
+		size_t size;
+		/* State is opaque, may contain NULs, and must outlive this reply. */
+		if (radcli_avp_get_bytes_by_num(attrs, rh, PW_STATE, 0, &state,
+						&size) == 0 &&
+		    size > 0) {
+			pctx->state = talloc_memdup(pctx, state, size);
+			pctx->state_len = pctx->state ? size : 0;
+			pctx->id++;
 		}
+		if (!pctx->pass_msg[0] || !pctx->state ||
+		    pctx->passwd_counter >= MAX_CHALLENGES) {
+			/* The next round requires both a prompt and opaque State. */
+			oc_syslog(
+				LOG_NOTICE,
+				"radius-auth: invalid or excessive challenge for user '%s'",
+				pctx->username);
+			strlcpy(pctx->pass_msg, pass_msg_failed,
+				sizeof(pctx->pass_msg));
+			return ERR_AUTH_FAIL;
+		}
+		return ERR_AUTH_CONTINUE;
 	}
 
-	if (rc_avpair_add(pctx->vctx->rh, &send, PW_CALLING_STATION_ID,
-			  pctx->remote_ip, -1, 0) == NULL) {
+	/* Allow a bounded retry only for the initial password. */
+	if (pctx->pass_msg[0] == 0)
+		strlcpy(pctx->pass_msg, pass_msg_failed,
+			sizeof(pctx->pass_msg));
+	if ((pctx->retries++ < (MAX_PASSWORD_TRIES - 1)) &&
+	    (pctx->passwd_counter == 0))
+		return ERR_AUTH_CONTINUE;
+	return ERR_AUTH_FAIL;
+}
+
+/* The transport hands over a detached reply list. Finish parsing before
+ * calling sec-mod, since completing the operation can destroy pctx. */
+static void radius_auth_complete(void *data, int status, radcli_code code,
+				 radcli_avp_list *pairs)
+{
+	struct radius_st *pctx = data;
+	const auth_async_st *operation = pctx->operation;
+	int result;
+
+	pctx->request = NULL;
+	pctx->operation = NULL;
+	result = radius_auth_result(pctx, status, code, pairs);
+	radcli_avp_list_free(pairs);
+	operation->complete(operation->data, result);
+}
+
+static void radius_auth_cancel(void *ctx)
+{
+	struct radius_st *pctx = ctx;
+
+	radius_async_cancel(pctx->request);
+	pctx->request = NULL;
+	pctx->operation = NULL;
+}
+
+/* Build one Access-Request. Attribute errors remain sticky in radcli, so
+ * a missing dictionary attribute or allocation failure cannot send a
+ * partially constructed credential packet. State is consumed only on submit. */
+static int radius_auth_pass_async(void *ctx, const char *pass,
+				  unsigned int pass_len,
+				  const auth_async_st *operation)
+{
+	struct radius_st *pctx = ctx;
+	radcli_ctx *rh = pctx->vctx->rh;
+	radcli_avp_list *send = radcli_avp_list_new();
+	int ret = ERR_AUTH_UNAVAILABLE;
+	if (send == NULL) {
+		/* No request exists to deliver a later completion error. */
+		oc_syslog(LOG_ERR,
+			  "radius-auth: cannot allocate Access-Request");
+		return ret;
+	}
+	/* Let radcli apply default_realm to each outgoing User-Name. */
+	radcli_avp_add_username(send, rh, pctx->username, NULL);
+	radcli_avp_add_bytes_by_num(send, rh, PW_USER_PASSWORD, 0, pass,
+				    pass_len);
+	radius_add_nas(pctx->vctx, send, pctx->our_ip);
+	radcli_avp_add_str_by_num(send, rh, PW_CALLING_STATION_ID, 0,
+				  pctx->remote_ip);
+	/* Authentication and accounting share one logical session identifier. */
+	if (pctx->sid[0])
+		radcli_avp_add_str_by_num(send, rh, PW_ACCT_SESSION_ID, 0,
+					  pctx->sid);
+	if (pctx->user_agent[0])
+		radcli_avp_add_str_by_num(send, rh, PW_CONNECT_INFO, 0,
+					  pctx->user_agent);
+	radcli_avp_add_uint32_by_num(send, rh, PW_SERVICE_TYPE, 0,
+				     PW_AUTHENTICATE_ONLY);
+	radcli_avp_add_uint32_by_num(send, rh, PW_NAS_PORT_TYPE, 0, PW_ASYNC);
+	if (pctx->state)
+		radcli_avp_add_bytes_by_num(send, rh, PW_STATE, 0, pctx->state,
+					    pctx->state_len);
+	if (radcli_avp_list_error(send)) {
+		/* Refuse incomplete credentials before handing them to radcli. */
 		oc_syslog(
 			LOG_ERR,
-			"%s:%u: error in constructing radius message for user '%s'",
-			__func__, __LINE__, pctx->username);
-		ret = ERR_AUTH_FAIL;
+			"radius-auth: cannot build Access-Request for user '%s'",
+			pctx->username);
 		goto cleanup;
 	}
-
-	/* RFC 2866 (5.5) allows an Access-Request to carry Acct-Session-Id and
-	 * requires the same value in the session's Accounting-Requests. Sending
-	 * it already at authentication time lets the RADIUS server correlate the
-	 * two exchanges by a single per-session key (#751). */
-	if (pctx->sid[0] != 0) {
-		if (rc_avpair_add(pctx->vctx->rh, &send, PW_ACCT_SESSION_ID,
-				  pctx->sid, -1, 0) == NULL) {
-			oc_syslog(
-				LOG_ERR,
-				"%s:%u: error in constructing radius message for user '%s'",
-				__func__, __LINE__, pctx->username);
-			ret = ERR_AUTH_FAIL;
-			goto cleanup;
-		}
-	}
-
-	if (pctx->user_agent[0] != 0) {
-		if (rc_avpair_add(pctx->vctx->rh, &send, PW_CONNECT_INFO,
-				  pctx->user_agent, -1, 0) == NULL) {
-			oc_syslog(
-				LOG_ERR,
-				"%s:%u: error in constructing radius message for user '%s'",
-				__func__, __LINE__, pctx->username);
-			ret = ERR_AUTH_FAIL;
-			goto cleanup;
-		}
-	}
-
-	service = PW_AUTHENTICATE_ONLY;
-	if (rc_avpair_add(pctx->vctx->rh, &send, PW_SERVICE_TYPE, &service, -1,
-			  0) == NULL) {
+	/* All transports return pending; only completion may advance auth. */
+	pctx->pass_msg[0] = 0;
+	pctx->operation = operation;
+	ret = radius_async_submit(pctx->vctx, pctx, operation->loop,
+				  RADCLI_CODE_ACCESS_REQUEST, false, send,
+				  radius_auth_complete, pctx, &pctx->request);
+	if (ret != ERR_AUTH_PENDING) {
+		/* Submission failed synchronously, so no callback will log it. */
 		oc_syslog(
-			LOG_ERR,
-			"%s:%u: error in constructing radius message for user '%s'",
-			__func__, __LINE__, pctx->username);
-		ret = ERR_AUTH_FAIL;
-		goto cleanup;
-	}
-
-	service = PW_ASYNC;
-	if (rc_avpair_add(pctx->vctx->rh, &send, PW_NAS_PORT_TYPE, &service, -1,
-			  0) == NULL) {
-		oc_syslog(
-			LOG_ERR,
-			"%s:%u: error in constructing radius message for user '%s'",
-			__func__, __LINE__, pctx->username);
-		ret = ERR_AUTH_FAIL;
-		goto cleanup;
-	}
-
-	if (pctx->state != NULL) {
-		if (rc_avpair_add(pctx->vctx->rh, &send, PW_STATE, pctx->state,
-				  pctx->state_len, 0) == NULL) {
-			oc_syslog(
-				LOG_ERR,
-				"%s:%u: error in constructing radius message for user '%s'",
-				__func__, __LINE__, pctx->username);
-			ret = ERR_AUTH_FAIL;
-			goto cleanup;
-		}
+			LOG_NOTICE,
+			"radius-auth: cannot submit Access-Request for user '%s'",
+			pctx->username);
+		pctx->operation = NULL;
+	} else {
 		talloc_free(pctx->state);
 		pctx->state = NULL;
 		pctx->state_len = 0;
 	}
-
-	pctx->pass_msg[0] = 0;
-	ret = rc_aaa(pctx->vctx->rh, 0, send, &recvd, pctx->pass_msg, 0,
-		     PW_ACCESS_REQUEST);
-
-	if (ret == OK_RC) {
-		uint32_t ipv4;
-		uint8_t ipv6[16];
-
-		vp = recvd;
-
-		while (vp != NULL) {
-			if (vp->attribute == PW_SERVICE_TYPE &&
-			    vp->lvalue != PW_FRAMED) {
-				oc_syslog(
-					LOG_ERR,
-					"%s:%u: unknown radius service type '%d'",
-					__func__, __LINE__, (int)vp->lvalue);
-				goto fail;
-			} else if (vp->attribute == RAD_GROUP_NAME &&
-				   vp->type == PW_TYPE_STRING) {
-				/* Group-Name */
-				parse_groupnames(pctx, vp->strvalue);
-			} else if (vp->attribute == PW_FRAMED_IPV6_ADDRESS &&
-				   vp->type == PW_TYPE_IPV6ADDR) {
-				/* Framed-IPv6-Address */
-				if (inet_ntop(AF_INET6, vp->strvalue,
-					      pctx->ipv6,
-					      sizeof(pctx->ipv6)) != NULL) {
-					pctx->ipv6_subnet_prefix = 64;
-					strlcpy(pctx->ipv6_net, pctx->ipv6,
-						sizeof(pctx->ipv6_net));
-				}
-			} else if (vp->attribute == PW_DELEGATED_IPV6_PREFIX &&
-				   vp->type == PW_TYPE_IPV6PREFIX &&
-				   vp->lvalue > 2 && vp->lvalue <= 18) {
-				/* Delegated-IPv6-Prefix */
-				if (inet_ntop(AF_INET6, vp->strvalue,
-					      pctx->ipv6,
-					      sizeof(pctx->ipv6)) != NULL) {
-					memset(ipv6, 0, sizeof(ipv6));
-					memcpy(ipv6, vp->strvalue + 2,
-					       vp->lvalue - 2);
-					if (inet_ntop(AF_INET6, ipv6,
-						      pctx->ipv6,
-						      sizeof(pctx->ipv6)) !=
-					    NULL) {
-						pctx->ipv6_subnet_prefix =
-							(unsigned int)(unsigned char)
-								vp->strvalue[1];
-					}
-				}
-			} else if (vp->attribute == PW_FRAMED_IPV6_PREFIX &&
-				   vp->type == PW_TYPE_IPV6PREFIX) {
-				if (vp->lvalue > 2 && vp->lvalue <= 18) {
-					/* Framed-IPv6-Prefix */
-					memset(ipv6, 0, sizeof(ipv6));
-					memcpy(ipv6, vp->strvalue + 2,
-					       vp->lvalue - 2);
-					if (inet_ntop(AF_INET6, ipv6, txt,
-						      sizeof(txt)) != NULL) {
-						snprintf(
-							route, sizeof(route),
-							"%s/%u", txt,
-							(unsigned int)(unsigned char)
-								vp->strvalue[1]);
-						append_route(pctx, route,
-							     strlen(route));
-					}
-				}
-			} else if (vp->attribute ==
-					   PW_DNS_SERVER_IPV6_ADDRESS &&
-				   vp->type == PW_TYPE_IPV6ADDR) {
-				/* DNS-Server-IPv6-Address */
-				if (pctx->ipv6_dns1[0] == 0)
-					inet_ntop(AF_INET6, vp->strvalue,
-						  pctx->ipv6_dns1,
-						  sizeof(pctx->ipv6_dns1));
-				else if (pctx->ipv6_dns2[0] == 0)
-					inet_ntop(AF_INET6, vp->strvalue,
-						  pctx->ipv6_dns2,
-						  sizeof(pctx->ipv6_dns2));
-				else {
-					char dst[MAX_IP_STR];
-
-					inet_ntop(AF_INET6, vp->strvalue, dst,
-						  sizeof(dst));
-					oc_syslog(
-						LOG_NOTICE,
-						"radius-auth: cannot handle more than 2 DNS servers, ignoring additional DNS server from RADIUS: %s",
-						dst);
-				}
-			} else if (vp->attribute == PW_FRAMED_IP_ADDRESS &&
-				   vp->type == PW_TYPE_IPADDR) {
-				/* Framed-IP-Address */
-				if (vp->lvalue != 0xffffffff &&
-				    vp->lvalue != 0xfffffffe) {
-					/* According to RFC2865 the values above (fe) instruct the
-					 * server to assign an address from the pool of the server,
-					 * and (ff) to assign address as negotiated with the client.
-					 * We don't negotiate with clients.
-					 */
-					ipv4 = htonl(vp->lvalue);
-					inet_ntop(AF_INET, &ipv4, pctx->ipv4,
-						  sizeof(pctx->ipv4));
-				}
-			} else if (vp->attribute == PW_FRAMED_IP_NETMASK &&
-				   vp->type == PW_TYPE_IPADDR) {
-				/* Framed-IP-Netmask */
-				ipv4 = htonl(vp->lvalue);
-				inet_ntop(AF_INET, &ipv4, pctx->ipv4_mask,
-					  sizeof(pctx->ipv4_mask));
-			} else if (vp->attribute == MS_PRIMARY_DNS_SERVER &&
-				   vp->type == PW_TYPE_IPADDR) {
-				/* MS-Primary-DNS-Server */
-				ipv4 = htonl(vp->lvalue);
-				inet_ntop(AF_INET, &ipv4, pctx->ipv4_dns1,
-					  sizeof(pctx->ipv4_dns1));
-			} else if (vp->attribute == MS_SECONDARY_DNS_SERVER &&
-				   vp->type == PW_TYPE_IPADDR) {
-				/* MS-Secondary-DNS-Server */
-				ipv4 = htonl(vp->lvalue);
-				inet_ntop(AF_INET, &ipv4, pctx->ipv4_dns2,
-					  sizeof(pctx->ipv4_dns2));
-			} else if (vp->attribute == PW_FRAMED_ROUTE &&
-				   vp->type == PW_TYPE_STRING) {
-				/* Framed-Route */
-				append_route(pctx, vp->strvalue, vp->lvalue);
-			} else if (vp->attribute == PW_FRAMED_IPV6_ROUTE &&
-				   vp->type == PW_TYPE_STRING) {
-				/* Framed-IPv6-Route */
-				append_route(pctx, vp->strvalue, vp->lvalue);
-			} else if (vp->attribute == PW_ACCT_INTERIM_INTERVAL &&
-				   vp->type == PW_TYPE_INTEGER) {
-				pctx->interim_interval_secs = vp->lvalue;
-			} else if (vp->attribute == PW_SESSION_TIMEOUT &&
-				   vp->type == PW_TYPE_INTEGER) {
-				pctx->session_timeout_secs = vp->lvalue;
-			} else if (vp->attribute == RP_UPSTREAM_SPEED_LIMIT &&
-				   vp->type == PW_TYPE_INTEGER) {
-				pctx->rx_per_sec = vp->lvalue;
-			} else if (vp->attribute == RP_DOWNSTREAM_SPEED_LIMIT &&
-				   vp->type == PW_TYPE_INTEGER) {
-				pctx->tx_per_sec = vp->lvalue;
-			} else {
-				oc_syslog(
-					LOG_DEBUG,
-					"radius-auth: ignoring server's attribute (%u,%u) of type %u",
-#ifndef ATTRID /* FreeRADIUS client >= 1.1.8 */
-					(unsigned int)vp->attribute,
-#else
-					(unsigned int)ATTRID(vp->attribute),
-#endif
-#ifndef VENDOR /* FreeRADIUS client >= 1.1.8 */
-					(unsigned int)vp->vendor,
-#else
-					(unsigned int)VENDOR(vp->attribute),
-#endif
-					(unsigned int)vp->type);
-			}
-			vp = vp->next;
-		}
-
-		ret = 0;
-		goto cleanup;
-	} else if (ret == CHALLENGE_RC) {
-		vp = recvd;
-
-		while (vp != NULL) {
-			if (vp->attribute == PW_STATE &&
-			    vp->type == PW_TYPE_STRING) {
-				/* State */
-				if (vp->lvalue > 0) {
-					pctx->state = talloc_memdup(
-						pctx, vp->strvalue, vp->lvalue);
-					pctx->state_len =
-						pctx->state ? vp->lvalue : 0;
-				}
-
-				pctx->id++;
-				oc_syslog(
-					LOG_DEBUG,
-					"radius-auth: Access-Challenge response stage %u, State length %u",
-					pctx->passwd_counter, vp->lvalue);
-				ret = ERR_AUTH_CONTINUE;
-			}
-			vp = vp->next;
-		}
-
-		/* PW_STATE or PW_REPLY_MESSAGE is empty or MAX_CHALLENGES limit exceeded */
-		if ((pctx->pass_msg[0] == 0) || (pctx->state == NULL) ||
-		    (pctx->passwd_counter >= MAX_CHALLENGES)) {
-			strlcpy(pctx->pass_msg, pass_msg_failed,
-				sizeof(pctx->pass_msg));
-			oc_syslog(
-				LOG_ERR,
-				"radius-auth: Access-Challenge with invalid State or Reply-Message, or max number of password requests exceeded");
-			ret = ERR_AUTH_FAIL;
-		}
-		goto cleanup;
-	} else {
-fail:
-		if (pctx->pass_msg[0] == 0)
-			strlcpy(pctx->pass_msg, pass_msg_failed,
-				sizeof(pctx->pass_msg));
-
-		if (pctx->retries++ < MAX_PASSWORD_TRIES - 1 &&
-		    pctx->passwd_counter == 0) {
-			ret = ERR_AUTH_CONTINUE;
-			goto cleanup;
-		}
-
-		oc_syslog(
-			LOG_NOTICE,
-			"radius-auth: error authenticating user '%s' (code %d)",
-			pctx->username, ret);
-		ret = ERR_AUTH_FAIL;
-		goto cleanup;
-	}
-
 cleanup:
-	if (send != NULL)
-		rc_avpair_free(send);
-	if (recvd != NULL)
-		rc_avpair_free(recvd);
+	radcli_avp_list_free(send);
 	return ret;
 }
 
@@ -685,6 +611,8 @@ static void radius_auth_deinit(void *ctx)
 {
 	struct radius_st *pctx = ctx;
 
+	radius_auth_cancel(ctx);
+
 	talloc_free(pctx);
 }
 
@@ -696,7 +624,8 @@ const struct auth_mod_st radius_auth_funcs = {
 	.auth_init = radius_auth_init,
 	.auth_deinit = radius_auth_deinit,
 	.auth_msg = radius_auth_msg,
-	.auth_pass = radius_auth_pass,
+	.auth_pass_async = radius_auth_pass_async,
+	.auth_cancel = radius_auth_cancel,
 	.auth_user = radius_auth_user,
 	.auth_group = radius_auth_group,
 	.group_list = NULL

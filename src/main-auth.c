@@ -152,13 +152,21 @@ int handle_auth_cookie_req(sec_mod_instance_st *sec_mod_instance,
 		}
 	}
 
-	/* loads sup config and basic proc info (e.g., username) */
-	ret = session_open(sec_mod_instance, proc, req->cookie.data,
-			   req->cookie.len);
-	if (ret < 0) {
-		mslog(s, proc, LOG_INFO, "could not open session");
+	/* Store only bounded request data before protobuf's input pool is freed. */
+	memcpy(proc->sid, req->cookie.data, req->cookie.len);
+	if (req->hostname != NULL)
+		strlcpy(proc->hostname, req->hostname, sizeof(proc->hostname));
+	return session_open(sec_mod_instance, proc, proc->sid,
+			    sizeof(proc->sid));
+}
+
+int complete_auth_cookie_req(main_server_st *s, proc_st *proc)
+{
+	struct proc_st *old_proc = proc_search_sid(s, proc->sid);
+	/* The old connection may have disappeared or been invalidated while
+	 * RADIUS was pending. Resolve it now instead of retaining its pointer. */
+	if (old_proc != NULL && old_proc->invalidated)
 		return -1;
-	}
 
 	/* disconnect and reuse previous session's IPs*/
 	if (old_proc != NULL) {
@@ -182,14 +190,6 @@ int handle_auth_cookie_req(sec_mod_instance_st *sec_mod_instance,
 	} else {
 		mslog(s, proc, LOG_INFO, "new user session");
 	}
-
-	/* update the SID */
-	memcpy(proc->sid, req->cookie.data, req->cookie.len);
-	/* this also hints to call session_close() */
-	proc->active_sid = 1;
-
-	if (req->hostname != NULL)
-		strlcpy(proc->hostname, req->hostname, sizeof(proc->hostname));
 
 	/* add the links to proc hash */
 	if (proc_table_add(s, proc) < 0) {

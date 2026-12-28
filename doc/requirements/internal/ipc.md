@@ -273,6 +273,73 @@ inspect `e->exptime` before/after, confirm it advances by
 `cookie-timeout` documentation.
 **Links:** REQ-IPC-021
 
+### REQ-IPC-025 — Pending session admission is correlated and cancellable
+
+**Requirement:** main MUST send session-open requests over its asynchronous
+sec-mod channel with a nonzero, monotonically increasing per-instance
+`request_id`; replies MUST echo it. sec-mod MUST reject a session-open on
+the synchronous channel or with an absent or zero identifier before session
+lookup. The synchronous channel MUST still serve ordinary session-close
+requests and return their statistics. main MUST match the instance and request
+identifier before applying session configuration. Worker removal or the
+120-second admission deadline MUST cancel the matching pending operation
+using `SECM_SESSION_CLOSE.cancel_request_id` with `no_reply=true`. Cancellation
+MUST NOT decrement an unopened session's reference count. An already queued
+successful reply arriving after cancellation MUST be balanced by a normal
+session-close without a reply. This close MUST release the acquired reference
+without setting a server-disconnect reason or folding another worker's live
+traffic counters into the saved totals. The same release applies when main
+rejects a successful open before admitting the worker. An otherwise valid cookie MUST
+remain usable for reconnection. Partial replies MUST NOT block main's event
+loop, including session configurations larger than `MAX_MSG_SIZE` (the existing
+session-reply limit is a positive signed-int frame length).
+While Accounting Start is pending, a newer open for the same valid SID MUST
+pass the effective `deny-roaming` policy before taking over admission.
+Main MUST include its normalized client address in session-open. Sec-mod MUST
+resolve per-user/per-group overrides through the existing supplemental
+configuration module, falling back to the vhost policy. A missing address,
+policy rejection or configuration-read failure MUST reject only the new
+request, retaining the previous owner, Start, deadline and accounting
+data. Main MUST still enforce the policy when applying the final reply.
+An allowed replacement takes over the existing admission. The superseded
+request MUST receive a correlated failure; only the newest request may
+acquire a session reference.
+Takeover MUST retain the original Start and deadline. A late
+cancellation for a superseded request MUST NOT cancel its replacement.
+Cancellation of the current request, Start failure and timeout MUST retain
+the existing failed-admission and compensating-Stop behavior.
+**Strength:** MUST / MUST NOT
+**Status:** REVIEW
+**Source:** asynchronous accounting design; `src/ipc.proto`,
+`src/main-sec-mod-cmd.c`, `src/sec-mod-auth.c`
+**Acceptance:** local — reject session-open on the synchronous channel with
+or without an identifier, and reject an absent or zero identifier on the
+asynchronous channel. An unknown SID on a correctly addressed open receives
+a failed reply carrying the original identifier.
+Hold Start while another login progresses; cancel its
+worker and deliver a late response. Confirm no admission or leaked reference.
+Also cancel after Start succeeds but before main receives the successful
+session-open reply. Reconnect with the original cookie after the close.
+Reload while Start is pending and confirm its correlated reply still completes.
+Replace a pending open twice, cancel the superseded IDs, and complete Start:
+only the newest ID succeeds, with one reference and one Start/Stop pair.
+Repeat with backend failure and cancellation of the newest ID
+(`secmod-session-open`). Close the initial TLS connection before Start is
+acknowledged, reconnect with its cookie, and verify HTTP 200 after the delayed
+acknowledgement; a silent Start instead yields HTTP 401 and one compensating
+Stop (`radius-pending-open`, `radius-pending-open-timeout`).
+Hold Start with `deny-roaming` enabled and issue a second CONNECT from a
+different source address. Verify that only the second fails and the first
+receives HTTP 200 after Start acknowledgement, with one Start and one Stop.
+Repeat with a per-user policy overriding the vhost in both directions
+(`radius-pending-roaming-global`, `radius-pending-roaming-user`,
+`radius-pending-roaming-allow`).
+Run the existing `traffic` and `radius-async` regressions with Clang ASAN as
+well as GCC: session-reply dispatch must preserve these guarantees when the
+CCAN list helpers use their fallback without `typeof`.
+**Links:** REQ-IPC-020, REQ-IPC-021, REQ-IPC-022, REQ-AUTH-ACCT-010,
+REQ-AUTH-ACCT-012
+
 ### REQ-IPC-023 — AUTH_COOKIE_REP carries the TUN device only on OK
 
 **Requirement:** main MUST send `auth_cookie_reply_msg.reply = OK` together
@@ -330,7 +397,9 @@ malformed `sid`; confirm `ERR_BAD_COMMAND`.
 **Requirement:** If `SECM_SESSION_CLOSE` references a SID with no
 `client_entry_st`, or one whose status is `< PS_AUTH_COMPLETED`, sec-mod
 MUST still reply with `CMD_SECM_CLI_STATS` (a zeroed `cli_stats_msg`) rather
-than an error, so main's session-close path does not block.
+than an error, so main's session-close path does not block. Requests explicitly
+marked `no_reply=true` on the asynchronous main channel suppress this reply;
+the cancellation and abandoned-reply rules in REQ-IPC-025 apply instead.
 **Strength:** MUST
 **Status:** DERIVED
 **Source:** src/sec-mod-auth.c:639-656

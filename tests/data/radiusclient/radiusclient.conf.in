@@ -35,8 +35,7 @@ acctserver 	localhost
 # between the RADIUS client and server
 servers		@SRCDIR@/servers
 
-# dictionary of allowed attributes and values
-# just like in the normal RADIUS distributions
+# Site extensions to the built-in radcli dictionary
 dictionary 	@SRCDIR@/dictionary
 
 # file which holds sequence number for communication with the

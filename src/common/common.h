@@ -33,10 +33,38 @@
 #include <nettle/base64.h>
 #include <errno.h>
 
+/* A caller-owned incremental IPC frame. The payload is allocated below
+ * the supplied pool only after the command-specific bound is validated.
+ * Return 0 for incomplete, 1 for complete, negative for EOF/malformed/I/O. */
+typedef struct ipc_frame_st {
+	uint8_t header[5];
+	size_t header_read;
+	uint32_t length;
+	size_t received;
+	uint8_t *data;
+} ipc_frame_st;
+int ipc_frame_recv(void *pool, int fd, ipc_frame_st *frame,
+		   unsigned int (*limit)(uint8_t cmd));
+
 void _talloc_free2(void *ctx, void *ptr);
 void *_talloc_size2(void *ctx, size_t size);
 
 #define MAX_IP_STR INET6_ADDRSTRLEN /* can hold both IPv6 and IPv4 addresses */
+
+/* Use the same cookie address policy for pending takeover in sec-mod and
+ * final admission in main. Both callers supply normalized numeric addresses. */
+static inline int cookie_roaming_allowed(unsigned int deny_roaming,
+					 const char *issued_ip,
+					 const char *current_ip)
+{
+	/* An unrestricted cookie needs no address. A restricted cookie
+	 * requires both addresses to be present and identical. */
+	if (!deny_roaming)
+		return 1;
+	if (issued_ip && current_ip && !strcmp(issued_ip, current_ip))
+		return 1;
+	return 0;
+}
 
 #define DEFAULT_SOCKET_TIMEOUT 10
 

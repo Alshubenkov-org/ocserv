@@ -71,79 +71,166 @@ static void update_auth_failures(main_server_st *s, uint64_t auth_failures)
 	s->stats.total_auth_failures += auth_failures;
 }
 
+/* Stop admitting opens when this instance cannot consume queued commands. */
+#define MAIN_OPEN_HIGH_WATER 256
+
+struct main_command {
+	struct list_node node;
+	uint64_t open_id;
+	size_t size;
+	size_t offset;
+	uint8_t bytes[];
+};
+
+/* Remove a complete or abandoned frame, erasing the serialized cookie. */
+static void command_free(sec_mod_instance_st *instance,
+			 struct main_command *cmd)
+{
+	list_del(&cmd->node);
+	instance->command_count--;
+	safe_memset(cmd->bytes, 0, cmd->size);
+	talloc_free(cmd);
+	if (!instance->command_count)
+		ev_io_stop(main_loop, &instance->command_writer);
+}
+
+/* Drain one frame per writable callback. Partial writes stay at the head
+ * so cancellations and other commands can never split the stream frame. */
+static int command_write(sec_mod_instance_st *instance)
+{
+	struct main_command *cmd =
+		list_top(&instance->commands, struct main_command, node);
+	ssize_t n = send(instance->sec_mod_fd, cmd->bytes + cmd->offset,
+			 cmd->size - cmd->offset, MSG_DONTWAIT);
+	if (n < 0 &&
+	    (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
+		return 0;
+	if (n <= 0)
+		return -1;
+	cmd->offset += n;
+	if (cmd->offset == cmd->size)
+		command_free(instance, cmd);
+	return 0;
+}
+
+/* A broken stream or an undeliverable mandatory control cannot be
+ * recovered by sending the next frame. Use main's IPC failure path. */
+static void command_error(sec_mod_instance_st *instance)
+{
+	main_secmod_output_clear(instance);
+	instance->server->abnormal_exit = 1;
+	mslog(instance->server, NULL, LOG_ERR, "cannot write sec-mod command");
+	ev_feed_signal_event(main_loop, SIGTERM);
+}
+
+/* Resume the first unfinished frame when sec-mod can read again. */
+static void command_ready(EV_P_ ev_io *w, int revents)
+{
+	sec_mod_instance_st *instance = w->data;
+	if (command_write(instance) < 0)
+		command_error(instance);
+}
+
+/* Stop the watcher and discard any copied cookies during fork/teardown. */
+void main_secmod_output_clear(sec_mod_instance_st *instance)
+{
+	while (instance->command_count)
+		command_free(instance, list_top(&instance->commands,
+						struct main_command, node));
+}
+
+/* New opens stop at the high-water mark. A cancellation or reference release
+ * belongs to already accepted work and must still be deliverable through
+ * the same FIFO. Refuse fresh admissions until the backlog drains. */
+static int main_send_command(sec_mod_instance_st *instance, uint64_t open_id,
+			     uint8_t tag, const ProtobufCMessage *msg)
+{
+	size_t length = protobuf_c_message_get_packed_size(msg);
+	struct main_command *cmd;
+	if (length > MAX_MSG_SIZE ||
+	    (open_id && instance->command_count >= MAIN_OPEN_HIGH_WATER))
+		goto fail;
+	cmd = talloc_zero_size(instance->server, sizeof(*cmd) + 5 + length);
+	if (!cmd)
+		goto fail;
+
+	/* Copy the complete command before returning to its temporary owner. */
+	uint32_t wire_length = length;
+	cmd->open_id = open_id;
+	cmd->size = length + 5;
+	cmd->bytes[0] = tag;
+	memcpy(cmd->bytes + 1, &wire_length, sizeof(wire_length));
+	if (protobuf_c_message_pack(msg, cmd->bytes + 5) != length) {
+		safe_memset(cmd->bytes, 0, cmd->size);
+		talloc_free(cmd);
+		goto fail;
+	}
+
+	/* Try the empty channel immediately. Install write interest only while
+	 * there is an unsent suffix or another frame ahead of this one. */
+	if (!instance->command_count) {
+		list_head_init(&instance->commands);
+		ev_io_init(&instance->command_writer, command_ready,
+			   instance->sec_mod_fd, EV_WRITE);
+		instance->command_writer.data = instance;
+	}
+	list_add_tail(&instance->commands, &cmd->node);
+	instance->command_count++;
+	if (instance->command_count == 1 && command_write(instance) < 0) {
+		command_error(instance);
+		return -1;
+	}
+	if (instance->command_count)
+		ev_io_start(main_loop, &instance->command_writer);
+	return 0;
+fail:
+	if (!open_id)
+		command_error(instance);
+	return -1;
+}
+
+static int receive_session_reply(sec_mod_instance_st *, const uint8_t *,
+				 size_t);
+
+/* Session replies retain the old large-configuration allowance. Other
+ * commands use the normal IPC bound and unknown commands are rejected. */
+static unsigned int sec_mod_reply_limit(uint8_t cmd)
+{
+	if (cmd <= MIN_SECM_CMD || cmd >= MAX_SECM_CMD)
+		return 0;
+	return cmd == CMD_SECM_SESSION_REPLY ? INT_MAX : MAX_MSG_SIZE;
+}
+
 int handle_sec_mod_commands(sec_mod_instance_st *sec_mod_instance)
 {
 	struct main_server_st *s = sec_mod_instance->server;
-	struct iovec iov[3];
-	uint8_t cmd;
-	struct msghdr hdr;
-	uint32_t length;
-	uint8_t *raw;
-	int ret, raw_len, e;
-	void *pool = talloc_new(s);
-
-	PROTOBUF_ALLOCATOR(pa, pool);
+	uint8_t cmd, *raw;
+	int ret, raw_len;
+	void *pool;
 	BanIpMsg *tmsg = NULL;
-
+	ret = ipc_frame_recv(s, sec_mod_instance->sec_mod_fd,
+			     &sec_mod_instance->reply_frame,
+			     sec_mod_reply_limit);
+	if (ret <= 0)
+		return ret;
+	pool = talloc_new(s);
 	if (pool == NULL)
-		return -1;
-
-	iov[0].iov_base = &cmd;
-	iov[0].iov_len = 1;
-
-	iov[1].iov_base = &length;
-	iov[1].iov_len = 4;
-
-	memset(&hdr, 0, sizeof(hdr));
-	hdr.msg_iov = iov;
-	hdr.msg_iovlen = 2;
-
-	do {
-		ret = recvmsg(sec_mod_instance->sec_mod_fd, &hdr, 0);
-	} while (ret == -1 && errno == EINTR);
-	if (ret == -1) {
-		e = errno;
-		mslog(s, NULL, LOG_ERR,
-		      "cannot obtain metadata from sec-mod socket: %s",
-		      strerror(e));
-		return ERR_BAD_COMMAND;
-	}
-
-	if (ret == 0) {
-		mslog(s, NULL, LOG_ERR, "command socket for sec-mod closed");
-		return ERR_BAD_COMMAND;
-	}
-
-	if (ret < 5 || cmd <= MIN_SECM_CMD || cmd >= MAX_SECM_CMD ||
-	    length > MAX_MSG_SIZE) {
-		mslog(s, NULL, LOG_ERR,
-		      "main received invalid message from sec-mod of %u bytes (cmd: %u)",
-		      (unsigned int)length, (unsigned int)cmd);
-		return ERR_BAD_COMMAND;
-	}
-
+		return ERR_MEM;
+	PROTOBUF_ALLOCATOR(pa, pool);
+	cmd = sec_mod_instance->reply_frame.header[0];
+	raw_len = sec_mod_instance->reply_frame.length;
+	raw = talloc_steal(pool, sec_mod_instance->reply_frame.data);
+	sec_mod_instance->reply_frame.data = NULL;
+	sec_mod_instance->reply_frame.received = 0;
+	sec_mod_instance->reply_frame.header_read = 0;
 	mslog(s, NULL, LOG_DEBUG,
 	      "main received message '%s' from sec-mod of %u bytes",
-	      cmd_request_to_str(cmd), (unsigned int)length);
-
-	raw = talloc_size(pool, length);
-	if (raw == NULL) {
-		mslog(s, NULL, LOG_ERR, "memory error");
-		return ERR_MEM;
-	}
-
-	raw_len = force_read_timeout(sec_mod_instance->sec_mod_fd, raw, length,
-				     MAIN_SEC_MOD_TIMEOUT);
-	if (raw_len != length) {
-		e = errno;
-		mslog(s, NULL, LOG_ERR,
-		      "cannot obtain data of cmd %u with length %u from sec-mod socket: %s",
-		      (unsigned int)cmd, (unsigned int)length, strerror(e));
-		ret = ERR_BAD_COMMAND;
-		goto cleanup;
-	}
+	      cmd_request_to_str(cmd), (unsigned int)raw_len);
 
 	switch (cmd) {
+	case CMD_SECM_SESSION_REPLY:
+		ret = receive_session_reply(sec_mod_instance, raw, raw_len);
+		goto cleanup;
 	case CMD_SECM_BAN_IP: {
 		BanIpReplyMsg reply = BAN_IP_REPLY_MSG__INIT;
 
@@ -170,11 +257,8 @@ int handle_sec_mod_commands(sec_mod_instance_st *sec_mod_instance)
 		mslog(s, NULL, LOG_DEBUG, "sending msg %s to sec-mod",
 		      cmd_request_to_str(CMD_SECM_BAN_IP_REPLY));
 
-		ret = send_msg(
-			NULL, sec_mod_instance->sec_mod_fd,
-			CMD_SECM_BAN_IP_REPLY, &reply,
-			(pack_size_func)ban_ip_reply_msg__get_packed_size,
-			(pack_func)ban_ip_reply_msg__pack);
+		ret = main_send_command(sec_mod_instance, 0,
+					CMD_SECM_BAN_IP_REPLY, &reply.base);
 		if (ret < 0) {
 			mslog(s, NULL, LOG_ERR, "could not send reply cmd %d.",
 			      (unsigned int)cmd);
@@ -218,7 +302,7 @@ int handle_sec_mod_commands(sec_mod_instance_st *sec_mod_instance)
 cleanup:
 	if (tmsg != NULL)
 		ban_ip_msg__free_unpacked(tmsg, &pa);
-	talloc_free(raw);
+	safe_memset(raw, 0, raw_len);
 	talloc_free(pool);
 
 	return ret;
@@ -504,60 +588,11 @@ static void apply_default_config(sec_mod_instance_st *sec_mod_instance,
 	(*proc->config_usage_count)++;
 }
 
-int session_open(sec_mod_instance_st *sec_mod_instance, struct proc_st *proc,
-		 const uint8_t *cookie, unsigned int cookie_size)
+static int apply_session_reply(sec_mod_instance_st *sec_mod_instance,
+			       proc_st *proc, SecmSessionReplyMsg *msg)
 {
-	int ret, e;
 	main_server_st *s = sec_mod_instance->server;
-	SecmSessionOpenMsg ireq = SECM_SESSION_OPEN_MSG__INIT;
-	SecmSessionReplyMsg *msg = NULL;
-	char str_ipv4[MAX_IP_STR];
-	char str_ipv6[MAX_IP_STR];
 	char str_ip[MAX_IP_STR];
-
-	if (cookie == NULL || cookie_size != SID_SIZE)
-		return -1;
-
-	ireq.sid.data = (void *)cookie;
-	ireq.sid.len = cookie_size;
-
-	if (proc->ipv4 && human_addr2((struct sockaddr *)&proc->ipv4->rip,
-				      proc->ipv4->rip_len, str_ipv4,
-				      sizeof(str_ipv4), 0) != NULL) {
-		ireq.ipv4 = str_ipv4;
-	}
-
-	if (proc->ipv6 && human_addr2((struct sockaddr *)&proc->ipv6->rip,
-				      proc->ipv6->rip_len, str_ipv6,
-				      sizeof(str_ipv6), 0) != NULL) {
-		ireq.ipv6 = str_ipv6;
-	}
-
-	mslog(s, proc, LOG_DEBUG, "sending msg %s to sec-mod",
-	      cmd_request_to_str(CMD_SECM_SESSION_OPEN));
-
-	ret = send_msg(proc, sec_mod_instance->sec_mod_fd_sync,
-		       CMD_SECM_SESSION_OPEN, &ireq,
-		       (pack_size_func)secm_session_open_msg__get_packed_size,
-		       (pack_func)secm_session_open_msg__pack);
-	if (ret < 0) {
-		mslog(s, proc, LOG_ERR,
-		      "error sending message to sec-mod cmd socket");
-		return -1;
-	}
-
-	ret = recv_msg(proc, sec_mod_instance->sec_mod_fd_sync,
-		       CMD_SECM_SESSION_REPLY, (void *)&msg,
-		       (unpack_func)secm_session_reply_msg__unpack,
-		       MAIN_SEC_MOD_TIMEOUT);
-	if (ret < 0) {
-		e = errno;
-		mslog(s, proc, LOG_ERR,
-		      "error receiving auth reply message from sec-mod cmd socket: %s",
-		      strerror(e));
-		return ret;
-	}
-
 	if (msg->reply != AUTH__REP__OK) {
 		mslog(s, proc, LOG_DEBUG, "session initiation was rejected");
 		update_auth_failures(s, 1);
@@ -620,7 +655,8 @@ int session_open(sec_mod_instance_st *sec_mod_instance, struct proc_st *proc,
 					sizeof(str_ip), 0) == NULL)
 				return -1;
 
-			if (strcmp(str_ip, msg->ip) != 0) {
+			if (!cookie_roaming_allowed(proc->config->deny_roaming,
+						    msg->ip, str_ip)) {
 				mslog(s, proc, LOG_INFO,
 				      "user '%s' is reusing cookie from different IP (prev: %s, current: %s); rejecting",
 				      proc->username, msg->ip, str_ip);
@@ -630,6 +666,185 @@ int session_open(sec_mod_instance_st *sec_mod_instance, struct proc_st *proc,
 	}
 
 	return 0;
+}
+
+static int release_abandoned_session(sec_mod_instance_st *instance,
+				     const SecmSessionReplyMsg *reply)
+{
+	SecmSessionCloseMsg close = SECM_SESSION_CLOSE_MSG__INIT;
+	if (reply->reply != AUTH__REP__OK)
+		return 0;
+	if (reply->sid.len != SID_SIZE)
+		return ERR_BAD_COMMAND;
+	/* Balance the reference granted just before cancellation. The worker
+	 * is gone, but its cookie can still be used for a roaming reconnect. */
+	close.sid = reply->sid;
+	close.has_no_reply = close.no_reply = 1;
+	return main_send_command(instance, 0, CMD_SECM_SESSION_CLOSE,
+				 &close.base);
+}
+
+static int receive_session_reply(sec_mod_instance_st *instance,
+				 const uint8_t *raw, size_t size)
+{
+	main_server_st *s = instance->server;
+	SecmSessionReplyMsg *reply;
+	proc_st *proc = NULL, *candidate;
+	void *pool = talloc_new(s);
+	PROTOBUF_ALLOCATOR(pa, pool);
+	int ret = ERR_BAD_COMMAND;
+	if (pool == NULL)
+		return ERR_MEM;
+	reply = secm_session_reply_msg__unpack(&pa, size, raw);
+	if (reply == NULL || !reply->has_request_id || !reply->request_id)
+		goto cleanup;
+	/* The typeof-less CCAN helper evaluates its iterator for the offset.
+	 * Use a type-based offset before candidate has been assigned. */
+	list_for_each_off(&s->proc_list.head, candidate,
+			  offsetof(proc_st, list))
+	{
+		if (candidate->session_request_id == reply->request_id &&
+		    &s->sec_mod_instances[candidate->sec_mod_instance_index] ==
+			    instance) {
+			proc = candidate;
+			break;
+		}
+	}
+	if (proc == NULL) {
+		/* Cancellation can cross an already queued successful reply.
+		 * Release its reference even though the worker no longer exists. */
+		ret = release_abandoned_session(instance, reply);
+		goto cleanup;
+	}
+	ev_timer_stop(main_loop, &proc->session_timer);
+	proc->session_request_id = 0;
+	if (reply->reply == AUTH__REP__OK) {
+		if (reply->sid.len != SID_SIZE ||
+		    memcmp(reply->sid.data, proc->sid, SID_SIZE))
+			goto cleanup;
+	}
+	/* Parsed config strings must outlive this dispatch, until proc removal. */
+	talloc_steal(proc, pool);
+	ret = apply_session_reply(instance, proc, reply);
+	if (ret == 0)
+		ret = complete_auth_cookie_req(s, proc);
+	/* sec-mod grants its reference before main checks roaming and session
+	 * reuse. A worker rejected here never owns tunnel statistics: release
+	 * just the reference, as for an open cancelled before the reply. */
+	if (ret == 0)
+		proc->active_sid = 1;
+	else if (release_abandoned_session(instance, reply) < 0)
+		return ERR_BAD_COMMAND;
+	if (handle_cookie_auth_res(s, proc, AUTH_COOKIE_REQ, ret) < 0)
+		remove_proc(s, proc, RPROC_KILL);
+	return 0;
+cleanup:
+	talloc_free(pool);
+	return ret;
+}
+
+void session_open_cancel(main_server_st *s, proc_st *proc)
+{
+	SecmSessionCloseMsg msg = SECM_SESSION_CLOSE_MSG__INIT;
+	sec_mod_instance_st *instance =
+		&s->sec_mod_instances[proc->sec_mod_instance_index];
+	if (!proc->session_request_id)
+		return;
+	ev_timer_stop(main_loop, &proc->session_timer);
+	msg.sid.data = proc->sid;
+	msg.sid.len = sizeof(proc->sid);
+	msg.has_cancel_request_id = 1;
+	msg.cancel_request_id = proc->session_request_id;
+	msg.has_no_reply = msg.no_reply = 1;
+	proc->session_request_id = 0;
+	/* If sec-mod has seen no bytes, forget the open locally. Otherwise the
+	 * queued suffix must precede the cancellation, even after proc is freed. */
+	if (instance->command_count) {
+		struct main_command *cmd;
+		list_for_each_off(&instance->commands, cmd,
+				  offsetof(struct main_command, node))
+		{
+			if (cmd->open_id == msg.cancel_request_id &&
+			    !cmd->offset) {
+				command_free(instance, cmd);
+				return;
+			}
+		}
+	}
+	if (main_send_command(instance, 0, CMD_SECM_SESSION_CLOSE, &msg.base) <
+	    0)
+		mslog(s, proc, LOG_ERR,
+		      "could not cancel pending session open");
+}
+
+static void session_open_timeout(EV_P_ ev_timer *timer, int revents)
+{
+	proc_st *proc = timer->data;
+	main_server_st *s = proc->session_server;
+	session_open_cancel(s, proc);
+	if (handle_cookie_auth_res(s, proc, AUTH_COOKIE_REQ,
+				   ERR_AUTH_UNAVAILABLE) < 0)
+		remove_proc(s, proc, RPROC_KILL);
+}
+
+int session_open(sec_mod_instance_st *sec_mod_instance, struct proc_st *proc,
+		 const uint8_t *cookie, unsigned int cookie_size)
+{
+	int ret;
+	main_server_st *s = sec_mod_instance->server;
+	SecmSessionOpenMsg ireq = SECM_SESSION_OPEN_MSG__INIT;
+	char str_ipv4[MAX_IP_STR];
+	char str_ipv6[MAX_IP_STR];
+	char remote_ip[MAX_IP_STR];
+
+	if (cookie == NULL || cookie_size != SID_SIZE ||
+	    proc->session_request_id != 0 ||
+	    sec_mod_instance->session_request_sequence == UINT64_MAX)
+		return -1;
+
+	ireq.has_request_id = 1;
+	ireq.request_id = ++sec_mod_instance->session_request_sequence;
+	ireq.sid.data = (void *)cookie;
+	ireq.sid.len = cookie_size;
+	/* Copy main's canonical peer address into the queued command. Sec-mod
+	 * must check roaming before displacing an admission still waiting on Start. */
+	ireq.remote_ip = human_addr2((struct sockaddr *)&proc->remote_addr,
+				     proc->remote_addr_len, remote_ip,
+				     sizeof(remote_ip), 0);
+	if (ireq.remote_ip == NULL)
+		return -1;
+
+	if (proc->ipv4 && human_addr2((struct sockaddr *)&proc->ipv4->rip,
+				      proc->ipv4->rip_len, str_ipv4,
+				      sizeof(str_ipv4), 0) != NULL) {
+		ireq.ipv4 = str_ipv4;
+	}
+
+	if (proc->ipv6 && human_addr2((struct sockaddr *)&proc->ipv6->rip,
+				      proc->ipv6->rip_len, str_ipv6,
+				      sizeof(str_ipv6), 0) != NULL) {
+		ireq.ipv6 = str_ipv6;
+	}
+
+	mslog(s, proc, LOG_DEBUG, "sending msg %s to sec-mod",
+	      cmd_request_to_str(CMD_SECM_SESSION_OPEN));
+
+	ret = main_send_command(sec_mod_instance, ireq.request_id,
+				CMD_SECM_SESSION_OPEN, &ireq.base);
+	if (ret < 0) {
+		mslog(s, proc, LOG_ERR,
+		      "error sending message to sec-mod cmd socket");
+		return -1;
+	}
+
+	proc->session_request_id = ireq.request_id;
+	proc->session_server = s;
+	proc->status = PS_AUTH_INIT;
+	ev_timer_init(&proc->session_timer, session_open_timeout,
+		      MAIN_SEC_MOD_TIMEOUT, 0.);
+	proc->session_timer.data = proc;
+	ev_timer_start(main_loop, &proc->session_timer);
+	return ERR_AUTH_PENDING;
 }
 
 static void reset_stats(main_server_st *s, time_t now)

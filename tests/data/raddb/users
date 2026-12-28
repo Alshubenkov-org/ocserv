@@ -91,6 +91,11 @@ test-arb	Cleartext-Password := "test-arb"
 	Framed-Routing = Broadcast-Listen,
 	Framed-MTU = 1500
 
+# The group must stay provisional until the final service is checked.
+test-service	Cleartext-Password := "test-service"
+	Class = "OU=discarded-group",
+	Service-Type = Login-User
+
 test-class	Cleartext-Password := "test-class"
 	Service-Type = Framed-User,
 	Framed-Protocol = PPP,
@@ -134,16 +139,21 @@ test-multi-class-ou-comma	Cleartext-Password := "test-multi-class-ou-comma"
 	Class = "OU=group3,group4",
 	Framed-MTU = 1500
 
+# radius-config expects the last usable address and rate. A reserved
+# address after a concrete one must not override that assignment.
 testtime	Cleartext-Password := "test"
 	Service-Type = Framed-User,
 	Framed-Protocol = PPP,
-	Framed-IP-Address = @VPNNET_BASE@.192,
+	Framed-IP-Address = @VPNNET_BASE@.191,
+	Framed-IP-Address += @VPNNET_BASE@.192,
+	Framed-IP-Address += 255.255.255.254,
 	Framed-Route = 198.51.100.0/24,
 	Framed-IP-Netmask = 255.255.255.0,
 	Framed-MTU = 1500,
 	Session-Timeout = 60,
 	Acct-Interim-Interval = 20,
-	RP-Upstream-Speed-Limit = 16,
+	RP-Upstream-Speed-Limit = 8,
+	RP-Upstream-Speed-Limit += 16,
 	RP-Downstream-Speed-Limit = 64
 
 test-ipv6prefix	Cleartext-Password := "test"

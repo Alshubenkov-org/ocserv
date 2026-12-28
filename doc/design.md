@@ -76,48 +76,123 @@ The main component consists of the process which is tasked to:
 
 ## The security module process
 
-The security module component consists of a process which keeps all
-sensitive data (e.g., private keys, PAM state), that should not be leaked to
-a worker process. It is separate from main to ensure that no such data are
-leaked during a fork(). It handles:
+The security module (sec-mod) keeps server private keys and authentication
+state in a separate process. Main can start workers without passing this
+state on to them. A worker asks sec-mod to sign or decrypt data for TLS.
 
- * TLS authentication (i.e., private key decryption and signing). That is
-   it operates as a 'software security module' for the worker processes to
-   use the private key used for TLS without accessing it. - See
-   SM_CMD_SIGN/DECRYPT message handling in sec-mod.c.
+During login, the worker reports the result of client certificate
+verification and passes the user's credentials to sec-mod. Sec-mod runs
+the configured authentication methods and issues a cookie on success.
 
- * Username/password authentication. That is a worker process needs to
-   communicate with the security module the client username/password and
-   get a cookie (ticket) to be considered as logged in by the main process.
-   The username/password authentication includes GSSAPI authentication.
-   For this exchange see the SM_CMD_AUTH_* message handling.
+When a worker presents a cookie, main asks sec-mod to open or resume the
+session. Sec-mod checks the session and returns the user's settings.
+Workers report traffic counters to sec-mod, which forwards usage to the
+configured accounting backend. Separately, each sec-mod periodically
+reports its own statistics to main, including authentication failures.
 
- * Partial certificate authentication. A user certificate received by the
-   worker process, is verified by it, and on its SM_CMD_AUTH_INIT message
-   it indicates the verification status. The security module approves,
-   and performs any other authentication method necessary.
+### IPC and the event loop
 
- * Gatekeeper for accounting information keeping and reporting. That is
-   currently closely related to radius accounting. The security module
-   receives periodically accounting data from the workers and forwards the
-   data to the radius accounting server. See the SM_CMD_CLI_STATS message
-   handling.
+Each security module process runs one libev event loop. It handles
+worker connections, two persistent channels to main, timers and signals.
+A partial message belongs to the connection that received it. The loop can
+serve a private-key request from another worker while the first worker is
+still sending its message.
 
- * Gatekeeper for new user sessions. The security module assigns a session
-   ID (SID) to all connecting users. When the main process receives a request
-   to resume a session with a SID from a worker process, it will notify the
-   security module which keeps the authentication state. The security module
-   will return any additional user configuration settings (received via radius
-   or per-user config file) - See SM_CMD_AUTH_SESSION_OPEN and SM_CMD_AUTH_SESSION_CLOSE
-   message handling.
+A worker opens a connection for one command. A handler can reply at once
+or keep the connection open while a backend works. If the worker leaves
+or its deadline expires, sec-mod cancels the pending operation before
+releasing the connection. A backend that makes a synchronous call still
+occupies the loop until that call returns.
 
-Currently it seems we require quite an amount of communication between the
-main process and the security module. That may affect scaling. If that
-occurs it may be possible to exec() the worker process, to ensure there
-is no shared memory with main, and transfer some of the sec-mod tasks
-directly to main (e.g., accounting information, and remove SESSION_OPEN
-and SESSION_CLOSE messages).
+The `max-clients` setting limits concurrent VPN clients across the server.
+A worker uses an IPC connection only while it needs a service. Each
+sec-mod accepts these connections within the available file descriptor
+limits. If the process or system runs out of descriptors, sec-mod pauses
+the worker listener for one second before trying again. Existing channels
+and backend operations continue to run. The kernel can queue new
+connections during the pause, subject to the listen backlog and client
+timeouts. Shutdown cancels the retry.
 
+Main uses one channel for synchronous exchanges and another for messages
+such as periodic statistics. Each channel sends queued frames in order.
+At 64 undelivered replies, sec-mod pauses reads on that channel. This
+allows short bursts while bounding the number of frames held for a slow
+reader. Reads resume as replies drain. The other channel and worker
+connections can still make progress.
+
+A shutdown signal stops the loop. After the active callbacks return,
+sec-mod closes IPC connections and releases the remaining session state.
+
+### RADIUS request lifecycle
+
+The same event loop monitors the RADIUS sockets and deadlines. Each
+virtual host has separate radcli contexts for authentication and accounting.
+The following steps apply to UDP, TCP, TLS and DTLS.
+
+1. **Submit.** When a worker submits credentials, sec-mod keeps its IPC
+   connection open. If `auth-timeout` is enabled, the operation uses the
+   time remaining since authentication began. The backend builds an
+   Access-Request and asks radcli to start it without waiting for a
+   connection or a reply.
+   If there is no slot, sec-mod reports the backend as unavailable immediately.
+   A successful submission returns `ERR_AUTH_PENDING` and occupies one slot
+   until completion or cancellation.
+2. **Wait.** The backend registers the socket events and next timeout reported
+   by radcli with libev. When a socket is ready or the timer fires, sec-mod
+   lets radcli advance the transport and checks each pending request for its
+   own result. This also drives handshakes and retries. Configuration reads
+   and name resolution can still block.
+3. **Complete.** The backend copies the reply attributes and releases the
+   request and its slot before handing the result to sec-mod. An Access-Accept
+   or Access-Reject goes through the usual authentication checks. On
+   Access-Challenge, the backend returns `ERR_AUTH_CONTINUE` and the worker
+   prompts the user. The next answer starts a new exchange with the saved
+   RADIUS State. A radcli timeout completes the exchange as a backend failure.
+
+If the worker disconnects, its authentication deadline expires or the
+session entry is deleted, sec-mod cancels the pending operation before
+freeing its state. A late RADIUS response cannot complete that operation.
+On reload, pending requests on surviving contexts keep their original
+deadlines and own the data they still need.
+
+### Session admission and accounting
+
+When a worker presents a cookie, main sends `SECM_SESSION_OPEN` to sec-mod
+on the asynchronous channel. Each request has a nonzero ID unique within
+that sec-mod instance. If RADIUS Accounting Start is needed, sec-mod holds
+admission pending until the server acknowledges Start and the cookie is
+rechecked. Replies may arrive out of order. Main matches the instance and
+request ID before giving the worker its session configuration.
+
+A deferred open needs room for its eventual reply even if main stops
+reading. Each sec-mod can reserve 256 such replies across all virtual
+hosts, enough for one full RADIUS identifier space. A request that needs
+a new reservation when all are in use fails immediately. Cancellations
+can still release reservations. The ordinary queue threshold still
+applies to reading commands, so main must keep draining replies.
+
+Worker removal or the 120-second admission timeout makes main cancel the
+matching open. If Start was pending, sec-mod attempts a compensating Stop
+because the server may already have recorded it. If a successful open reply
+crosses the cancellation, main releases the session reference with a
+no-reply close, preserving a valid cookie for reconnection. Ordinary
+session-close still uses the synchronous channel to return final statistics.
+
+Each accounting session allows one outstanding exchange. A busy session
+skips an Interim-Update because the next report contains cumulative
+counters. A Stop supersedes an outstanding exchange and owns its final
+counters independently of the client entry until completion or timeout.
+
+Every Stop uses a single RADIUS attempt. On shutdown sec-mod keeps pending
+Stops, stops accepting work, cancels outstanding Starts and Interims and
+closes its client entries. It submits final Stops with zero retries and
+services their replies concurrently. All vhosts in that sec-mod share one
+three-second deadline, including time spent reconnecting. No Interim-Updates
+are submitted. Sec-mod finishes when all Stops complete or cancels those
+still pending at the deadline. See the [RADIUS guide](README-radius.md)
+for capacity limits and delivery behavior.
+
+PAM and OIDC continue to use their synchronous backend calls.
 
 ## The worker processes
 
@@ -158,8 +233,8 @@ sequenceDiagram
     sm->>w: SEC_AUTH_REP
 
     w->>m: AUTH_COOKIE_REQ
-    m->>sm: SECM_SESSION_OPEN
-    sm->>m: SECM_SESSION_REPLY
+    m->>sm: SECM_SESSION_OPEN (SID, request_id)
+    sm->>m: SECM_SESSION_REPLY (request_id)
     Note right of sm: contains additional config for client
     m->>w: AUTH_COOKIE_REP
     Note right of m: forwards additional config for client
@@ -205,8 +280,8 @@ sequenceDiagram
     Note over m,w: client/worker may disconnect and reconnect,<br>using SID cookie to resume the authenticated session
 
     w->>m: AUTH_COOKIE_REQ (SID)
-    m->>sm: SECM_SESSION_OPEN (SID)
-    sm->>m: SECM_SESSION_REPLY
+    m->>sm: SECM_SESSION_OPEN (SID, request_id)
+    sm->>m: SECM_SESSION_REPLY (request_id)
     Note right of sm: contains additional config for client
     m->>w: AUTH_COOKIE_REP
     Note right of m: forwards additional config for client

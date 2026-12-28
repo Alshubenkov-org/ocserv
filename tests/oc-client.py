@@ -106,7 +106,7 @@ class _VhostConnection(http.client.HTTPSConnection):
 
     def connect(self):
         sock = socket.create_connection((self.address, self.port),
-                                        self.timeout)
+                                        self.timeout, self.source_address)
         self.sock = self.tls.wrap_socket(sock, server_hostname=self.host)
 
 
@@ -261,6 +261,7 @@ def auth_ids(body):
 # ---------------------------------------------------------------------------
 
 AC_PKT_DATA = 0
+AC_PKT_DISCONNECT = 5
 ICMP_ECHO_REPLY = 0
 ICMP_ECHO_REQUEST = 8
 
@@ -299,8 +300,9 @@ def echo_reply_seq(packet, src, dst, ident):
     return seq
 
 
-def cstp_record(payload):
-    return b"STF\x01" + struct.pack("!HBB", len(payload), AC_PKT_DATA,
+def cstp_record(payload, packet_type=AC_PKT_DATA):
+    # Use the same record framing for data and an explicit client disconnect.
+    return b"STF\x01" + struct.pack("!HBB", len(payload), packet_type,
                                     0) + payload
 
 
@@ -309,14 +311,19 @@ class Tunnel:
     which IPv4 packets travel in CSTP records. Each (name, value) of
     extra_headers is added to the CONNECT request."""
 
-    def __init__(self, server, cookie, extra_headers=()):
+    def __init__(self, server, cookie, extra_headers=(), *, observe=False,
+                 full_cookie=False):
         self.server = server
         server.conn.connect()
         self.tls = server.conn.sock
+        # OpenConnect supplies the whole Cookie header value, which may
+        # contain several fields. A login inside this tool stores only webvpn.
+        if not full_cookie:
+            cookie = "webvpn=" + cookie
         request = ("CONNECT /CSCOSSLC/tunnel HTTP/1.1\r\n"
                    "Host: %s\r\n"
                    "User-Agent: %s\r\n"
-                   "Cookie: webvpn=%s\r\n"
+                   "Cookie: %s\r\n"
                    "X-CSTP-Version: 1\r\n"
                    "X-CSTP-Hostname: cstp-burst\r\n"
                    "X-CSTP-Address-Type: IPv4\r\n"
@@ -327,6 +334,10 @@ class Tunnel:
         first, _, headers = request.partition("\r\n")
         server.trace(">", first, headers.replace("\r\n", "\n"))
         self.tls.sendall(request.encode())
+        # Let a controlling test order peer replies after the CONNECT write.
+        if observe:
+            server.report("CONNECT sent")
+            server.output.flush()
         self.buf = b""
         while b"\r\n\r\n" not in self.buf:
             data = self.tls.recv(4096)
@@ -337,7 +348,13 @@ class Tunnel:
         head, self.buf = self.buf.split(b"\r\n\r\n", 1)
         lines = head.decode("latin-1").split("\r\n")
         server.trace("<", lines[0], "\n".join(lines[1:]))
-        if not lines[0].startswith("HTTP/1.1 200"):
+        self.status = lines[0]
+        # Report refusal before unwinding. Success is reported only after
+        # the complete CONNECT headers have passed the tunnel checks.
+        if not self.status.startswith("HTTP/1.1 200"):
+            if observe:
+                server.report(self.status)
+                server.output.flush()
             raise ConnectRefused("CONNECT refused: %s" % lines[0])
         self.headers = lines[1:]
         self.address = None
@@ -523,20 +540,41 @@ def cmd_login(server, args):
 @command("connect",
          arg("--group", help="group to propose, sent as given even if the "
              "form does not offer it"),
-         arg("--user", required=True),
-         arg("--password", required=True),
+         arg("--user"), arg("--password"),
+         arg("--cookie-stdin", action="store_true",
+             help="resume the test login supplied on the first input line"),
+         arg("--source-address", help="local address for the CONNECT"),
          arg("--dtls-ciphers", metavar="LIST",
              help="ask for legacy DTLS: send X-DTLS-CipherSuite: LIST, "
-             "sent as given even if the server supports none of it"))
+             "sent as given even if the server supports none of it"),
+         arg("--hold", action="store_true",
+             help="report progress and keep the tunnel until EOF or disconnect"))
 def cmd_connect(server, args):
-    """Log in, open the tunnel and print the headers of the CONNECT reply.
+    """Log in or resume a test login and report the CONNECT response.
 
-    One 'Name: value' line per header, as the server sent them, after
-    the lines of the login command. Succeeds if the server opens the
-    tunnel, refuses if it rejects the login or the CONNECT."""
-    result = cmd_login(server, args)
-    if result != OK:
-        return result
+    With --hold, report submission and the HTTP status as separate lines.
+    Read 'disconnect' for an orderly disconnect or EOF for transport loss.
+    """
+    # A test may need several connections for a single OpenConnect login.
+    if args.cookie_stdin:
+        if args.user is not None or args.password is not None or args.group is not None:
+            raise ProtocolError("choose a login or --cookie-stdin")
+        cookie = sys.stdin.readline().strip()
+        if not cookie or "\r" in cookie:
+            raise ProtocolError("expected the OpenConnect cookie line")
+    else:
+        if args.user is None or args.password is None:
+            raise ProtocolError("connect requires --user and --password")
+        result = cmd_login(server, args)
+        if result != OK:
+            return result
+        cookie = server.cookies["webvpn"]
+
+    # The second connection can originate from another address in the fixture.
+    if args.source_address:
+        server.conn.source_address = (args.source_address, 0)
+    if args.hold:
+        server.conn.timeout = 60
     headers = []
     if args.dtls_ciphers is not None:
         # the server offers no DTLS to a client that sends no master
@@ -544,12 +582,23 @@ def cmd_connect(server, args):
         headers = [("X-DTLS-Master-Secret", os.urandom(48).hex()),
                    ("X-DTLS-CipherSuite", args.dtls_ciphers)]
     try:
-        tun = Tunnel(server, server.cookies["webvpn"], headers)
+        tun = Tunnel(server, cookie, headers, observe=args.hold,
+                     full_cookie=args.cookie_stdin)
     except ConnectRefused as e:
         server.report(str(e))
         return REFUSED
-    for line in tun.headers:
-        server.report(line)
+    if not args.hold:
+        for line in tun.headers:
+            server.report(line)
+        return OK
+    # Keep the live tunnel owned by this process until the test releases it.
+    server.report(tun.status)
+    server.output.flush()
+    command_line = sys.stdin.readline()
+    if command_line == "disconnect\n":
+        tun.send([cstp_record(b"\xb0", packet_type=AC_PKT_DISCONNECT)])
+    elif command_line:
+        raise ProtocolError("expected disconnect or EOF")
     return OK
 
 

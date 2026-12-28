@@ -482,17 +482,41 @@ minimal/Ubuntu26.04:
     paths:
       - build/meson-logs/
 
+# Build the pinned release privately until Fedora provides both development
+# packages. Keep the system libraries unchanged for the other jobs.
+.radcli-source:
+  before_script:
+  - radcli_version=2.0.4
+  - radcli_dir=$(mktemp -d)
+  - curl --fail --silent --show-error --location --retry 3
+      "https://github.com/radcli/radcli/releases/download/$radcli_version/radcli-$radcli_version.tar.xz"
+      -o "$radcli_dir/radcli.tar.xz"
+  - echo "7619366a15e72089622e92a5141a67bcdcfcf102093d164c127922b3652d0907  $radcli_dir/radcli.tar.xz" | sha256sum -c -
+  - tar -xJf "$radcli_dir/radcli.tar.xz" -C "$radcli_dir"
+  - meson setup "$radcli_dir/build" "$radcli_dir/radcli-$radcli_version"
+      --prefix="$radcli_dir/install" --libdir=lib -Dtls=enabled -Ddocs=disabled
+  - ninja -C "$radcli_dir/build" -j$JOBS install
+  # Use the same private installation for Meson detection and the test binaries.
+  - export PKG_CONFIG_PATH="$radcli_dir/install/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+  - export LD_LIBRARY_PATH="$radcli_dir/install/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  - pkg-config --print-errors --exists "radcli = $radcli_version" "radcli2 = $radcli_version"
+
 # We do not compile with PAM under address sanitizer since we are using co-routines
 # without instrumentation for sanitizer.
 asan/clang/Fedora:
+  extends: .radcli-source
   stage: testing
   image: $CI_REGISTRY/$BUILD_IMAGES_PROJECT:$FEDORA_BUILD
   script:
   - chmod -R o-w tests/data/raddb
   - git submodule update --init
-  - CC=clang CFLAGS="-fsanitize=address -fno-optimize-sibling-calls -fno-omit-frame-pointer -g -O1" meson setup build -Dpam=disabled -Db_lundef=false -Dserial-heavy-tests=true
+  - CC=clang CFLAGS="-fsanitize=address -fno-optimize-sibling-calls -fno-omit-frame-pointer -g -O1" meson setup build -Dradius=enabled -Dpam=disabled -Db_lundef=false -Dserial-heavy-tests=true
   - ninja -C build -j$JOBS
   - DISABLE_ASAN_BROKEN_TESTS=1 meson test -C build --num-processes $JOBS --no-rebuild
+  # Exercise the RADIUS wrapper fixtures omitted by the general ASan run.
+  - export ISOLATE_WORKERS=false SOCKET_WRAPPER_DISABLE_DEEPBIND=1 UID_WRAPPER_DISABLE_DEEPBIND=1
+  - meson test -C build --no-rebuild --logbase radius-asan radius-async radius-async-acct radius-async-start-held radius-udp-reply
+  - python3 -c 'import json; r=[json.loads(s) for s in open("build/meson-logs/radius-asan.json")]; assert len(r)==4 and all(t["result"]=="OK" for t in r), "RADIUS ASan tests did not all run"'
   tags:
   - saas-linux-medium-amd64
   except:
@@ -505,13 +529,14 @@ asan/clang/Fedora:
       - build/meson-logs/
 
 ubsan/Fedora:
+  extends: .radcli-source
   stage: testing
   image: $CI_REGISTRY/$BUILD_IMAGES_PROJECT:$FEDORA_BUILD
   script:
   - chmod -R o-w tests/data/raddb
   - git submodule update --init
   - export UBCFLAGS="-Wall -Wextra -fsanitize=undefined -fsanitize=bool -fsanitize=alignment -fsanitize=null -fsanitize=bounds-strict -fsanitize=enum -fno-sanitize-recover -g -O2 -Werror -Wno-unused-function -Wno-unused-parameter"
-  - CFLAGS="$UBCFLAGS" meson setup build
+  - CFLAGS="$UBCFLAGS" meson setup build -Dradius=enabled
   - ninja -C build -j$JOBS
   - meson test -C build --num-processes $JOBS --no-rebuild
   tags:

@@ -19,6 +19,7 @@
 # Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
 
 SERV="${SERV:-../src/ocserv}"
+OCCTL="${OCCTL:-../src/occtl/occtl}"
 srcdir=${srcdir:-.}
 
 . `dirname $0`/common.sh
@@ -28,12 +29,61 @@ eval "${GETPORT}"
 
 echo "Testing whether cookies will expire as expected... "
 
-PIDFILE="ct$$.pid.tmp"
+PIDFILE="ct-server$$.pid.tmp"
+CLIPID="ct$$.pid.tmp"
+OCCTL_SOCKET="./occtl-cookie-$$.socket"
+
+finish() {
+	cleanup_client_server
+	rm -f "${OCCTL_SOCKET}"
+}
+trap finish EXIT
+trap 'exit 1' HUP INT TERM
+
+read_sessions() {
+	SESSIONS=$(${OCCTL} -s "${OCCTL_SOCKET}" -j show sessions valid)
+	QUERY_STATUS=$?
+	# occtl returns 2 for an empty list, including after cookie expiry.
+	if test "$QUERY_STATUS" != 0; then
+		if test "$QUERY_STATUS" != 2 ||
+		   ! echo "$SESSIONS" | jq -e '. == []' >/dev/null; then
+			fail $PID "FAIL: occtl cookie query returned $QUERY_STATUS: $SESSIONS"
+		fi
+	fi
+	echo "$SESSIONS" | jq -e 'type == "array"' >/dev/null ||
+		fail $PID "FAIL: expected a session array, got: $SESSIONS"
+}
+
+wait_cookie_state() {
+	EXPECTED_STATE=$1
+	STATE_TIMEOUT=$2
+	DEADLINE=$(($(date +%s) + STATE_TIMEOUT))
+	while :; do
+		read_sessions
+		STATE=$(echo "$SESSIONS" | jq -r --arg sid "$SID" '
+			[.[] | select(.Session == $sid)] |
+			if length == 0 then "expired"
+			elif length != 1 then "duplicate"
+			elif .[0].in_use > 0 then "open"
+			elif .[0].in_use == 0 then "closed"
+			else "unknown" end')
+		if test "$STATE" = "$EXPECTED_STATE"; then
+			echo "Cookie state: $STATE"
+			return
+		fi
+		if test "$(date +%s)" -ge "$DEADLINE"; then
+			fail $PID "FAIL: expected cookie state $EXPECTED_STATE within ${STATE_TIMEOUT}s, got $STATE: $SESSIONS"
+		fi
+		sleep 1
+	done
+}
 
 update_config test-cookie-timeout.config
-launch_simple_server -d 1 -f -c ${CONFIG}
+launch_simple_server -d 1 -f -p ${PIDFILE} -c ${CONFIG}
 PID=$!
 wait_server $PID
+# wait_server installs its own signal traps; retain the EXIT cleanup above.
+trap 'exit 1' HUP INT TERM
 
 echo "Connecting to obtain cookie... "
 eval `echo "test" | $OPENCONNECT -q localhost:$PORT -u test --authenticate --servercert=pin-sha256:xp3scfzy3rOQsv9NcOve/8YVVv+pHr4qNCXEXrNl5s8=`
@@ -42,65 +92,71 @@ if [ -z "$COOKIE" ];then
 	fail $PID "Could not obtain cookie"
 fi
 
-#echo "Cookie: $COOKIE"
+read_sessions
+SID=$(echo "$SESSIONS" | jq -er '
+	[.[] | select(.Username == "test")] |
+	if length == 1 then .[0].Session else error("expected one test session") end') ||
+	fail $PID "FAIL: expected one authenticated cookie, got: $SESSIONS"
 sleep 16
 echo ""
 echo "Connecting with cookie... "
-echo "test" | $OPENCONNECT -q -b localhost:$PORT -u test -C "$COOKIE" --servercert=pin-sha256:xp3scfzy3rOQsv9NcOve/8YVVv+pHr4qNCXEXrNl5s8= --script=/bin/true --verbose --pid-file "${PIDFILE}" --background
+echo "test" | $OPENCONNECT -q -b localhost:$PORT -u test -C "$COOKIE" --servercert=pin-sha256:xp3scfzy3rOQsv9NcOve/8YVVv+pHr4qNCXEXrNl5s8= --script=/bin/true --verbose --pid-file "${CLIPID}" --background
 
-sleep 4
+wait_cookie_state open 30
 
-if [ ! -f "${PIDFILE}" ];then
+if [ ! -f "${CLIPID}" ];then
 	fail $PID "It was not possible to establish session!"
 fi
 
-CPID=`cat "${PIDFILE}"`
+CPID=`cat "${CLIPID}"`
 kill -9 $CPID
-rm -f "${PIDFILE}"
+rm -f "${CLIPID}"
+wait_cookie_state closed 30
 
 sleep 16
 echo ""
 echo "Connecting again with cookie... "
-echo "test" | $OPENCONNECT -b -q localhost:$PORT -u test -C "$COOKIE" --servercert=pin-sha256:xp3scfzy3rOQsv9NcOve/8YVVv+pHr4qNCXEXrNl5s8= --script=/bin/true --verbose --pid-file "${PIDFILE}" --background
+echo "test" | $OPENCONNECT -b -q localhost:$PORT -u test -C "$COOKIE" --servercert=pin-sha256:xp3scfzy3rOQsv9NcOve/8YVVv+pHr4qNCXEXrNl5s8= --script=/bin/true --verbose --pid-file "${CLIPID}" --background
 
-sleep 4
+wait_cookie_state open 30
 
-if [ ! -f "${PIDFILE}" ];then
+if [ ! -f "${CLIPID}" ];then
 	fail $PID "It was not possible to establish second session!"
 fi
 
-CPID=`cat "${PIDFILE}"`
+CPID=`cat "${CLIPID}"`
 kill -9 $CPID
-rm -f "${PIDFILE}"
+rm -f "${CLIPID}"
+wait_cookie_state closed 30
 
 sleep 16
 echo ""
 echo "Connecting after forced kill with cookie... "
-echo "test" | $OPENCONNECT -b -q localhost:$PORT -u test -C "$COOKIE" --servercert=pin-sha256:xp3scfzy3rOQsv9NcOve/8YVVv+pHr4qNCXEXrNl5s8= --script=/bin/true --verbose --pid-file "${PIDFILE}" --background
+echo "test" | $OPENCONNECT -b -q localhost:$PORT -u test -C "$COOKIE" --servercert=pin-sha256:xp3scfzy3rOQsv9NcOve/8YVVv+pHr4qNCXEXrNl5s8= --script=/bin/true --verbose --pid-file "${CLIPID}" --background
 
-sleep 4
+wait_cookie_state open 30
 
-if [ ! -f "${PIDFILE}" ];then
+if [ ! -f "${CLIPID}" ];then
 	fail $PID "It was not possible to establish third session!"
 fi
 
-CPID=`cat "${PIDFILE}"`
+CPID=`cat "${CLIPID}"`
 kill -9 $CPID
-rm -f "${PIDFILE}"
+rm -f "${CLIPID}"
+wait_cookie_state closed 30
 
-
-sleep 45
+# Expiry starts when sec-mod closes the session, not when the client dies.
+# Poll the public session view instead of sleeping exactly cookie-timeout
+# plus the authentication slack, which races worker teardown under load.
+wait_cookie_state expired 45
 echo ""
 echo "Connecting with cookie after expiration... "
-echo "test" | $OPENCONNECT -q -b localhost:$PORT -u test -C "$COOKIE" --servercert=pin-sha256:xp3scfzy3rOQsv9NcOve/8YVVv+pHr4qNCXEXrNl5s8= --script=/bin/true --verbose --pid-file "${PIDFILE}" --background
-
-sleep 4
-
-if [ -f "${PIDFILE}" ];then
-	fail $PID "Session was established with expired cookie!"
-	CPID=`cat "${PIDFILE}"`
-	kill $CPID
-	rm -f "${PIDFILE}"
+if echo "test" | $OPENCONNECT -q -b localhost:$PORT -u test -C "$COOKIE" --servercert=pin-sha256:xp3scfzy3rOQsv9NcOve/8YVVv+pHr4qNCXEXrNl5s8= --script=/bin/true --verbose --pid-file "${CLIPID}" --background; then
+	fail $PID "FAIL: expected expired cookie rejection, got a successful connection"
+fi
+if [ -f "${CLIPID}" ];then
+	# The EXIT trap must also kill a client started by a failed assertion.
+	fail $PID "FAIL: session was established with expired cookie"
 fi
 
 # test cookie verification after cookie verification failure. That is to verify whether
@@ -111,10 +167,5 @@ echo "test" | $OPENCONNECT -q localhost:$PORT -u test --authenticate --servercer
 if test $? != 0;then
 	fail $PID "Could not obtain cookie"
 fi
-
-kill $PID
-wait
-
-rm -f "${PIDFILE}" ${CONFIG}
 
 exit 0

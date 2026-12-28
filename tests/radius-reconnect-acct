@@ -55,6 +55,9 @@ IP=$(command -v ip)
 RADIUSLOG=radius-reconnect-acct.$$.log
 RADIUSD=$(command -v radiusd)
 OCCTL_SOCKET=./occtl-radius-reconnect-$$.socket
+# Reuse a known device across reconnects so traffic cannot bypass the VPN
+# through the namespace's veth default route when a VPN route is missing.
+TUNIF=ocacct$$
 
 if test -z "${RADIUSD}";then
 	RADIUSD=$(command -v freeradius)
@@ -127,9 +130,19 @@ IDLE_SECS=5
 START=$(date +%s)
 SESSION_START=""
 
+segment_diagnostics() {
+	echo " * Segment ${SEG}, $1: routes and interface counters"
+	${CMDNS1} ${IP} -4 route show table all
+	${CMDNS1} ${IP} -4 route get "${VPNADDR}"
+	${CMDNS1} ${IP} -4 route get "${VPNADDR}" oif "${TUNIF}"
+	${CMDNS1} ${IP} -s link show dev "${TUNIF}"
+	${CMDNS2} ${OCCTL} -s "${OCCTL_SOCKET}" -j show user "${USERNAME}"
+}
+
 for SEG in 1 2 3; do
 	echo " * Connecting (segment ${SEG}) with cookie... "
 	${CMDNS1} ${OPENCONNECT} ${ADDRESS}:${PORT} -u ${USERNAME} -C "$COOKIE" \
+		--disable-ipv6 --interface="${TUNIF}" \
 		--servercert=pin-sha256:xp3scfzy3rOQsv9NcOve/8YVVv+pHr4qNCXEXrNl5s8= \
 		-s ${srcdir}/scripts/vpnc-script --pid-file="${CLIPID}" \
 		--background >/dev/null
@@ -166,6 +179,14 @@ for SEG in 1 2 3; do
 		echo "occtl: segment ${SEG} raw_connected_at age ${CONNECTED_AGE}s, raw_session_started_at unchanged (${SESSION_STARTED_AT})"
 	fi
 
+	# Each segment contributes five IPv4 ICMP packets in each direction
+	# (1000-byte payload + 20-byte IP + 8-byte ICMP header).
+	segment_diagnostics "before traffic"
+	${CMDNS1} ping -n -I "${TUNIF}" -c 5 -i 0.1 -W 3 -s 1000 "${VPNADDR}"
+	PING_STATUS=$?
+	segment_diagnostics "after traffic"
+	test "${PING_STATUS}" = 0 ||
+		fail $PID "FAIL: segment ${SEG} did not carry VPN traffic"
 	sleep ${SEGMENT_SECS}
 
 	if test "${SEG}" -lt 3;then
@@ -210,6 +231,28 @@ if test "$REPORTED" -lt "$MIN_EXPECTED" || test "$REPORTED" -gt "$MAX_EXPECTED";
 fi
 
 echo "Acct-Session-Time (${REPORTED}s) matches actual elapsed time (${ACTUAL}s)"
+
+# Cookie reconnects retain one accounting session. Check the final wire
+# counters, rather than just checking that some traffic was reported.
+# Kernel-generated interface traffic can add a small amount beyond the
+# known ICMP payload. The bound excludes losing or double-counting a segment.
+INPUT_OCTETS=$(grep 'Acct-Input-Octets = ' "${RADIUSLOG}" | tail -1 | sed 's/.* = //')
+OUTPUT_OCTETS=$(grep 'Acct-Output-Octets = ' "${RADIUSLOG}" | tail -1 | sed 's/.* = //')
+EXPECTED_OCTETS=$((3 * 5 * (1000 + 20 + 8)))
+MAX_OCTETS=$((EXPECTED_OCTETS + 4096))
+if test -z "${INPUT_OCTETS}" || test -z "${OUTPUT_OCTETS}" ||
+   test "${INPUT_OCTETS}" -lt "${EXPECTED_OCTETS}" ||
+   test "${OUTPUT_OCTETS}" -lt "${EXPECTED_OCTETS}" ||
+   test "${INPUT_OCTETS}" -gt "${MAX_OCTETS}" ||
+   test "${OUTPUT_OCTETS}" -gt "${MAX_OCTETS}";then
+	fail $PID "FAIL: expected Stop counters in [${EXPECTED_OCTETS},${MAX_OCTETS}], got ${INPUT_OCTETS}/${OUTPUT_OCTETS}"
+fi
+START_COUNT=$(grep -c 'Acct-Status-Type = Start' "${RADIUSLOG}")
+STOP_COUNT=$(grep -c 'Acct-Status-Type = Stop' "${RADIUSLOG}")
+if test "${START_COUNT}" != 1 || test "${STOP_COUNT}" != 1;then
+	fail $PID "FAIL: expected one Start/Stop across three segments, got ${START_COUNT}/${STOP_COUNT}"
+fi
+echo "Stop counters: ${INPUT_OCTETS}/${OUTPUT_OCTETS} bytes across three cookie-resumed segments"
 
 # Cross-check: RADIUS's Acct-Session-Time and occtl's raw_session_started_at
 # are both derived from sec-mod's e->created, but reach their consumers via

@@ -1,0 +1,52 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+srcdir=${srcdir:-.}
+SERV=${SERV:-../src/ocserv}
+PIDFILE=radius-load.$$.pid
+SERVERLOG=radius-load.$$.log
+RADIUSCLIENT_DIR="$(pwd)/radius-load.$$.tmp"
+OCCTL_SOCKET="$(pwd)/radius-load.$$.socket"
+
+finish() {
+	cleanup_client_server
+	rm -rf "${RADIUSCLIENT_DIR}"
+	if test "${RESULT:-1}" != 0; then
+		cat "${SERVERLOG}" 2>/dev/null
+	fi
+	rm -f "${SERVERLOG}" "${OCCTL_SOCKET}".*
+}
+trap finish EXIT
+. "${srcdir}/common.sh"
+require_oc_client
+# Child test drivers use common.sh's wrapper-aware oc_client command.
+export -f oc_client
+export srcdir
+. "${srcdir}/random-net.sh"
+. "${srcdir}/ns.sh"
+mkdir -p "${RADIUSCLIENT_DIR}" || exit 1
+eval "${GETPORT}"
+RADIUS_PORT=${PORT}
+update_config radius-load-client.config
+mv "${CONFIG}" "${RADIUSCLIENT_DIR}/radius.conf"
+update_config radius-async-servers.config
+mv "${CONFIG}" "${RADIUSCLIENT_DIR}/servers"
+eval "${GETPORT}"
+update_config radius-load.config
+${CMDNS2} "${SERV}" -f -d 1 -p "${PIDFILE}" -c "${CONFIG}" >"${SERVERLOG}" 2>&1 &
+PID=$!
+wait_ns_port t "${PORT}"
+${CMDNS2} python3 "${srcdir}/radius-load.py" "${OPENCONNECT}" \
+	"${ADDRESS}" "${PORT}" "${RADIUS_PORT}" "${PID}" \
+	"${OCCTL}" "${OCCTL_SOCKET}.ctl"
+RESULT=$?
+if test "${RESULT}" = 0; then
+	wait "${PID}"
+	SERVER_RESULT=$?
+	PID=""
+	if test "${SERVER_RESULT}" != 0; then
+		echo "FAIL: expected clean server exit, got ${SERVER_RESULT}"
+		RESULT=1
+	fi
+fi
+exit "${RESULT}"
