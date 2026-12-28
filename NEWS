@@ -1,4 +1,6 @@
 * Version 1.6.2 (unreleased)
+- Non-handshake DTLS records forwarded by IP no longer delay a subsequent
+  DTLS ClientHello under the UDP resend rate limit (#810).
 - With predictable-ips = false, reuse the random lease seed across reconnects
   with the same cookie (#809)
 - ocserv now always sends X-CSTP-TCP-Keepalive: false matching its behavior.

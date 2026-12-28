@@ -105,7 +105,9 @@ typedef struct proc_st {
 	pid_t pid;
 	unsigned int pid_killed; /* if explicitly disconnected */
 
-	time_t udp_fd_receive_time; /* when the corresponding process has received a UDP fd */
+	/* timestamps of last forwarded non-hello record and ClientHello */
+	time_t udp_record_receive_time;
+	time_t udp_hello_receive_time;
 
 	time_t conn_time; /* the time the user connected */
 

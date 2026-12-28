@@ -717,7 +717,7 @@ static int forward_udp_to_owner(main_server_st *s, struct listener_st *listener)
 	uint8_t *session_id;
 	int session_id_size = 0;
 	ssize_t buffer_size;
-	int match_ip_only = 0;
+	int record_received = 0;
 	time_t now;
 	int sfd = -1;
 
@@ -782,7 +782,7 @@ static int forward_udp_to_owner(main_server_st *s, struct listener_st *listener)
 		 * NAT changed its UDP source port, invalidating the previous connection.
 		 * Try to see if we can simply match the IP address and forward the socket.
 		 */
-		match_ip_only = 1;
+		record_received = 1;
 	} else {
 		if (has_broken_random(s, s->msg_buffer, buffer_size)) {
 			mslog(s, NULL, LOG_INFO,
@@ -815,7 +815,7 @@ static int forward_udp_to_owner(main_server_st *s, struct listener_st *listener)
 	/* search for the IP and the session ID in all procs */
 	now = time(NULL);
 
-	if (match_ip_only == 0) {
+	if (record_received == 0) {
 		proc_to_send =
 			proc_search_dtls_id(s, session_id, session_id_size);
 	} else {
@@ -842,9 +842,17 @@ static int forward_udp_to_owner(main_server_st *s, struct listener_st *listener)
 		}
 
 		UdpFdMsg msg = UDP_FD_MSG__INIT;
+		time_t last_receive_time;
 
-		if (now - proc_to_send->udp_fd_receive_time <=
-		    UDP_FD_RESEND_TIME) {
+		/* A non-handshake record does not delay a ClientHello, while
+		 * a ClientHello delays non-handshake records during setup. */
+		last_receive_time = proc_to_send->udp_hello_receive_time;
+		if (record_received != 0 &&
+		    proc_to_send->udp_record_receive_time > last_receive_time)
+			last_receive_time =
+				proc_to_send->udp_record_receive_time;
+
+		if ((now - last_receive_time) <= UDP_FD_RESEND_TIME) {
 			mslog(s, proc_to_send, LOG_DEBUG,
 			      "received UDP connection too soon from %s",
 			      human_addr((struct sockaddr *)&cli_addr,
@@ -888,7 +896,7 @@ static int forward_udp_to_owner(main_server_st *s, struct listener_st *listener)
 			goto fail;
 		}
 
-		if (match_ip_only != 0) {
+		if (record_received != 0) {
 			msg.hello = 0; /* by default this is one */
 		} else {
 			/* a new DTLS session, store the DTLS IPs into proc and add it into hash table */
@@ -913,7 +921,10 @@ static int forward_udp_to_owner(main_server_st *s, struct listener_st *listener)
 		mslog(s, proc_to_send, LOG_DEBUG, "passed UDP socket from %s",
 		      human_addr((struct sockaddr *)&cli_addr, cli_addr_size,
 				 tbuf, sizeof(tbuf)));
-		proc_to_send->udp_fd_receive_time = now;
+		if (record_received != 0)
+			proc_to_send->udp_record_receive_time = now;
+		else
+			proc_to_send->udp_hello_receive_time = now;
 	}
 
 fail:
