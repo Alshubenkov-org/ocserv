@@ -7,12 +7,12 @@ test_workdir = meson.current_build_dir()
 
 test_env = environment()
 test_env.set('srcdir',       meson.current_source_dir())
-test_env.set('top_builddir', meson.build_root())
+test_env.set('top_builddir', meson.project_build_root())
 test_env.set('builddir',     meson.current_build_dir())
 test_env.set('LSAN_OPTIONS', 'suppressions=' + meson.current_source_dir() / 'asan.supp')
-test_env.set('SERV',         meson.build_root() / 'src' / 'ocserv')
-test_env.set('OCCTL',        meson.build_root() / 'src' / 'occtl' / 'occtl')
-test_env.set('OCPASSWD',     meson.build_root() / 'src' / 'ocpasswd' / 'ocpasswd')
+test_env.set('SERV',         meson.project_build_root() / 'src' / 'ocserv')
+test_env.set('OCCTL',        meson.project_build_root() / 'src' / 'occtl' / 'occtl')
+test_env.set('OCPASSWD',     meson.project_build_root() / 'src' / 'ocpasswd' / 'ocpasswd')
 
 # --------------------------------------------------------------------------
 # Generate raddb directory in the build tree
